@@ -50,10 +50,39 @@ describe('visual agent security and scope', () => {
   it('builds commercial context with authoritative prices from the database', async () => {
     const client = { query: vi.fn()
       .mockResolvedValueOnce({ rows: [{ slug: 'sites', name: 'Sites profissionais', category: 'digital', price_cents: 19700, price_label: 'ativação a partir de', recurring: false }] })
-      .mockResolvedValueOnce({ rows: [{ id: 'start', name: 'Nextia Start', monthly_amount_cents: 5900, activation_amount_cents: 19700 }] }) };
+      .mockResolvedValueOnce({ rows: [{ id: 'start', name: 'Nextia Start', monthly_amount_cents: 5900, activation_amount_cents: 19700 }] })
+      .mockResolvedValueOnce({ rows: [] }) };
     const knowledge = await commercialKnowledge(client, 'Quanto custa um site barato?');
     expect(knowledge.services[0]).toMatchObject({ slug: 'sites', price: 'R$ 197,00', priceLabel: 'ativação a partir de' });
     expect(knowledge.plans[0]).toMatchObject({ name: 'Nextia Start', monthly: 'R$ 59,00', activation: 'R$ 197,00' });
+    expect(knowledge.plans[0]).not.toHaveProperty('annualMonthly');
+    expect(knowledge).not.toHaveProperty('nextiaBio');
+  });
+
+  it('provides Nextia Bio prices with the annual billing cycle and separate activation fees', async () => {
+    const client = { query: vi.fn()
+      .mockResolvedValueOnce({ rows: [{ slug: 'nextia-bio', name: 'Nextia Bio', category: 'digital', price_cents: 5900, price_label: 'planos a partir de', recurring: true }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [
+        { id: 'start', name: 'Plano Start', amount_cents: 4900, activation_amount_cents: 19700 },
+        { id: 'pro', name: 'Plano Pro', amount_cents: 8200, activation_amount_cents: 24700 },
+        { id: 'business', name: 'Plano Premium', amount_cents: 13200, activation_amount_cents: 29700 },
+      ] }) };
+
+    const knowledge = await commercialKnowledge(client, 'plano anual do Nextia Bio');
+
+    expect(client.query).toHaveBeenCalledWith(expect.stringContaining('commercial_bio_plans'));
+    expect(knowledge.plans).toEqual([]);
+    expect(knowledge.services).toEqual([]);
+    expect(knowledge.nextiaBio).toEqual({
+      path: '/nextia-bio',
+      billingCycles: { monthly: 'ciclo mensal', annual: 'ciclo anual' },
+      plans: [
+        { id: 'start', name: 'Plano Start', amount: 'R$ 49,00', activation: 'R$ 197,00' },
+        { id: 'pro', name: 'Plano Pro', amount: 'R$ 82,00', activation: 'R$ 247,00' },
+        { id: 'business', name: 'Plano Premium', amount: 'R$ 132,00', activation: 'R$ 297,00' },
+      ],
+    });
   });
 
   it('clamps untrusted admin configuration', () => {

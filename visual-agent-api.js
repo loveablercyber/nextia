@@ -7,6 +7,7 @@ const PUBLIC_PREFIX = '/api/visual-agent';
 const ADMIN_PREFIX = '/api/admin/visual-agent';
 const allowedStates = new Set(['idle','listening','thinking','speaking','success','happy','warning','error','attention']);
 const allowedPages = new Set(['/painel/pedidos','/painel/configuracoes','/painel/servicos','/painel/suporte','/modelos','/solucoes','/sites','/planos','/orcamento','/projeto-personalizado','/contato','/login']);
+const bioPlanNames = new Map([['start', 'Plano Start'], ['pro', 'Plano Pro'], ['business', 'Plano Premium']]);
 const siteIndex = loadSiteIndex();
 
 export function isVisualAgentApiPath(pathname) { return pathname.startsWith(PUBLIC_PREFIX) || pathname.startsWith(ADMIN_PREFIX); }
@@ -80,16 +81,19 @@ export function relevantSitePages(message, currentPage = null, limit = 6) {
   return scored.slice(0, Math.max(1, Math.min(10, limit))).map(({ page }) => page);
 }
 function moneyFromCents(value) {
-  return Number.isFinite(Number(value)) ? `R$ ${(Number(value) / 100).toFixed(2).replace('.', ',')}` : null;
+  return value != null && Number.isFinite(Number(value)) ? `R$ ${(Number(value) / 100).toFixed(2).replace('.', ',')}` : null;
 }
 export async function commercialKnowledge(client, message, currentPage = null) {
-  const [servicesResult, plansResult] = await Promise.all([
+  const [servicesResult, plansResult, bioPlansResult] = await Promise.all([
     client.query(`SELECT slug,name,category,price_cents,price_label,recurring
       FROM public.commercial_services WHERE active=TRUE ORDER BY sort_order,name`),
     client.query(`SELECT id,name,monthly_amount_cents,activation_amount_cents
       FROM public.commercial_plans WHERE active=TRUE ORDER BY sort_order,name`),
+    client.query(`SELECT id,name,amount_cents,activation_amount_cents
+      FROM public.commercial_bio_plans WHERE active=TRUE ORDER BY sort_order,name`),
   ]);
   const terms = new Set(searchTerms(message));
+  const asksAboutBio = terms.has('bio');
   const asksAboutSite = /\b(site|sites|pagina|paginas|presenca digital)\b/i.test(String(message).normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
   const asksPrice = /\b(preco|precos|valor|valores|custa|custam|barato|barata|plano|planos|mensalidade|investimento)\b/i.test(String(message).normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
   const rankedServices = servicesResult.rows.map((service) => {
@@ -97,7 +101,7 @@ export async function commercialKnowledge(client, message, currentPage = null) {
     const score = haystack.reduce((total, term) => total + (terms.has(term) ? 1 : 0), 0) + (asksAboutSite && service.slug === 'sites' ? 5 : 0);
     return { service, score };
   }).sort((a, b) => b.score - a.score);
-  const services = rankedServices.filter(({ score }) => score > 0).slice(0, 5).map(({ service }) => ({
+  const services = rankedServices.filter(({ service, score }) => score > 0 && !(asksAboutBio && service.slug === 'nextia-bio')).slice(0, 5).map(({ service }) => ({
     slug: service.slug,
     name: service.name,
     category: service.category,
@@ -109,13 +113,25 @@ export async function commercialKnowledge(client, message, currentPage = null) {
   return {
     pages: relevantSitePages(message, currentPage),
     services,
-    plans: (asksAboutSite || asksPrice ? plansResult.rows : []).map((plan) => ({
+    plans: (!asksAboutBio && (asksAboutSite || asksPrice) ? plansResult.rows : []).map((plan) => ({
       id: plan.id,
       name: plan.name,
       monthly: moneyFromCents(plan.monthly_amount_cents),
       activation: moneyFromCents(plan.activation_amount_cents),
       path: `/planos#${plan.id}`,
     })),
+    ...(asksAboutBio ? {
+      nextiaBio: {
+        path: '/nextia-bio',
+        billingCycles: { monthly: 'ciclo mensal', annual: 'ciclo anual' },
+        plans: bioPlansResult.rows.filter((plan) => bioPlanNames.has(plan.id)).map((plan) => ({
+          id: plan.id,
+          name: plan.name || bioPlanNames.get(plan.id),
+          amount: moneyFromCents(plan.amount_cents),
+          activation: moneyFromCents(plan.activation_amount_cents),
+        })),
+      },
+    } : {}),
     pricingPolicy: 'Valores marcados como “a partir de” são preços iniciais do escopo padrão. Não prometa preço final sem conhecer o escopo e não confunda ativação com mensalidade.',
   };
 }
