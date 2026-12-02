@@ -6,7 +6,7 @@ import { AIService } from './ai-service.js';
 const PUBLIC_PREFIX = '/api/visual-agent';
 const ADMIN_PREFIX = '/api/admin/visual-agent';
 const allowedStates = new Set(['idle','listening','thinking','speaking','success','happy','warning','error','attention']);
-const allowedPages = new Set(['/painel/pedidos','/painel/configuracoes','/painel/servicos','/painel/suporte','/modelos','/solucoes','/sites','/planos','/orcamento','/projeto-personalizado','/contato','/login']);
+const allowedPages = new Set(['/painel/pedidos','/painel/configuracoes','/painel/servicos','/painel/suporte','/modelos','/solucoes','/sites','/nextia-bio','/planos','/orcamento','/projeto-personalizado','/contato','/login']);
 const bioPlanNames = new Map([['start', 'Plano Start'], ['pro', 'Plano Pro'], ['business', 'Plano Premium']]);
 const siteIndex = loadSiteIndex();
 
@@ -110,8 +110,11 @@ export async function commercialKnowledge(client, message, currentPage = null) {
     recurring: service.recurring === true,
     path: `/${service.slug}`,
   }));
+  const pages = relevantSitePages(message, currentPage);
   return {
-    pages: relevantSitePages(message, currentPage),
+    pages: asksAboutBio && !pages.some((page) => page.path === '/nextia-bio')
+      ? [{ path: '/nextia-bio', title: 'Nextia Bio', description: 'Página oficial do Nextia Bio com planos, preços e contratação.' }, ...pages]
+      : pages,
     services,
     plans: (!asksAboutBio && (asksAboutSite || asksPrice) ? plansResult.rows : []).map((plan) => ({
       id: plan.id,

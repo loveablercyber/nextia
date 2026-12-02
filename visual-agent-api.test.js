@@ -13,6 +13,7 @@ describe('visual agent security and scope', () => {
   it('never exposes non-whitelisted navigation', () => {
     expect(validateAction({ type: 'open_page', path: 'https://evil.example', label: 'Ir' })).toBeNull();
     expect(validateAction({ type: 'open_page', path: '/painel/pedidos', label: 'Pedidos' })).toEqual({ type: 'open_page', path: '/painel/pedidos', label: 'Pedidos' });
+    expect(validateAction({ type: 'open_page', path: '/nextia-bio', label: 'Nextia Bio' })).toEqual({ type: 'open_page', path: '/nextia-bio', label: 'Nextia Bio' });
   });
 
   it('returns authenticated and guest FAQ actions safely', () => {
@@ -74,6 +75,7 @@ describe('visual agent security and scope', () => {
     expect(client.query).toHaveBeenCalledWith(expect.stringContaining('commercial_bio_plans'));
     expect(knowledge.plans).toEqual([]);
     expect(knowledge.services).toEqual([]);
+    expect(knowledge.pages.some((page) => page.path === '/nextia-bio')).toBe(true);
     expect(knowledge.nextiaBio).toEqual({
       path: '/nextia-bio',
       billingCycles: { monthly: 'ciclo mensal', annual: 'ciclo anual' },
