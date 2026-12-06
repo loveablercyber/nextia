@@ -1,0 +1,96 @@
+import { createHash, randomBytes } from 'node:crypto';
+
+export function isNotesApiPath(pathname) {
+  return pathname === '/api/notes' || pathname.startsWith('/api/notes/') || pathname.startsWith('/api/public/notes/');
+}
+
+export async function ensureNotesSchema(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS public.notes (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+      title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', tags TEXT[] NOT NULL DEFAULT '{}',
+      archived BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS notes_user_updated_idx ON public.notes(user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS notes_tags_idx ON public.notes USING GIN(tags);
+    CREATE TABLE IF NOT EXISTS public.note_shares (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), note_id UUID NOT NULL REFERENCES public.notes(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS note_shares_note_id_idx ON public.note_shares(note_id);
+  `);
+}
+
+const cleanTags = (tags) => [...new Set((Array.isArray(tags) ? tags : []).map((tag) => String(tag).trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 50)).filter(Boolean))].slice(0, 30);
+const hashToken = (token) => createHash('sha256').update(token).digest('hex');
+const validUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
+export async function handleNotesApi(req, res, url, { dbClient, getSessionProfile, json, readJson }) {
+  const client = dbClient();
+  await client.connect();
+  try {
+    await ensureNotesSchema(client);
+    const publicMatch = url.pathname.match(/^\/api\/public\/notes\/([a-f0-9]{64})$/i);
+    if (publicMatch && req.method === 'GET') {
+      const share = (await client.query(`SELECT n.title,n.content,n.tags,n.updated_at,s.expires_at FROM public.note_shares s JOIN public.notes n ON n.id=s.note_id WHERE s.token_hash=$1 AND (s.expires_at IS NULL OR s.expires_at>NOW())`, [hashToken(publicMatch[1])])).rows[0];
+      return share ? json(res, 200, { note: share }) : json(res, 404, { error: 'Link não encontrado ou expirado.' });
+    }
+    const profile = await getSessionProfile(req, client);
+    if (!profile) return json(res, 401, { error: 'Autenticação necessária.' });
+    if (url.pathname === '/api/notes' && req.method === 'GET') {
+      const search = String(url.searchParams.get('q') || '').trim().slice(0, 200);
+      const tag = String(url.searchParams.get('tag') || '').trim().slice(0, 50);
+      const archived = url.searchParams.get('archived') === 'true';
+      const result = await client.query(`SELECT n.*, COALESCE(json_agg(json_build_object('id',s.id,'expiresAt',s.expires_at)) FILTER (WHERE s.id IS NOT NULL AND (s.expires_at IS NULL OR s.expires_at>NOW())), '[]') AS shares FROM public.notes n LEFT JOIN public.note_shares s ON s.note_id=n.id WHERE n.user_id=$1 AND n.archived=$2 AND ($3='' OR n.title ILIKE '%'||$3||'%' OR n.content ILIKE '%'||$3||'%' OR EXISTS (SELECT 1 FROM unnest(n.tags) t WHERE t ILIKE '%'||$3||'%')) AND ($4='' OR $4=ANY(n.tags)) GROUP BY n.id ORDER BY n.updated_at DESC LIMIT 200`, [profile.id, archived, search, tag]);
+      return json(res, 200, { notes: result.rows });
+    }
+    if (url.pathname === '/api/notes' && req.method === 'POST') {
+      const body = await readJson(req);
+      if (typeof body.content !== 'string' || body.content.length > 500000) return json(res, 400, { error: 'O conteúdo é obrigatório e deve ter até 500.000 caracteres.' });
+      const result = await client.query('INSERT INTO public.notes(user_id,title,content,tags) VALUES($1,$2,$3,$4) RETURNING *', [profile.id, String(body.title || '').trim().slice(0, 200), body.content, cleanTags(body.tags)]);
+      return json(res, 201, { note: result.rows[0] });
+    }
+
+    const match = url.pathname.match(/^\/api\/notes\/([0-9a-f-]{36})(?:\/(share))?$/i);
+    if (!match || !validUuid(match[1])) return json(res, 404, { error: 'Rota de notas não encontrada.' });
+    const [, id, action] = match;
+    const owned = (await client.query('SELECT * FROM public.notes WHERE id=$1 AND user_id=$2', [id, profile.id])).rows[0];
+    if (!owned) return json(res, 404, { error: 'Nota não encontrada.' });
+    if (action === 'share' && req.method === 'POST') {
+      const body = await readJson(req);
+      if (body.revoke === true) {
+        await client.query('DELETE FROM public.note_shares WHERE note_id=$1', [id]);
+        return json(res, 200, { revoked: true });
+      }
+      let expiresAt = null;
+      if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '') {
+        const date = new Date(body.expiresAt);
+        if (Number.isNaN(date.getTime()) || date <= new Date()) return json(res, 400, { error: 'A expiração deve ser uma data futura válida.' });
+        expiresAt = date.toISOString();
+      }
+      const token = randomBytes(32).toString('hex');
+      await client.query('DELETE FROM public.note_shares WHERE note_id=$1', [id]);
+      await client.query('INSERT INTO public.note_shares(note_id,token_hash,expires_at) VALUES($1,$2,$3)', [id, hashToken(token), expiresAt]);
+      return json(res, 201, { url: `${url.origin}/api/public/notes/${token}`, expiresAt });
+    }
+    if (action) return json(res, 405, { error: 'Método não permitido.' });
+    if (req.method === 'GET') return json(res, 200, { note: owned });
+    if (req.method === 'PATCH' || req.method === 'PUT') {
+      const body = await readJson(req);
+      const title = body.title === undefined ? owned.title : String(body.title).trim().slice(0, 200);
+      const content = body.content === undefined ? owned.content : body.content;
+      if (typeof content !== 'string' || content.length > 500000) return json(res, 400, { error: 'O conteúdo deve ter até 500.000 caracteres.' });
+      const tags = body.tags === undefined ? owned.tags : cleanTags(body.tags);
+      const archived = body.archived === undefined ? owned.archived : body.archived === true;
+      const result = await client.query('UPDATE public.notes SET title=$3,content=$4,tags=$5,archived=$6,updated_at=NOW() WHERE id=$1 AND user_id=$2 RETURNING *', [id, profile.id, title, content, tags, archived]);
+      return json(res, 200, { note: result.rows[0] });
+    }
+    if (req.method === 'DELETE') {
+      await client.query('DELETE FROM public.notes WHERE id=$1 AND user_id=$2', [id, profile.id]);
+      return json(res, 200, { deleted: true });
+    }
+    return json(res, 405, { error: 'Método não permitido.' });
+  } finally {
+    await client.end();
+  }
+}
