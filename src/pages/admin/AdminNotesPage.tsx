@@ -1,0 +1,197 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Archive, FilePlus2, LoaderCircle, Search, StickyNote, Trash2 } from 'lucide-react';
+
+type Note = {
+  id: string;
+  title: string;
+  content: string;
+  tags: string[];
+  archived: boolean;
+  updated_at: string;
+};
+
+async function notesRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, {
+    ...init,
+    credentials: 'include',
+    headers: { ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Não foi possível acessar as notas.');
+  return data as T;
+}
+
+export default function AdminNotesPage() {
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [title, setTitle] = useState('');
+  const [content, setContent] = useState('');
+  const [tagsText, setTagsText] = useState('');
+  const [search, setSearch] = useState('');
+  const [archived, setArchived] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const loadNotes = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const query = new URLSearchParams({ archived: String(archived) });
+      if (search.trim()) query.set('q', search.trim());
+      const data = await notesRequest<{ notes: Note[] }>(`/api/notes?${query}`);
+      setNotes(data.notes);
+      if (selectedId && !data.notes.some((note) => note.id === selectedId)) {
+        setSelectedId(null);
+        setTitle('');
+        setContent('');
+        setTagsText('');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao carregar notas.');
+    } finally {
+      setLoading(false);
+    }
+  }, [archived, search, selectedId]);
+
+  useEffect(() => {
+    document.title = 'Notas privadas — Nextia';
+    void loadNotes();
+  }, [loadNotes]);
+
+  const startNew = () => {
+    setSelectedId(null);
+    setTitle('');
+    setContent('');
+    setTagsText('');
+    setNotice('');
+  };
+
+  const editNote = (note: Note) => {
+    setSelectedId(note.id);
+    setTitle(note.title);
+    setContent(note.content);
+    setTagsText(note.tags.join(', '));
+    setNotice('');
+  };
+
+  const saveNote = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError('');
+    setNotice('');
+    const payload = { title, content, tags: tagsText.split(',').map((tag) => tag.trim()).filter(Boolean) };
+    try {
+      if (selectedId) {
+        const data = await notesRequest<{ note: Note }>(`/api/notes/${selectedId}`, { method: 'PATCH', body: JSON.stringify(payload) });
+        setSelectedId(data.note.id);
+        setNotice('Nota salva.');
+      } else {
+        const data = await notesRequest<{ note: Note }>('/api/notes', { method: 'POST', body: JSON.stringify(payload) });
+        setSelectedId(data.note.id);
+        setNotice('Nota criada.');
+      }
+      await loadNotes();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao salvar nota.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const updateArchived = async (note: Note) => {
+    setError('');
+    try {
+      await notesRequest(`/api/notes/${note.id}`, { method: 'PATCH', body: JSON.stringify({ archived: !note.archived }) });
+      if (selectedId === note.id) startNew();
+      await loadNotes();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao arquivar nota.');
+    }
+  };
+
+  const deleteNote = async (note: Note) => {
+    if (!window.confirm(`Excluir permanentemente a nota “${note.title || 'Sem título'}”?`)) return;
+    setError('');
+    try {
+      await notesRequest(`/api/notes/${note.id}`, { method: 'DELETE' });
+      if (selectedId === note.id) startNew();
+      setNotice('Nota excluída.');
+      await loadNotes();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao excluir nota.');
+    }
+  };
+
+  return (
+    <div className="space-y-6 text-slate-950">
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">Espaço pessoal do administrador</p>
+          <h2 className="mt-1 text-2xl font-black">Notas privadas</h2>
+          <p className="mt-1 text-sm text-slate-600">Notas visíveis somente para sua conta autenticada.</p>
+        </div>
+        <button type="button" onClick={startNew} className="inline-flex items-center gap-2 rounded-xl bg-violet-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-800">
+          <FilePlus2 className="h-4 w-4" /> Nova nota
+        </button>
+      </header>
+
+      {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+      {notice && <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
+
+      <div className="grid gap-5 lg:grid-cols-[minmax(250px,0.8fr)_minmax(0,1.5fr)]">
+        <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex gap-2">
+            <label className="relative min-w-0 flex-1">
+              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar notas..." className="w-full rounded-lg border border-slate-200 py-2 pl-9 pr-3 text-sm outline-none focus:border-violet-500" />
+            </label>
+            <button type="button" onClick={() => setArchived((value) => !value)} className={`rounded-lg border px-3 text-sm ${archived ? 'border-violet-300 bg-violet-50 text-violet-800' : 'border-slate-200 text-slate-600'}`}>
+              {archived ? 'Arquivadas' : 'Ativas'}
+            </button>
+          </div>
+          {loading ? <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500"><LoaderCircle className="h-4 w-4 animate-spin" /> Carregando notas...</div> : notes.length ? (
+            <ul className="max-h-[560px] space-y-2 overflow-y-auto">
+              {notes.map((note) => (
+                <li key={note.id}>
+                  <button type="button" onClick={() => editNote(note)} className={`w-full rounded-xl border p-3 text-left transition-colors ${selectedId === note.id ? 'border-violet-300 bg-violet-50' : 'border-slate-100 hover:bg-slate-50'}`}>
+                    <span className="block truncate text-sm font-bold text-slate-900">{note.title || 'Sem título'}</span>
+                    <span className="mt-1 block truncate text-xs text-slate-500">{note.content || 'Nota vazia'}</span>
+                    <span className="mt-2 block text-[11px] text-slate-400">Atualizada {new Date(note.updated_at).toLocaleDateString('pt-BR')}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : <div className="py-10 text-center text-sm text-slate-500"><StickyNote className="mx-auto mb-2 h-6 w-6 text-slate-300" />Nenhuma nota encontrada.</div>}
+        </section>
+
+        <form onSubmit={saveNote} className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div>
+            <label htmlFor="note-title" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Título</label>
+            <input id="note-title" maxLength={200} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Título da nota" className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-violet-500" />
+          </div>
+          <div>
+            <label htmlFor="note-content" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Conteúdo</label>
+            <textarea id="note-content" required maxLength={500000} rows={15} value={content} onChange={(event) => setContent(event.target.value)} placeholder="Escreva sua nota..." className="w-full resize-y rounded-lg border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-violet-500" />
+          </div>
+          <div>
+            <label htmlFor="note-tags" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Tags (separadas por vírgula)</label>
+            <input id="note-tags" value={tagsText} onChange={(event) => setTagsText(event.target.value)} placeholder="ideias, tarefas" className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-violet-500" />
+          </div>
+          <div className="flex flex-wrap justify-between gap-2 border-t border-slate-100 pt-4">
+            <div className="flex gap-2">
+              {selectedId && <>
+                <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void updateArchived(note); }} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"><Archive className="h-4 w-4" />{archived ? 'Desarquivar' : 'Arquivar'}</button>
+                <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void deleteNote(note); }} aria-label="Excluir nota" className="rounded-lg border border-red-200 p-2 text-red-700 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
+              </>}
+            </div>
+            <button type="submit" disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-60">
+              {saving && <LoaderCircle className="h-4 w-4 animate-spin" />}{selectedId ? 'Salvar alterações' : 'Criar nota'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

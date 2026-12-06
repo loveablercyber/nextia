@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard, Users, MessageSquare, CreditCard,
   Zap, Menu, ChevronRight, Bell, ExternalLink,
-  FileText, Briefcase, HelpCircle, UserCog, Database, DollarSign, FolderOpen, BarChart3, ChevronDown, Settings, Workflow, Bot, ShieldCheck, HeartHandshake, BookOpen, KeyRound
+  FileText, Briefcase, HelpCircle, UserCog, Database, DollarSign, FolderOpen, BarChart3, ChevronDown, Settings, Workflow, Bot, ShieldCheck, HeartHandshake, BookOpen, KeyRound, StickyNote
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useAuth } from '../../context/AuthContext';
@@ -112,6 +112,7 @@ const navGroups: NavGroup[] = [
       { to: '/admin/servicos-contratados', icon: Briefcase, label: 'Serviços Contratados' },
       { to: '/admin/dominios', icon: Database, label: 'Gestor de Domínios' },
       { to: '/admin/integridade-dados', icon: Database, label: 'Fila de Integridade' },
+      { to: '/admin/notas', icon: StickyNote, label: 'Notas privadas' },
     ],
   },
   {
