@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 export function isNotesApiPath(pathname) {
-  return pathname === '/api/notes' || pathname.startsWith('/api/notes/') || pathname.startsWith('/api/public/notes/');
+  return pathname === '/api/notes' || pathname.startsWith('/api/notes/') || pathname.startsWith('/api/public/notes/') || pathname.startsWith('/notas/compartilhada/');
 }
 
 export async function ensureNotesSchema(client) {
@@ -30,6 +30,15 @@ export async function handleNotesApi(req, res, url, { dbClient, getSessionProfil
   await client.connect();
   try {
     await ensureNotesSchema(client);
+    const publicPageMatch = url.pathname.match(/^\/notas\/compartilhada\/([a-f0-9]{64})$/i);
+    if (publicPageMatch && req.method === 'GET') {
+      const token = publicPageMatch[1];
+      const share = (await client.query(`SELECT n.title,n.content,n.updated_at,s.expires_at FROM public.note_shares s JOIN public.notes n ON n.id=s.note_id WHERE s.token_hash=$1 AND (s.expires_at IS NULL OR s.expires_at>NOW())`, [hashToken(token)])).rows[0];
+      if (!share) return res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }).end('<h1>Nota não encontrada ou link expirado.</h1>');
+      const escapeHtml = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const html = `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(share.title || 'Nota compartilhada')}</title><style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3rem auto;padding:0 1.5rem;line-height:1.6}pre{white-space:pre-wrap;word-break:break-word}footer{margin-top:2rem;font-size:.9rem;color:#666}</style></head><body><article><h1>${escapeHtml(share.title || 'Sem título')}</h1><div>${escapeHtml(share.content).replace(/\n/g,'<br>')}</div><footer>Atualizada em ${new Date(share.updated_at).toLocaleString('pt-BR')}${share.expires_at ? ` · Expira em ${new Date(share.expires_at).toLocaleString('pt-BR')}` : ''}</footer></article></body></html>`;
+      return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html);
+    }
     const publicMatch = url.pathname.match(/^\/api\/public\/notes\/([a-f0-9]{64})$/i);
     if (publicMatch && req.method === 'GET') {
       const share = (await client.query(`SELECT n.title,n.content,n.tags,n.updated_at,s.expires_at FROM public.note_shares s JOIN public.notes n ON n.id=s.note_id WHERE s.token_hash=$1 AND (s.expires_at IS NULL OR s.expires_at>NOW())`, [hashToken(publicMatch[1])])).rows[0];
@@ -71,7 +80,7 @@ export async function handleNotesApi(req, res, url, { dbClient, getSessionProfil
       const token = randomBytes(32).toString('hex');
       await client.query('DELETE FROM public.note_shares WHERE note_id=$1', [id]);
       await client.query('INSERT INTO public.note_shares(note_id,token_hash,expires_at) VALUES($1,$2,$3)', [id, hashToken(token), expiresAt]);
-      return json(res, 201, { url: `${url.origin}/api/public/notes/${token}`, expiresAt });
+      return json(res, 201, { url: `${url.origin}/notas/compartilhada/${token}`, expiresAt });
     }
     if (action) return json(res, 405, { error: 'Método não permitido.' });
     if (req.method === 'GET') return json(res, 200, { note: owned });

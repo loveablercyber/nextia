@@ -33,6 +33,8 @@ export default function AdminNotesPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [shareExpiresAt, setShareExpiresAt] = useState('');
+  const [shareUrl, setShareUrl] = useState('');
 
   const loadNotes = useCallback(async () => {
     setLoading(true);
@@ -66,6 +68,8 @@ export default function AdminNotesPage() {
     setContent('');
     setTagsText('');
     setNotice('');
+    setShareExpiresAt('');
+    setShareUrl('');
   };
 
   const editNote = (note: Note) => {
@@ -97,6 +101,32 @@ export default function AdminNotesPage() {
       setError(err instanceof Error ? err.message : 'Falha ao salvar nota.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const shareNote = async (note: Note) => {
+    setError('');
+    setNotice('');
+    try {
+      const data = await notesRequest<{ url: string }>('/api/notes/' + note.id + '/share', {
+        method: 'POST',
+        body: JSON.stringify({ expiresAt: shareExpiresAt ? new Date(shareExpiresAt).toISOString() : null }),
+      });
+      setShareUrl(data.url);
+      setNotice('Link de compartilhamento criado.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao compartilhar nota.');
+    }
+  };
+
+  const revokeShare = async (note: Note) => {
+    setError('');
+    try {
+      await notesRequest(`/api/notes/${note.id}/share`, { method: 'POST', body: JSON.stringify({ revoke: true }) });
+      setShareUrl('');
+      setNotice('Link de compartilhamento revogado.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao revogar link.');
     }
   };
 
@@ -179,16 +209,40 @@ export default function AdminNotesPage() {
             <label htmlFor="note-tags" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Tags (separadas por vírgula)</label>
             <input id="note-tags" value={tagsText} onChange={(event) => setTagsText(event.target.value)} placeholder="ideias, tarefas" className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-violet-500" />
           </div>
-          <div className="flex flex-wrap justify-between gap-2 border-t border-slate-100 pt-4">
-            <div className="flex gap-2">
-              {selectedId && <>
-                <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void updateArchived(note); }} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"><Archive className="h-4 w-4" />{archived ? 'Desarquivar' : 'Arquivar'}</button>
-                <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void deleteNote(note); }} aria-label="Excluir nota" className="rounded-lg border border-red-200 p-2 text-red-700 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
-              </>}
+          <div className="space-y-3 border-t border-slate-100 pt-4">
+            {selectedId && (
+              <div className="space-y-2">
+                <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">Expiração do link compartilhado</label>
+                <input type="datetime-local" value={shareExpiresAt} onChange={(event) => setShareExpiresAt(event.target.value)} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-violet-500" />
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => {
+                    const note = notes.find((item) => item.id === selectedId);
+                    if (note) void shareNote(note);
+                  }} className="inline-flex items-center gap-2 rounded-lg border border-violet-200 px-3 py-2 text-sm text-violet-700 hover:bg-violet-50">Compartilhar</button>
+                  <button type="button" onClick={() => {
+                    const note = notes.find((item) => item.id === selectedId);
+                    if (note) void revokeShare(note);
+                  }} className="inline-flex items-center gap-2 rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700 hover:bg-red-50">Revogar</button>
+                </div>
+                {shareUrl && (
+                  <div className="flex gap-2">
+                    <input readOnly value={shareUrl} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+                    <button type="button" onClick={() => void navigator.clipboard.writeText(shareUrl)} className="rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-slate-50">Copiar</button>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap justify-between gap-2">
+              <div className="flex gap-2">
+                {selectedId && <>
+                  <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void updateArchived(note); }} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"><Archive className="h-4 w-4" />{archived ? 'Desarquivar' : 'Arquivar'}</button>
+                  <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void deleteNote(note); }} aria-label="Excluir nota" className="rounded-lg border border-red-200 p-2 text-red-700 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
+                </>}
+              </div>
+              <button type="submit" disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-60">
+                {saving && <LoaderCircle className="h-4 w-4 animate-spin" />}{selectedId ? 'Salvar alterações' : 'Criar nota'}
+              </button>
             </div>
-            <button type="submit" disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-60">
-              {saving && <LoaderCircle className="h-4 w-4 animate-spin" />}{selectedId ? 'Salvar alterações' : 'Criar nota'}
-            </button>
           </div>
         </form>
       </div>
