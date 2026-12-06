@@ -58,28 +58,47 @@ describe('private notes API', () => {
   it('rejects expired or unknown share tokens', async () => {
     const client = mockClient([]);
     const deps = dependencies(client);
-    const result = await handleNotesApi(request(), response, new URL(`https://example.test/api/public/notes/${'b'.repeat(64)}`), deps);
+    const result = await handleNotesApi(request(), mockResponse(), new URL(`https://example.test/api/public/notes/${'b'.repeat(64)}`), deps);
     expect(result).toMatchObject({ status: 404 });
     expect(client.query.mock.calls[1][0]).toContain('s.expires_at>NOW()');
   });
 
   it('creates a share token with expiration and returns an HTML share page URL', async () => {
-    const token = 'a'.repeat(64);
-    const client = mockClient([{ token }], [{ id: 'note-1', title: 'Nota', content: 'Corpo', tags: [], updated_at: new Date().toISOString() }]);
+    const noteId = '11111111-1111-4111-8111-111111111111';
+    const client = mockClient([{ id: noteId, title: 'Nota', content: 'Corpo', tags: [], updated_at: new Date().toISOString() }]);
+    const expiresAt = new Date(Date.now() + 86400000).toISOString();
     const deps = dependencies(client, { id: 'user-1', email: 'user@test' });
-    const url = new URL('https://example.test/api/notes/note-1/share');
-    const result = await handleNotesApi(request('POST'), response, url, deps, async () => ({ expiresAt: new Date(Date.now() + 86400000).toISOString() }));
-    expect(result).toMatchObject({ status: 201, url: `https://example.test/notas/compartilhada/${token}` });
-    expect(client.query.mock.calls[1][0]).toContain('INSERT INTO public.note_shares');
+    deps.readJson = vi.fn(async () => ({ expiresAt }));
+    const url = new URL(`https://example.test/api/notes/${noteId}/share`);
+    const result = await handleNotesApi(request('POST'), mockResponse(), url, deps);
+    expect(result).toMatchObject({ status: 201, expiresAt });
+    expect(result.url).toMatch(/^https:\/\/example\.test\/notas\/compartilhada\/[a-f0-9]{64}$/);
+    const executed = client.query.mock.calls.map((call) => call[0]);
+    expect(executed.some((sql) => sql.includes('INSERT INTO public.note_shares'))).toBe(true);
+    const insertCall = client.query.mock.calls.find((call) => call[0].includes('INSERT INTO public.note_shares'));
+    expect(insertCall[1]).toEqual([noteId, expect.any(String), expiresAt]);
+    expect(insertCall[1][1]).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('rejects an expiration in the past', async () => {
+    const noteId = '11111111-1111-4111-8111-111111111111';
+    const client = mockClient([{ id: noteId }]);
+    const deps = dependencies(client, { id: 'user-1', email: 'user@test' });
+    deps.readJson = vi.fn(async () => ({ expiresAt: new Date(Date.now() - 60000).toISOString() }));
+    const url = new URL(`https://example.test/api/notes/${noteId}/share`);
+    const result = await handleNotesApi(request('POST'), mockResponse(), url, deps);
+    expect(result).toMatchObject({ status: 400 });
   });
 
   it('revokes an existing share token', async () => {
-    const client = mockClient([], [{ deleted: true }]);
+    const noteId = '11111111-1111-4111-8111-111111111111';
+    const client = mockClient([{ id: noteId }]);
     const deps = dependencies(client, { id: 'user-1', email: 'user@test' });
-    const url = new URL('https://example.test/api/notes/note-1/share');
-    const result = await handleNotesApi(request('POST'), response, url, deps, async () => ({ revoke: true }));
-    expect(result).toMatchObject({ status: 200 });
-    expect(client.query.mock.calls[1][0]).toContain('DELETE FROM public.note_shares');
+    deps.readJson = vi.fn(async () => ({ revoke: true }));
+    const url = new URL(`https://example.test/api/notes/${noteId}/share`);
+    const result = await handleNotesApi(request('POST'), mockResponse(), url, deps);
+    expect(result).toMatchObject({ status: 200, revoked: true });
+    expect(client.query.mock.calls.some((call) => call[0].includes('DELETE FROM public.note_shares'))).toBe(true);
   });
 
   it('serves the HTML share page without authentication and escapes HTML in title and content', async () => {
@@ -91,7 +110,6 @@ describe('private notes API', () => {
     expect(res.status).toBe(200);
     const html = res.body;
     expect(result).toMatchObject({ status: 200 });
-    const html = result.body;
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
     expect(html).not.toContain('<script>alert(1)</script>');
     expect(html).toContain('Linha 1<br>Linha 2');
