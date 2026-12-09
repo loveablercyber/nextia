@@ -148,7 +148,7 @@ export async function handleNotesApi(req, res, url, { dbClient, getSessionProfil
     const match = url.pathname.match(/^\/api\/notes\/([0-9a-f-]{36})(?:\/(share))?$/i);
     if (!match || !validUuid(match[1])) return json(res, 404, { error: 'Rota de notas não encontrada.' });
     const [, id, action] = match;
-    const owned = (await client.query('SELECT n.*, c.name AS category_name FROM public.notes n LEFT JOIN public.note_categories c ON c.id=n.category_id WHERE n.id=$1 AND user_id=$2', [id, profile.id])).rows[0];
+    const owned = (await client.query('SELECT n.*, c.name AS category_name FROM public.notes n LEFT JOIN public.note_categories c ON c.id=n.category_id WHERE n.id=$1 AND n.user_id=$2', [id, profile.id])).rows[0];
     if (!owned) return json(res, 404, { error: 'Nota não encontrada.' });
     if (action === 'share' && req.method === 'POST') {
       const body = await readJson(req);
