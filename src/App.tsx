@@ -82,6 +82,7 @@ const AdminEngagementsPage = lazy(() => import('./pages/admin/AdminEngagementsPa
 const AdminDomainsPage = lazy(() => import('./pages/admin/AdminDomainsPage'));
 const AdminMigrationIssuesPage = lazy(() => import('./pages/admin/AdminMigrationIssuesPage'));
 const AdminNotesPage = lazy(() => import('./pages/admin/AdminNotesPage'));
+const AdminPersonalFinancePage = lazy(() => import('./pages/admin/AdminPersonalFinancePage'));
 const AdminTechnicalResourcesPage = lazy(() => import('./pages/admin/AdminTechnicalResourcesPage'));
 const AdminCatalogPage = lazy(() => import('./pages/admin/AdminCatalogPage'));
 const AdminModelsPage = lazy(() => import('./pages/admin/AdminModelsPage'));
@@ -635,6 +636,7 @@ function AppRoutes() {
       />
 
       <Route path="/admin/notas" element={<AdminContainer title="Notas privadas"><AdminNotesPage /></AdminContainer>} />
+      <Route path="/admin/financeiro" element={<AdminContainer title="Finanças Pessoais"><AdminPersonalFinancePage /></AdminContainer>} />
 
       {/* ===== CRM Routes ===== */}
       <Route

@@ -1,5 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { handleNotesApi, isNotesApiPath } from './notes-api.js';
+import { handlePersonalFinanceApi, isPersonalFinanceApiPath } from './personal-finance-api.js';
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, unlinkSync, cpSync, rmSync } from 'node:fs';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
@@ -5440,6 +5441,9 @@ createServer(async (req, res) => {
     }
     if (isNotesApiPath(url.pathname)) {
       return await handleNotesApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
+    }
+    if (isPersonalFinanceApiPath(url.pathname)) {
+      return await handlePersonalFinanceApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
     }
     if (isAppApiPath(url.pathname)) {
       return await handleAppApi(req, res, url, { dbClient, ensurePartnerSchema, ensureSupportSchema, getSessionProfile, json, readJson, appBaseUrl, sendSupportTicketEmail, tryAutomaticSupportReply });
