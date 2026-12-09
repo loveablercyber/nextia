@@ -4,28 +4,43 @@ export function isNotesApiPath(pathname) {
   return pathname === '/api/notes' || pathname.startsWith('/api/notes/') || pathname.startsWith('/api/public/notes/') || pathname.startsWith('/notas/compartilhada/');
 }
 
+let notesSchemaReady;
+
+export function resetNotesSchemaCache() {
+  notesSchemaReady = undefined;
+}
+
 export async function ensureNotesSchema(client) {
-  await client.query(`
-    CREATE TABLE IF NOT EXISTS public.notes (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-      title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', tags TEXT[] NOT NULL DEFAULT '{}',
-      archived BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS notes_user_updated_idx ON public.notes(user_id, updated_at DESC);
-    CREATE INDEX IF NOT EXISTS notes_tags_idx ON public.notes USING GIN(tags);
-    CREATE TABLE IF NOT EXISTS public.note_categories (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-      name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS note_categories_user_name_idx ON public.note_categories(user_id, lower(name));
-    ALTER TABLE public.notes ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES public.note_categories(id) ON DELETE SET NULL;
-    CREATE INDEX IF NOT EXISTS notes_category_idx ON public.notes(category_id) WHERE category_id IS NOT NULL;
-    CREATE TABLE IF NOT EXISTS public.note_shares (
-      id UUID PRIMARY KEY DEFAULT gen_random_uuid(), note_id UUID NOT NULL REFERENCES public.notes(id) ON DELETE CASCADE,
-      token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS note_shares_note_id_idx ON public.note_shares(note_id);
-  `);
+  if (notesSchemaReady) return notesSchemaReady;
+  notesSchemaReady = (async () => {
+    try {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS public.notes (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+          title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', tags TEXT[] NOT NULL DEFAULT '{}',
+          archived BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS notes_user_updated_idx ON public.notes(user_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS notes_tags_idx ON public.notes USING GIN(tags);
+        CREATE TABLE IF NOT EXISTS public.note_categories (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS note_categories_user_name_idx ON public.note_categories(user_id, lower(name));
+        ALTER TABLE public.notes ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES public.note_categories(id) ON DELETE SET NULL;
+        CREATE INDEX IF NOT EXISTS notes_category_idx ON public.notes(category_id) WHERE category_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS public.note_shares (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(), note_id UUID NOT NULL REFERENCES public.notes(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS note_shares_note_id_idx ON public.note_shares(note_id);
+      `);
+    } catch (error) {
+      notesSchemaReady = undefined;
+      throw error;
+    }
+  })();
+  return notesSchemaReady;
 }
 
 const cleanTags = (tags) => [...new Set((Array.isArray(tags) ? tags : []).map((tag) => String(tag).trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 50)).filter(Boolean))].slice(0, 30);

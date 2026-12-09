@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { handleNotesApi, isNotesApiPath } from './notes-api.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ensureNotesSchema, handleNotesApi, isNotesApiPath, resetNotesSchemaCache } from './notes-api.js';
 
 function mockClient(rows = []) {
   return {
@@ -28,6 +28,27 @@ function mockResponse() {
 }
 
 describe('private notes API', () => {
+  beforeEach(() => {
+    resetNotesSchemaCache();
+  });
+  it('runs notes schema initialization only once for concurrent requests', async () => {
+    let finishQuery;
+    const client = { query: vi.fn(() => new Promise((resolve) => { finishQuery = resolve; })) };
+    const first = ensureNotesSchema(client);
+    const second = ensureNotesSchema(client);
+    expect(client.query).toHaveBeenCalledOnce();
+    finishQuery({ rows: [] });
+    await Promise.all([first, second]);
+    expect(client.query).toHaveBeenCalledOnce();
+  });
+
+  it('retries notes schema initialization after a failure', async () => {
+    const client = { query: vi.fn().mockRejectedValueOnce(new Error('temporary failure')).mockResolvedValueOnce({ rows: [] }) };
+    await expect(ensureNotesSchema(client)).rejects.toThrow('temporary failure');
+    await expect(ensureNotesSchema(client)).resolves.toBeUndefined();
+    expect(client.query).toHaveBeenCalledTimes(2);
+  });
+
   it('matches private note, public share, and HTML share routes', () => {
     expect(isNotesApiPath('/api/notes')).toBe(true);
     expect(isNotesApiPath('/api/notes/some-id/share')).toBe(true);
