@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Archive, FilePlus2, LoaderCircle, Search, StickyNote, Trash2 } from 'lucide-react';
+import { Archive, FilePlus2, FolderPlus, LoaderCircle, Pencil, Search, StickyNote, Trash2 } from 'lucide-react';
 
 type Note = {
   id: string;
@@ -8,6 +8,15 @@ type Note = {
   tags: string[];
   archived: boolean;
   updated_at: string;
+  category_id?: string | null;
+  category_name?: string | null;
+};
+
+type NoteCategory = {
+  id: string;
+  name: string;
+  note_count?: number;
+  archived_count?: number;
 };
 
 async function notesRequest<T>(url: string, init?: RequestInit): Promise<T> {
@@ -29,6 +38,11 @@ export default function AdminNotesPage() {
   const [tagsText, setTagsText] = useState('');
   const [search, setSearch] = useState('');
   const [archived, setArchived] = useState(false);
+  const [categoryId, setCategoryId] = useState('all');
+  const [categories, setCategories] = useState<NoteCategory[]>([]);
+  const [categoryName, setCategoryName] = useState('');
+  const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -36,12 +50,18 @@ export default function AdminNotesPage() {
   const [shareExpiresAt, setShareExpiresAt] = useState('');
   const [shareUrl, setShareUrl] = useState('');
 
+  const loadCategories = useCallback(async () => {
+    const data = await notesRequest<{ categories: NoteCategory[] }>('/api/notes/categories');
+    setCategories(data.categories);
+  }, []);
+
   const loadNotes = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
       const query = new URLSearchParams({ archived: String(archived) });
       if (search.trim()) query.set('q', search.trim());
+      if (categoryId !== 'all') query.set('categoryId', categoryId);
       const data = await notesRequest<{ notes: Note[] }>(`/api/notes?${query}`);
       setNotes(data.notes);
       if (selectedId && !data.notes.some((note) => note.id === selectedId)) {
@@ -49,24 +69,29 @@ export default function AdminNotesPage() {
         setTitle('');
         setContent('');
         setTagsText('');
+        setSelectedCategoryId(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao carregar notas.');
     } finally {
       setLoading(false);
     }
-  }, [archived, search, selectedId]);
+  }, [archived, categoryId, search, selectedId]);
 
   useEffect(() => {
     document.title = 'Notas privadas — Nextia';
     void loadNotes();
-  }, [loadNotes]);
+    void loadCategories().catch((err) => {
+      setError(err instanceof Error ? err.message : 'Falha ao carregar categorias.');
+    });
+  }, [loadNotes, loadCategories]);
 
   const startNew = () => {
     setSelectedId(null);
     setTitle('');
     setContent('');
     setTagsText('');
+    setSelectedCategoryId(null);
     setNotice('');
     setShareExpiresAt('');
     setShareUrl('');
@@ -77,7 +102,55 @@ export default function AdminNotesPage() {
     setTitle(note.title);
     setContent(note.content);
     setTagsText(note.tags.join(', '));
+    setSelectedCategoryId(note.category_id ?? null);
     setNotice('');
+  };
+
+  const resetCategoryForm = () => {
+    setCategoryName('');
+    setEditingCategoryId(null);
+  };
+
+  const saveCategory = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const name = categoryName.trim();
+    if (!name) return;
+    setError('');
+    setNotice('');
+    try {
+      if (editingCategoryId) {
+        await notesRequest(`/api/notes/categories/${editingCategoryId}`, { method: 'PATCH', body: JSON.stringify({ name }) });
+        setNotice('Categoria renomeada.');
+      } else {
+        await notesRequest('/api/notes/categories', { method: 'POST', body: JSON.stringify({ name }) });
+        setNotice('Categoria criada.');
+      }
+      resetCategoryForm();
+      await loadCategories();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao salvar categoria.');
+    }
+  };
+
+  const startEditCategory = (category: NoteCategory) => {
+    setEditingCategoryId(category.id);
+    setCategoryName(category.name);
+  };
+
+  const deleteCategory = async (category: NoteCategory) => {
+    if (!window.confirm(`Excluir a categoria “${category.name}”? As notas continuarão existindo, mas ficarão sem categoria.`)) return;
+    setError('');
+    setNotice('');
+    try {
+      await notesRequest(`/api/notes/categories/${category.id}`, { method: 'DELETE' });
+      if (categoryId === category.id) setCategoryId('all');
+      if (selectedCategoryId === category.id) setSelectedCategoryId(null);
+      if (editingCategoryId === category.id) resetCategoryForm();
+      setNotice('Categoria excluída.');
+      await Promise.all([loadCategories(), loadNotes()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao excluir categoria.');
+    }
   };
 
   const saveNote = async (event: React.FormEvent) => {
@@ -85,7 +158,7 @@ export default function AdminNotesPage() {
     setSaving(true);
     setError('');
     setNotice('');
-    const payload = { title, content, tags: tagsText.split(',').map((tag) => tag.trim()).filter(Boolean) };
+    const payload = { title, content, tags: tagsText.split(',').map((tag) => tag.trim()).filter(Boolean), categoryId: selectedCategoryId };
     try {
       if (selectedId) {
         const data = await notesRequest<{ note: Note }>(`/api/notes/${selectedId}`, { method: 'PATCH', body: JSON.stringify(payload) });
@@ -181,6 +254,23 @@ export default function AdminNotesPage() {
               {archived ? 'Arquivadas' : 'Ativas'}
             </button>
           </div>
+          <label className="block">
+            <span className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Filtrar por categoria</span>
+            <select value={categoryId} onChange={(event) => setCategoryId(event.target.value)} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-violet-500">
+              <option value="all">Todas as categorias</option>
+              <option value="none">Sem categoria</option>
+              {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+            </select>
+          </label>
+          <section className="space-y-3 border-t border-slate-100 pt-3">
+            <h3 className="text-xs font-bold uppercase tracking-wide text-slate-500">Gerenciar categorias</h3>
+            <form onSubmit={saveCategory} className="flex gap-2">
+              <input value={categoryName} onChange={(event) => setCategoryName(event.target.value)} maxLength={80} required placeholder={editingCategoryId ? 'Renomear categoria' : 'Nova categoria'} className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-violet-500" />
+              <button type="submit" aria-label={editingCategoryId ? 'Salvar nome da categoria' : 'Criar categoria'} className="inline-flex items-center justify-center gap-1 rounded-lg bg-violet-700 px-3 py-2 text-sm font-semibold text-white hover:bg-violet-800"><FolderPlus className="h-4 w-4" />{editingCategoryId ? 'Salvar' : 'Criar'}</button>
+              {editingCategoryId && <button type="button" onClick={resetCategoryForm} className="rounded-lg border border-slate-200 px-2 text-xs text-slate-600">Cancelar</button>}
+            </form>
+            {categories.length > 0 ? <ul className="space-y-1">{categories.map((category) => <li key={category.id} className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-sm"><span className="min-w-0 truncate">{category.name} <span className="text-xs text-slate-400">({category.note_count ?? 0})</span></span><span className="flex shrink-0 gap-1"><button type="button" onClick={() => startEditCategory(category)} aria-label={`Renomear ${category.name}`} className="rounded p-1.5 text-slate-500 hover:bg-white hover:text-violet-700"><Pencil className="h-4 w-4" /></button><button type="button" onClick={() => void deleteCategory(category)} aria-label={`Excluir ${category.name}`} className="rounded p-1.5 text-slate-500 hover:bg-white hover:text-red-700"><Trash2 className="h-4 w-4" /></button></span></li>)}</ul> : <p className="text-xs text-slate-400">Nenhuma categoria criada.</p>}
+          </section>
           {loading ? <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500"><LoaderCircle className="h-4 w-4 animate-spin" /> Carregando notas...</div> : notes.length ? (
             <ul className="max-h-[560px] space-y-2 overflow-y-auto">
               {notes.map((note) => (
@@ -208,6 +298,13 @@ export default function AdminNotesPage() {
           <div>
             <label htmlFor="note-tags" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Tags (separadas por vírgula)</label>
             <input id="note-tags" value={tagsText} onChange={(event) => setTagsText(event.target.value)} placeholder="ideias, tarefas" className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-violet-500" />
+          </div>
+          <div>
+            <label htmlFor="note-category" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Categoria</label>
+            <select id="note-category" value={selectedCategoryId ?? ''} onChange={(event) => setSelectedCategoryId(event.target.value || null)} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-violet-500">
+              <option value="">Sem categoria</option>
+              {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+            </select>
           </div>
           <div className="space-y-3 border-t border-slate-100 pt-4">
             {selectedId && (
