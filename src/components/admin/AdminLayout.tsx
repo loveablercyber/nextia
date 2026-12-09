@@ -113,6 +113,7 @@ const navGroups: NavGroup[] = [
       { to: '/admin/dominios', icon: Database, label: 'Gestor de Domínios' },
       { to: '/admin/integridade-dados', icon: Database, label: 'Fila de Integridade' },
       { to: '/admin/notas', icon: StickyNote, label: 'Notas privadas' },
+      { to: '/admin/financeiro', icon: DollarSign, label: 'Finanças Pessoais' },
     ],
   },
   {
