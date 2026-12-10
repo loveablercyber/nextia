@@ -238,7 +238,7 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
         summary: {
           totalIncome: Number(totalsRow.total_income),
           totalExpense: Number(totalsRow.total_expense),
-          netBalance: Number((Number(totalsRow.total_income) - Number(totalsRow.total_expense)).toFixed(2)),
+          netBalance: Math.round((Number(totalsRow.total_income) - Number(totalsRow.total_expense) - Number(monthlyInstallmentsTotal) + Number(remainingInstallmentsTotal)) * 100) / 100,
           incomeCount: totalsRow.income_count,
           expenseCount: totalsRow.expense_count,
           monthlyInstallmentsTotal: Number(monthlyInstallmentsTotal.toFixed(2)),
@@ -256,6 +256,7 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
       const type = url.searchParams.get('type');
       const categoryId = url.searchParams.get('categoryId');
       const q = cleanText(url.searchParams.get('q') || '', 120);
+      const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '50', 10) || 50, 1), 500);
 
       const conditions = ['t.user_id=$1'];
       const params = [profile.id];
@@ -286,7 +287,7 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
            LEFT JOIN public.personal_finance_categories c ON c.id=t.category_id
            WHERE ${conditions.join(' AND ')}
            ORDER BY t.occurred_on DESC, t.created_at DESC
-           LIMIT 500`,
+           LIMIT ${limit}`,
           params,
         )
       ).rows;
@@ -510,3 +511,4 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
     await client.end();
   }
 }
+
