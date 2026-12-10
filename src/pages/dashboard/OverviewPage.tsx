@@ -9,6 +9,7 @@ import { useServiceEngagements } from '../../context/ServiceEngagementContext';
 import { useAuth } from '../../context/AuthContext';
 import { statusConfig } from '../../types/project';
 import Button from '../../components/ui/Button';
+import RecentTransactionsWidget from '../../components/dashboard/RecentTransactionsWidget';
 
 interface ClientOrder {
   id: string;
@@ -336,6 +337,11 @@ export default function OverviewPage() {
           </div>
         )}
       </div>
+
+      {/* Últimos lançamentos financeiros */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <RecentTransactionsWidget limit={5} />
+      </section>
     </div>
   );
 }

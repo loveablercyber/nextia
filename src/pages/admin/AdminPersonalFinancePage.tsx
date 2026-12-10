@@ -102,6 +102,7 @@ export default function AdminPersonalFinancePage() {
 
   const [summary, setSummary] = useState<SummaryData | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [recentTransactions, setRecentTransactions] = useState<Transaction[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [recurrences, setRecurrences] = useState<Recurrence[]>([]);
@@ -139,25 +140,28 @@ export default function AdminPersonalFinancePage() {
     setLoading(true);
     setError(null);
     try {
-      const [sumRes, txRes, catRes, budRes, recRes, instRes] = await Promise.all([
+      const [sumRes, txRes, catRes, budRes, recRes, instRes, recentRes] = await Promise.all([
         fetch(`/api/personal-finance/summary?month=${month}`),
         fetch(`/api/personal-finance/transactions?month=${month}`),
         fetch('/api/personal-finance/categories'),
         fetch(`/api/personal-finance/budgets?month=${month}`),
         fetch('/api/personal-finance/recurrences'),
         fetch('/api/personal-finance/installments'),
+        fetch('/api/personal-finance/transactions?limit=10'),
       ]);
       if (!sumRes.ok) throw new Error('Falha ao carregar dados financeiros.');
-      const [sumData, txData, catData, budData, recData, instData] = await Promise.all([
+      const [sumData, txData, catData, budData, recData, instData, recentData] = await Promise.all([
         sumRes.json(),
         txRes.json(),
         catRes.json(),
         budRes.json(),
         recRes.json(),
         instRes.json(),
+        recentRes.json(),
       ]);
       setSummary(sumData);
       setTransactions(txData.transactions || []);
+      setRecentTransactions(recentData.transactions || []);
       setCategories(catData.categories || []);
       setBudgets(budData.budgets || []);
       setRecurrences(recData.recurrences || []);
@@ -392,6 +396,58 @@ export default function AdminPersonalFinancePage() {
                   <p className="text-sm text-slate-500">Nenhuma parcela futura em aberto.</p>
                 )}
               </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-slate-900">Últimas Movimentações</h2>
+              <button
+                type="button"
+                onClick={() => setTab('transactions')}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800"
+              >
+                Ver todos
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b border-slate-200 text-xs uppercase text-slate-500">
+                  <tr>
+                    <th className="py-2">Data</th>
+                    <th className="py-2">Descrição</th>
+                    <th className="py-2">Categoria</th>
+                    <th className="py-2">Tipo</th>
+                    <th className="py-2 text-right">Valor</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {recentTransactions.map((tx) => (
+                    <tr key={tx.id}>
+                      <td className="py-2.5 text-slate-500">{tx.occurred_on_iso}</td>
+                      <td className="py-2.5 font-medium text-slate-800">{tx.description}</td>
+                      <td className="py-2.5">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-700">
+                          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: tx.category_color || '#64748b' }} />
+                          {tx.category_name || 'Sem categoria'}
+                        </span>
+                      </td>
+                      <td className="py-2.5">
+                        <span className={`inline-flex items-center gap-1 text-xs font-medium ${tx.type === 'income' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {tx.type === 'income' ? <ArrowUpCircle className="h-3.5 w-3.5" /> : <ArrowDownCircle className="h-3.5 w-3.5" />}
+                          {tx.type === 'income' ? 'Crédito' : 'Débito'}
+                        </span>
+                      </td>
+                      <td className={`py-2.5 text-right font-semibold ${tx.type === 'income' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                        {tx.type === 'income' ? '+' : '-'} {brl(tx.amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {recentTransactions.length === 0 && (
+                <p className="py-6 text-center text-sm text-slate-500">Nenhuma movimentação registrada ainda.</p>
+              )}
             </div>
           </div>
         </div>
