@@ -36,6 +36,8 @@ export async function ensurePersonalFinanceSchema(client) {
           occurred_on DATE NOT NULL,
           source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'recurrence', 'installment', 'seed')),
           notes TEXT NOT NULL DEFAULT '',
+          paid BOOLEAN NOT NULL DEFAULT FALSE,
+          paid_on DATE,
           recurrence_id UUID,
           installment_id UUID,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -43,6 +45,8 @@ export async function ensurePersonalFinanceSchema(client) {
         );
         CREATE INDEX IF NOT EXISTS pf_transactions_user_date_idx ON public.personal_finance_transactions(user_id, occurred_on DESC);
         CREATE INDEX IF NOT EXISTS pf_transactions_category_idx ON public.personal_finance_transactions(category_id) WHERE category_id IS NOT NULL;
+        ALTER TABLE public.personal_finance_transactions ADD COLUMN IF NOT EXISTS paid BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE public.personal_finance_transactions ADD COLUMN IF NOT EXISTS paid_on DATE;
         CREATE TABLE IF NOT EXISTS public.personal_finance_budgets (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
@@ -80,10 +84,14 @@ export async function ensurePersonalFinanceSchema(client) {
           remaining_amount NUMERIC(12, 2) NOT NULL CHECK (remaining_amount >= 0),
           total_amount NUMERIC(12, 2) NOT NULL CHECK (total_amount >= 0),
           reference_month TEXT NOT NULL DEFAULT '2026-12',
+          paid BOOLEAN NOT NULL DEFAULT FALSE,
+          paid_on DATE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS pf_installments_user_idx ON public.personal_finance_installments(user_id, remaining_installments DESC);
+        ALTER TABLE public.personal_finance_installments ADD COLUMN IF NOT EXISTS paid BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE public.personal_finance_installments ADD COLUMN IF NOT EXISTS paid_on DATE;
       `);
     } catch (error) {
       schemaReady = undefined;
@@ -194,7 +202,7 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
                   t.type, COALESCE(SUM(t.amount), 0)::numeric(12,2) AS total, COUNT(*)::int AS count
            FROM public.personal_finance_transactions t
            LEFT JOIN public.personal_finance_categories c ON c.id=t.category_id
-           WHERE t.user_id=$1 AND t.occurred_on >= $2::date AND t.occurred_on < $3::date
+           WHERE t.user_id=$1 AND t.paid=FALSE AND t.occurred_on >= $2::date AND t.occurred_on < $3::date
            GROUP BY c.id, c.name, c.color, t.type
            ORDER BY total DESC`,
           [profile.id, start, next],
@@ -207,7 +215,7 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
                   COALESCE(SUM(amount) FILTER (WHERE type='income'), 0)::numeric(12,2) AS income,
                   COALESCE(SUM(amount) FILTER (WHERE type='expense'), 0)::numeric(12,2) AS expense
            FROM public.personal_finance_transactions
-           WHERE user_id=$1 AND occurred_on >= $2::date AND occurred_on < $3::date
+           WHERE user_id=$1 AND paid=FALSE AND occurred_on >= $2::date AND occurred_on < $3::date
            GROUP BY occurred_on
            ORDER BY occurred_on ASC`,
           [profile.id, start, next],
@@ -221,14 +229,17 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
         )
       ).rows;
 
-      const monthlyInstallmentsTotal = installments.reduce((sum, item) => sum + Number(item.installment_amount || 0), 0);
-      const remainingInstallmentsTotal = installments.reduce((sum, item) => sum + Number(item.remaining_amount || 0), 0);
+      const openInstallments = installments.filter((item) => !item.paid && Number(item.remaining_installments) > 0);
+      const monthIndex = (value) => { const [year, monthNumber] = String(value || '2026-12').split('-').map(Number); return year * 12 + monthNumber; };
+      const monthlyInstallmentsTotal = openInstallments.filter((item) => monthIndex(month) >= monthIndex(item.reference_month) && monthIndex(month) < monthIndex(item.reference_month) + Number(item.remaining_installments)).reduce((sum, item) => sum + Number(item.installment_amount || 0), 0);
+      const remainingInstallmentsTotal = openInstallments.reduce((sum, item) => sum + Number(item.remaining_amount || 0), 0);
+      const totalPayable = Number(totalsRow.total_expense) + remainingInstallmentsTotal - Number(totalsRow.total_income);
 
       const futureProjection = [];
       for (let offset = 1; offset <= 4; offset += 1) {
-        const targetMonth = addMonths('2026-12', offset);
+        const targetMonth = addMonths(month, offset);
         const total = installments
-          .filter((item) => Number(item.remaining_installments) >= offset)
+          .filter((item) => !item.paid && monthIndex(targetMonth) >= monthIndex(item.reference_month) && monthIndex(targetMonth) < monthIndex(item.reference_month) + Number(item.remaining_installments))
           .reduce((sum, item) => sum + Number(item.installment_amount || 0), 0);
         if (total > 0) futureProjection.push({ month: targetMonth, total: Number(total.toFixed(2)) });
       }
@@ -238,11 +249,13 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
         summary: {
           totalIncome: Number(totalsRow.total_income),
           totalExpense: Number(totalsRow.total_expense),
-          netBalance: Math.round((Number(totalsRow.total_income) - Number(totalsRow.total_expense) - Number(monthlyInstallmentsTotal) + Number(remainingInstallmentsTotal)) * 100) / 100,
+          netBalance: Math.round((Number(totalsRow.total_income) - Number(totalsRow.total_expense) - Number(monthlyInstallmentsTotal)) * 100) / 100,
+          totalPayable: Math.round(totalPayable * 100) / 100,
           incomeCount: totalsRow.income_count,
           expenseCount: totalsRow.expense_count,
           monthlyInstallmentsTotal: Number(monthlyInstallmentsTotal.toFixed(2)),
           remainingInstallmentsTotal: Number(remainingInstallmentsTotal.toFixed(2)),
+          totalPurchasesAmount: Number(installments.reduce((sum, item) => sum + Number(item.total_amount || 0), 0).toFixed(2)),
         },
         byCategory,
         dailySeries,
@@ -326,6 +339,17 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
         ).rows[0];
         if (!existing) return json(res, 404, { error: 'Movimento não encontrado.' });
 
+        if (typeof body.paid === 'boolean') {
+          const payment = await client.query(
+            `UPDATE public.personal_finance_transactions
+             SET paid=$3, paid_on=CASE WHEN $3 THEN COALESCE($4::date, CURRENT_DATE) ELSE NULL END, updated_at=NOW()
+             WHERE id=$1 AND user_id=$2
+             RETURNING *, to_char(occurred_on, 'YYYY-MM-DD') AS occurred_on_iso, to_char(paid_on, 'YYYY-MM-DD') AS paid_on_iso`,
+            [txId, profile.id, body.paid, validDate(body.paidOn) ? body.paidOn : null],
+          );
+          return json(res, 200, { transaction: payment.rows[0] });
+        }
+
         const type = body.type === 'income' || body.type === 'expense' ? body.type : existing.type;
         const description = body.description !== undefined ? cleanText(body.description, 160) : existing.description;
         const amount = body.amount !== undefined ? Number(body.amount) : Number(existing.amount);
@@ -347,9 +371,9 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
         return json(res, 200, { transaction: updated.rows[0] });
       }
       if (req.method === 'DELETE') {
-        const del = await client.query('DELETE FROM public.personal_finance_transactions WHERE id=$1 AND user_id=$2', [txId, profile.id]);
-        if (!del.rowCount) return json(res, 404, { error: 'Movimento não encontrado.' });
-        return json(res, 200, { deleted: true });
+        const deleted = await client.query(`UPDATE public.personal_finance_transactions SET paid=TRUE, paid_on=CURRENT_DATE, updated_at=NOW() WHERE id=$1 AND user_id=$2`, [txId, profile.id]);
+        if (!deleted.rowCount) return json(res, 404, { error: 'Movimento não encontrado.' });
+        return json(res, 200, { paid: true });
       }
     }
 
@@ -493,6 +517,42 @@ export async function handlePersonalFinanceApi(req, res, url, { dbClient, getSes
     }
 
     // Installments
+    if (url.pathname === '/api/personal-finance/installments' && req.method === 'POST') {
+      const body = await readJson(req);
+      const description = cleanText(body.description, 160);
+      const totalAmount = Number(body.totalAmount);
+      const totalInstallments = Math.floor(Number(body.totalInstallments));
+      const purchaseDate = validDate(body.purchaseDate) ? body.purchaseDate : new Date().toISOString().slice(0, 10);
+      const referenceMonth = validMonth(body.referenceMonth) ? body.referenceMonth : addMonths(purchaseDate.slice(0, 7), 1);
+      const categoryId = validUuid(body.categoryId) ? body.categoryId : null;
+      if (!description || !Number.isFinite(totalAmount) || totalAmount <= 0 || !Number.isInteger(totalInstallments) || totalInstallments < 1 || totalInstallments > 120) {
+        return json(res, 400, { error: 'Descrição, valor e número de parcelas válidos são obrigatórios.' });
+      }
+      const installmentAmount = Math.round((totalAmount / totalInstallments) * 100) / 100;
+      const remainderCents = Math.round((totalAmount - installmentAmount * totalInstallments) * 100);
+      const remainingAmount = Number((totalAmount - installmentAmount * totalInstallments).toFixed(2));
+      const result = await client.query(
+        `INSERT INTO public.personal_finance_installments(user_id, category_id, purchase_date, description, current_installment, total_installments, installment_amount, remaining_installments, remaining_amount, total_amount, reference_month)
+         VALUES($1, $2, $3, $4, 1, $5, $6, $5, $7, $8, $9)
+         RETURNING *, to_char(purchase_date, 'YYYY-MM-DD') AS purchase_date_iso`,
+        [profile.id, categoryId, purchaseDate, description, totalInstallments, Number((installmentAmount + remainderCents / 100).toFixed(2)), remainingAmount, totalAmount, referenceMonth],
+      );
+      return json(res, 201, { installment: result.rows[0] });
+    }
+
+    const installmentMatch = url.pathname.match(/^\/api\/personal-finance\/installments\/([0-9a-f-]{36})$/i);
+    if (installmentMatch && validUuid(installmentMatch[1]) && req.method === 'PATCH') {
+      const body = await readJson(req);
+      if (typeof body.paid !== 'boolean') return json(res, 400, { error: 'Informe se o parcelamento foi pago.' });
+      const result = await client.query(
+        `UPDATE public.personal_finance_installments SET paid=$3, paid_on=CASE WHEN $3 THEN COALESCE($4::date, CURRENT_DATE) ELSE NULL END, updated_at=NOW()
+         WHERE id=$1 AND user_id=$2 RETURNING *, to_char(purchase_date, 'YYYY-MM-DD') AS purchase_date_iso`,
+        [installmentMatch[1], profile.id, body.paid, validDate(body.paidOn) ? body.paidOn : null],
+      );
+      if (!result.rows[0]) return json(res, 404, { error: 'Parcelamento não encontrado.' });
+      return json(res, 200, { installment: result.rows[0] });
+    }
+
     if (url.pathname === '/api/personal-finance/installments' && req.method === 'GET') {
       const rows = (
         await client.query(

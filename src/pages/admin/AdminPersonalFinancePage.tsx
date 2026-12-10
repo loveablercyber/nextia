@@ -34,6 +34,7 @@ interface Transaction {
   occurred_on_iso: string;
   source: string;
   notes: string;
+  paid: boolean;
 }
 
 interface Budget {
@@ -67,6 +68,7 @@ interface Installment {
   remaining_installments: number;
   remaining_amount: string | number;
   total_amount: string | number;
+  paid: boolean;
 }
 
 interface SummaryData {
@@ -79,6 +81,8 @@ interface SummaryData {
     expenseCount: number;
     monthlyInstallmentsTotal: number;
     remainingInstallmentsTotal: number;
+    totalPayable: number;
+    totalPurchasesAmount: number;
   };
   byCategory: Array<{ id: string | null; name: string; color: string; type: string; total: string | number; count: number }>;
   futureProjection: Array<{ month: string; total: number }>;
@@ -130,6 +134,10 @@ export default function AdminPersonalFinancePage() {
   const [recFreq, setRecFreq] = useState<'daily' | 'weekly' | 'monthly' | 'yearly'>('monthly');
   const [recNextRun, setRecNextRun] = useState(() => new Date().toISOString().slice(0, 10));
   const [recCatId, setRecCatId] = useState('');
+  const [installmentDescription, setInstallmentDescription] = useState('');
+  const [installmentTotalAmount, setInstallmentTotalAmount] = useState('');
+  const [installmentCount, setInstallmentCount] = useState('');
+  const [installmentDate, setInstallmentDate] = useState(() => new Date().toISOString().slice(0, 10));
 
   // Category form
   const [catName, setCatName] = useState('');
@@ -236,6 +244,29 @@ export default function AdminPersonalFinancePage() {
       setRecAmount('');
       await loadAll();
     }
+  };
+
+  const handleTogglePaid = async (id: string, paid: boolean) => {
+    const response = await fetch(`/api/personal-finance/transactions/${id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paid }),
+    });
+    if (response.ok) await loadAll();
+  };
+
+  const handleAddInstallment = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const response = await fetch('/api/personal-finance/installments', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ description: installmentDescription, totalAmount: Number(installmentTotalAmount), totalInstallments: Number(installmentCount), purchaseDate: installmentDate }),
+    });
+    if (response.ok) { setInstallmentDescription(''); setInstallmentTotalAmount(''); setInstallmentCount(''); await loadAll(); }
+  };
+
+  const handleToggleInstallmentPaid = async (id: string, paid: boolean) => {
+    const response = await fetch(`/api/personal-finance/installments/${id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paid }),
+    });
+    if (response.ok) await loadAll();
   };
 
   const handleRunRecurrences = async () => {
@@ -345,15 +376,16 @@ export default function AdminPersonalFinancePage() {
               <div className="mt-2 text-2xl font-bold text-rose-600">{brl(summary.summary.totalExpense)}</div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-sm text-slate-500">Saldo do Mês</div>
-              <div className={`mt-2 text-2xl font-bold ${summary.summary.netBalance >= 0 ? 'text-slate-900' : 'text-rose-600'}`}>
-                {brl(summary.summary.netBalance)}
+              <div className="flex items-center justify-between text-sm text-slate-500">
+                <span>Total parcelado em aberto</span>
+                <CreditCard className="w-5 h-5 text-amber-500" />
               </div>
+              <div className="mt-2 text-2xl font-bold text-slate-900">{brl(summary.summary.remainingInstallmentsTotal)}</div>
+              <div className="text-xs text-slate-500">Parcelas deste mês: {brl(summary.summary.monthlyInstallmentsTotal)}</div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="text-sm text-slate-500">Parcelas (Mês / Restante)</div>
-              <div className="mt-2 text-lg font-bold text-slate-900">{brl(summary.summary.monthlyInstallmentsTotal)}</div>
-              <div className="text-xs text-slate-500">Em aberto: {brl(summary.summary.remainingInstallmentsTotal)}</div>
+              <div className="text-sm text-slate-500">Total geral a vencer</div>
+              <div className="mt-2 text-2xl font-bold text-rose-600">{brl(summary.summary.totalPayable)}</div>
             </div>
           </div>
 
@@ -482,7 +514,7 @@ export default function AdminPersonalFinancePage() {
                   <th className="py-2">Descrição</th>
                   <th className="py-2">Categoria</th>
                   <th className="py-2 text-right">Valor</th>
-                  <th className="py-2 text-right">Ações</th>
+                  <th className="py-2 text-right">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -500,14 +532,7 @@ export default function AdminPersonalFinancePage() {
                       {tx.type === 'income' ? '+' : '-'} {brl(tx.amount)}
                     </td>
                     <td className="py-2.5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteTransaction(tx.id)}
-                        className="text-slate-400 hover:text-rose-600"
-                        title="Remover"
-                      >
-                        <Trash2 className="w-4 h-4 inline" />
-                      </button>
+<button type="button" onClick={() => void handleTogglePaid(tx.id, !tx.paid)} className="rounded-md border px-2 py-1 text-xs">{tx.paid ? 'Pago' : 'Marcar pago'}</button>
                     </td>
                   </tr>
                 ))}
@@ -642,7 +667,15 @@ export default function AdminPersonalFinancePage() {
 
       {/* Parcelamentos */}
       {!loading && tab === 'installments' && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white p-5">
+        <div className="space-y-4">
+          <form onSubmit={handleAddInstallment} className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-5">
+            <input type="text" required placeholder="Descrição da compra" value={installmentDescription} onChange={(event) => setInstallmentDescription(event.target.value)} className="rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+            <input type="number" min="0.01" step="0.01" required placeholder="Valor total" value={installmentTotalAmount} onChange={(event) => setInstallmentTotalAmount(event.target.value)} className="rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+            <input type="number" min="1" max="120" step="1" required placeholder="Número de parcelas" value={installmentCount} onChange={(event) => setInstallmentCount(event.target.value)} className="rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+            <input type="date" required value={installmentDate} onChange={(event) => setInstallmentDate(event.target.value)} className="rounded-lg border border-slate-200 px-3 py-2 text-sm" />
+            <button type="submit" className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white">Adicionar parcelamento</button>
+          </form>
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white p-5">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-200 text-xs uppercase text-slate-500">
               <tr>
@@ -652,6 +685,7 @@ export default function AdminPersonalFinancePage() {
                 <th className="py-2 text-right">Valor Parcela</th>
                 <th className="py-2 text-right">Restantes</th>
                 <th className="py-2 text-right">Valor Restante</th>
+                <th className="py-2 text-right">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -663,10 +697,12 @@ export default function AdminPersonalFinancePage() {
                   <td className="py-2.5 text-right font-semibold">{brl(inst.installment_amount)}</td>
                   <td className="py-2.5 text-right">{inst.remaining_installments}</td>
                   <td className="py-2.5 text-right font-semibold text-rose-600">{brl(inst.remaining_amount)}</td>
+                  <td className="py-2.5 text-right"><button type="button" onClick={() => void handleToggleInstallmentPaid(inst.id, !inst.paid)} className="rounded-md border px-2 py-1 text-xs">{inst.paid ? 'Pago' : 'Marcar pago'}</button></td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 
