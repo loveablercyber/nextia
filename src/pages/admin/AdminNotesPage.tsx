@@ -286,7 +286,7 @@ export default function AdminNotesPage() {
           ) : <div className="py-10 text-center text-sm text-slate-500"><StickyNote className="mx-auto mb-2 h-6 w-6 text-slate-300" />Nenhuma nota encontrada.</div>}
         </section>
 
-        <form onSubmit={saveNote} className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <form onSubmit={saveNote} className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 pb-24 shadow-sm sm:pb-5">
           <div>
             <label htmlFor="note-title" className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Título</label>
             <input id="note-title" maxLength={200} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Título da nota" className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-violet-500" />
@@ -336,7 +336,7 @@ export default function AdminNotesPage() {
                   <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void deleteNote(note); }} aria-label="Excluir nota" className="rounded-lg border border-red-200 p-2 text-red-700 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
                 </>}
               </div>
-              <button type="submit" disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-60">
+              <button type="submit" disabled={saving} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-60">
                 {saving && <LoaderCircle className="h-4 w-4 animate-spin" />}{selectedId ? 'Salvar alterações' : 'Criar nota'}
               </button>
             </div>
