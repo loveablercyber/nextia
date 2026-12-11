@@ -207,11 +207,6 @@ export default function AdminPersonalFinancePage() {
     }
   };
 
-  const handleDeleteTransaction = async (id: string) => {
-    await fetch(`/api/personal-finance/transactions/${id}`, { method: 'DELETE' });
-    await loadAll();
-  };
-
   const handleSaveBudget = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = await fetch('/api/personal-finance/budgets', {
