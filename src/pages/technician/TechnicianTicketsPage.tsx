@@ -36,6 +36,9 @@ const filters = [
   { id: "active", label: "Em atendimento" },
 ];
 
+const isFinishedTicket = (t: Ticket) =>
+  t.operational_status === "FINISHED" || t.status === "fechado" || t.service_order_status === "COMPLETED";
+
 export default function TechnicianTicketsPage() {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,22 +47,31 @@ export default function TechnicianTicketsPage() {
   const [filter, setFilter] = useState("all");
 
   useEffect(() => {
-    fetch("/api/technician/tickets", { credentials: "include", cache: "no-store" })
-      .then(async (r) => {
-        const d = await r.json();
-        if (!r.ok) throw Error(d.error || "Falha ao carregar chamados");
-        return d;
-      })
-      .then((d) => setTickets(d.tickets || []))
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+    const load = () =>
+      fetch("/api/technician/tickets", { credentials: "include", cache: "no-store" })
+        .then(async (r) => {
+          const d = await r.json();
+          if (!r.ok) throw Error(d.error || "Falha ao carregar chamados");
+          return d;
+        })
+        .then((d) => setTickets(d.tickets || []))
+        .catch((e) => setError(e.message))
+        .finally(() => setLoading(false));
+    void load();
+    // Recarrega ao voltar da tela da OS para refletir conclusões recentes.
+    window.addEventListener("focus", load);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      window.removeEventListener("focus", load);
+      document.removeEventListener("visibilitychange", load);
+    };
   }, []);
 
   const shown = useMemo(() => {
     const term = search.trim().toLowerCase();
     return tickets.filter((t) => {
-      if (filter === "pending" && t.assignment_status !== "ASSIGNED") return false;
-      if (filter === "active" && !["ACCEPTED", "IN_SERVICE", "PAUSED"].includes(t.assignment_status) && !["IN_SERVICE", "PAUSED"].includes(t.operational_status)) return false;
+      if (filter === "pending" && (t.assignment_status !== "ASSIGNED" || isFinishedTicket(t))) return false;
+      if (filter === "active" && (isFinishedTicket(t) || (!["ACCEPTED", "IN_SERVICE", "PAUSED"].includes(t.assignment_status) && !["IN_SERVICE", "PAUSED"].includes(t.operational_status)))) return false;
       if (!term) return true;
       return [t.subject, t.name, t.company, t.message, t.service_city].filter(Boolean).join(" ").toLowerCase().includes(term);
     });
@@ -126,7 +138,7 @@ export default function TechnicianTicketsPage() {
                   <span className={`h-fit shrink-0 rounded-full px-3 py-1 text-sm font-bold ${priorities[t.priority] || priorities.normal}`}>{t.priority}</span>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-3 text-xs font-bold text-slate-500">
-                  <span>{t.assignment_status === "ASSIGNED" ? "Aceite pendente" : t.operational_status || t.status}</span>
+                  <span>{isFinishedTicket(t) ? "Concluído" : t.assignment_status === "ASSIGNED" ? "Aceite pendente" : t.operational_status || t.status}</span>
                   {t.service_city && <span className="flex items-center gap-1"><MapPin className="h-3 w-3" />{t.service_city}</span>}
                   <span>{new Date(t.created_at).toLocaleDateString("pt-BR")}</span>
                 </div>

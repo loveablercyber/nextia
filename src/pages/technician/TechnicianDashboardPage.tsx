@@ -51,6 +51,11 @@ type Notification = {
   read_at?: string;
   created_at: string;
 };
+// Chamado concluído (OS concluída finaliza o chamado): o cartão não pode
+// oferecer ações de atendimento — assignment_status continua ACCEPTED,
+// então o estado final vem do status operacional/OS.
+const isFinishedTicket = (t: Ticket) =>
+  t.operational_status === "FINISHED" || t.status === "fechado" || t.service_order_status === "COMPLETED";
 const priorities: Record<string, string> = {
   urgente: "bg-red-100 text-red-700",
   alta: "bg-orange-100 text-orange-700",
@@ -103,6 +108,17 @@ export default function TechnicianDashboardPage() {
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
   useEffect(() => { void load(); }, []);
+  // Ao voltar da tela da OS (ex.: após concluir), recarrega para o cartão
+  // refletir o status real em vez do estado anterior à navegação.
+  useEffect(() => {
+    const reload = () => { void load(); };
+    window.addEventListener("focus", reload);
+    document.addEventListener("visibilitychange", reload);
+    return () => {
+      window.removeEventListener("focus", reload);
+      document.removeEventListener("visibilitychange", reload);
+    };
+  }, []);
   const action = async (ticketId: string, value: string, reason?: string) => {
     setBusy(ticketId + value);
     setError("");
@@ -285,7 +301,13 @@ export default function TechnicianDashboardPage() {
                 <p className="mt-4 rounded-xl bg-slate-50 p-4 leading-7">
                   {t.message}
                 </p>
-                {t.assignment_status === "ASSIGNED" && rejectingId !== t.id && (
+                {isFinishedTicket(t) && (
+                  <p className="mt-4 flex items-center gap-2 rounded-xl bg-emerald-50 p-4 font-bold text-emerald-800">
+                    <CheckCircle2 className="h-5 w-5" />
+                    Atendimento concluído
+                  </p>
+                )}
+                {!isFinishedTicket(t) && t.assignment_status === "ASSIGNED" && rejectingId !== t.id && (
                   <div className="mt-4 grid grid-cols-2 gap-2">
                     <button
                       onClick={() => action(t.id, "ACCEPT")}
@@ -304,7 +326,7 @@ export default function TechnicianDashboardPage() {
                     </button>
                   </div>
                 )}
-                {t.assignment_status === "ASSIGNED" && rejectingId === t.id && (
+                {!isFinishedTicket(t) && t.assignment_status === "ASSIGNED" && rejectingId === t.id && (
                   <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
                     <label className="grid gap-1 text-sm font-bold text-red-800">
                       Motivo da recusa
@@ -337,7 +359,7 @@ export default function TechnicianDashboardPage() {
                     </div>
                   </div>
                 )}
-                {t.assignment_status === "ACCEPTED" && (
+                {!isFinishedTicket(t) && t.assignment_status === "ACCEPTED" && !["IN_SERVICE", "PAUSED"].includes(t.operational_status) && (
                   <div className="mt-4 flex flex-wrap gap-2">
                     {t.service_mode === "ONSITE" && (
                       <>
@@ -358,7 +380,7 @@ export default function TechnicianDashboardPage() {
                     />
                   </div>
                 )}
-                {["IN_SERVICE", "PAUSED"].includes(t.operational_status) && (
+                {!isFinishedTicket(t) && ["IN_SERVICE", "PAUSED"].includes(t.operational_status) && (
                   <div className="mt-4 flex gap-2">
                     {t.operational_status === "IN_SERVICE" ? (
                       <Action
@@ -386,17 +408,20 @@ export default function TechnicianDashboardPage() {
                     change(t.id, { technical_notes: e.target.value })
                   }
                   rows={3}
-                  className="mt-4 w-full rounded-xl border p-3"
+                  disabled={isFinishedTicket(t)}
+                  className="mt-4 w-full rounded-xl border p-3 disabled:bg-slate-50"
                   placeholder="Diagnóstico e notas técnicas"
                 />
-                <button
-                  onClick={() => saveNotes(t)}
-                  disabled={busy === t.id + "save"}
-                  className="mt-2 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border font-bold"
-                >
-                  <Save className="h-4 w-4" />
-                  Salvar notas
-                </button>
+                {!isFinishedTicket(t) && (
+                  <button
+                    onClick={() => saveNotes(t)}
+                    disabled={busy === t.id + "save"}
+                    className="mt-2 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border font-bold"
+                  >
+                    <Save className="h-4 w-4" />
+                    Salvar notas
+                  </button>
+                )}
                 <Link
                   to={`/tecnico/os/${t.id}`}
                   className="mt-2 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#07162B] font-bold text-white"

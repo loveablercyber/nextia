@@ -696,6 +696,13 @@ async function serviceOrderTotalMinutes(client, orderId) {
 
 async function loadServiceOrderBundle(client, order) {
   if (!order) return { order: null, parts: [], timeEntries: [], totalMinutes: 0, openEntry: null };
+  // Cronômetro iniciado pelo dashboard antes da OS existir fica sem
+  // service_order_id; vincula os apontamentos órfãos do chamado a esta OS
+  // para o cronômetro aberto aparecer na tela da OS (e no total).
+  await client.query(
+    `UPDATE public.ticket_time_entries SET service_order_id = $1 WHERE ticket_id = $2 AND service_order_id IS NULL`,
+    [order.id, order.ticket_id],
+  );
   const [parts, entries] = await Promise.all([
     client.query(`SELECT * FROM public.service_order_parts WHERE service_order_id = $1 ORDER BY created_at`, [order.id]),
     client.query(`SELECT * FROM public.ticket_time_entries WHERE service_order_id = $1 ORDER BY started_at`, [order.id]),
@@ -732,6 +739,52 @@ async function completeServiceOrder(client, { order, ticket, technicianId, solut
     [ticket.id, technicianId, JSON.stringify({ serviceOrderId: order.id, label: serviceOrderLabel(order), totalMinutes, via: via || 'SERVICE_ORDER' })],
   );
   return completed.rows[0];
+}
+
+// Interpreta data/hora de entrada: strings ISO com fuso são respeitadas;
+// valores "naive" de datetime-local (sem fuso) são horário de parede de
+// America/Sao_Paulo — nunca o fuso do servidor (UTC), que deslocava a
+// agenda do técnico em -3h.
+function parseDateTimeInput(value) {
+  const text = String(value || '').trim();
+  const naive = text.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!naive) return new Date(text);
+  const [, y, mo, d, h, mi, s] = naive;
+  const utcGuess = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s || 0));
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(utcGuess));
+  const get = (type) => Number(parts.find((p) => p.type === type).value);
+  const wallAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
+  return new Date(utcGuess - (wallAsUtc - utcGuess));
+}
+
+// Correção única (19/12/2026): compromissos gravados antes da correção de
+// fuso tiveram o horário local gravado como UTC (instante 3h mais cedo).
+// Reposiciona os registros existentes uma única vez, com marcador.
+let calendarTimezoneFixPromise;
+async function ensureCalendarTimezoneFix(client) {
+  if (!calendarTimezoneFixPromise) {
+    calendarTimezoneFixPromise = (async () => {
+      await client.query(`CREATE TABLE IF NOT EXISTS public.app_data_fixes (key TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+      const inserted = await client.query(
+        `INSERT INTO public.app_data_fixes(key) VALUES('calendar_tz_naive_2026_12_19') ON CONFLICT(key) DO NOTHING RETURNING key`,
+      );
+      if (inserted.rows[0]) {
+        await client.query(
+          `UPDATE public.technician_calendar_events SET starts_at = starts_at + INTERVAL '3 hours', ends_at = ends_at + INTERVAL '3 hours'`,
+        );
+      }
+    })();
+  }
+  try {
+    await calendarTimezoneFixPromise;
+  } catch (error) {
+    calendarTimezoneFixPromise = undefined;
+    throw error;
+  }
 }
 
 const TECHNICIAN_ASSIGNMENT_WEIGHTS = Object.freeze({ specialty:30, sameCity:20, available:20, relativeLoad:15, schedule:10, level:5 });
@@ -2865,7 +2918,7 @@ async function handleSupportApi(req, res, url) {
     }
 
     if (url.pathname === '/api/technician/operations') {
-      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureCalendarTimezoneFix(client);
       const [calendar,notifications,metrics]=await Promise.all([
         client.query(`SELECT * FROM public.technician_calendar_events WHERE technician_id=$1 AND ends_at>=NOW()-INTERVAL '1 day' ORDER BY starts_at LIMIT 100`,[sessionProfile.id]),
         client.query(`SELECT * FROM public.technician_notifications WHERE technician_id=$1 ORDER BY created_at DESC LIMIT 100`,[sessionProfile.id]),
@@ -2887,7 +2940,7 @@ async function handleSupportApi(req, res, url) {
       await client.query('BEGIN');try{
         if(action==='ACCEPT'){await client.query(`UPDATE public.support_tickets SET assignment_status='ACCEPTED',operational_status='ACCEPTED',accepted_at=NOW() WHERE id=$1`,[ticket.id]);}
         else if(action==='REJECT'){const reason=String(body.reason||'').trim();if(!reason){await client.query('ROLLBACK');return json(res,400,{error:'Informe o motivo da recusa.'});}const ranked=await rankTechnicians(client,{serviceSlug:ticket.service_slug,mode:ticket.service_mode||'FLEXIBLE',city:ticket.service_city,state:ticket.service_state,requiredSpecialty:ticket.required_specialty});const next=ranked.find(c=>c.eligible&&c.id!==sessionProfile.id)||null;await client.query(`UPDATE public.support_tickets SET assigned_technician_id=$1,assignment_status=$2,assignment_source=$3,assignment_score=$4,assignment_reason=$5,rejected_at=NOW(),rejection_reason=$6,operational_status=$7 WHERE id=$8`,[next?.id||null,next?'ASSIGNED':'AWAITING_MANUAL',next?'REASSIGNMENT':null,next?.score||null,next?next.reasons.join(', '):'Nenhum técnico elegível após recusa',reason,next?'ASSIGNED':'REQUESTED',ticket.id]);await client.query(`INSERT INTO public.ticket_assignment_history(ticket_id,previous_technician_id,new_technician_id,source,score,reason,changed_by) VALUES($1,$2,$3,'REASSIGNMENT',$4,$5,$6)`,[ticket.id,sessionProfile.id,next?.id||null,next?.score||null,reason,sessionProfile.id]);if(next)await client.query(`INSERT INTO public.technician_notifications(technician_id,ticket_id,type,title,message) VALUES($1,$2,'NEW_TICKET','Novo atendimento',$3)`,[next.id,ticket.id,ticket.subject]);}
-        else if(['START','RESUME'].includes(action)){const open=await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);if(!open.rows[0]){const order=(await client.query(`SELECT id FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),$3,'SERVICE',$4,$5,'TIMER')`,[ticket.id,sessionProfile.id,body.billable!==false,String(body.notes||'').slice(0,1000)||null,order?.id||null]);if(order)await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 AND status IN ('DRAFT','APPROVED','PAUSED','AWAITING_APPROVAL')`,[order.id]);}await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()) WHERE id=$1`,[ticket.id]);}
+        else if(['START','RESUME'].includes(action)){const open=await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);const order=(await client.query(`SELECT id FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];if(!open.rows[0]){await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),$3,'SERVICE',$4,$5,'TIMER')`,[ticket.id,sessionProfile.id,body.billable!==false,String(body.notes||'').slice(0,1000)||null,order?.id||null]);}else if(order){await client.query(`UPDATE public.ticket_time_entries SET service_order_id=$1 WHERE ticket_id=$2 AND technician_id=$3 AND ended_at IS NULL AND service_order_id IS NULL`,[order.id,ticket.id,sessionProfile.id]);}if(order)await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 AND status IN ('DRAFT','APPROVED','PAUSED','AWAITING_APPROVAL')`,[order.id]);await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()) WHERE id=$1`,[ticket.id]);}
         else if(action==='PAUSE'){await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE ticket_id=$1 AND status='IN_PROGRESS'`,[ticket.id]);await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1`,[ticket.id]);}
         else if(action==='ON_ROUTE'){await client.query(`UPDATE public.support_tickets SET operational_status='ON_ROUTE',departure_at=NOW() WHERE id=$1`,[ticket.id]);}
         else if(action==='ON_SITE'){await client.query(`UPDATE public.support_tickets SET operational_status='ON_SITE',arrival_at=NOW() WHERE id=$1`,[ticket.id]);}
@@ -2900,7 +2953,8 @@ async function handleSupportApi(req, res, url) {
     if (url.pathname === '/api/technician/calendar') {
       const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});const body=await readJson(req);
       if(!body.title||!body.startsAt||!body.endsAt||!['ONSITE','REMOTE','MAINTENANCE','BLOCK'].includes(body.eventType))return json(res,400,{error:'Preencha título, tipo, início e fim do agendamento.'});
-      const startsAt=new Date(body.startsAt);const endsAt=new Date(body.endsAt);
+      await ensureCalendarTimezoneFix(client);
+      const startsAt=parseDateTimeInput(body.startsAt);const endsAt=parseDateTimeInput(body.endsAt);
       if(Number.isNaN(startsAt.getTime())||Number.isNaN(endsAt.getTime()))return json(res,400,{error:'Data ou horário inválido.'});
       if(endsAt<=startsAt)return json(res,400,{error:'O término deve ser posterior ao início.'});
       try{const overlap=await client.query(`SELECT id,title FROM public.technician_calendar_events WHERE technician_id=$1 AND starts_at<$3 AND ends_at>$2 LIMIT 1`,[sessionProfile.id,startsAt.toISOString(),endsAt.toISOString()]);if(overlap.rows[0])return json(res,409,{error:`Já existe um compromisso nesse período: ${overlap.rows[0].title}.`});const result=await client.query(`INSERT INTO public.technician_calendar_events(technician_id,ticket_id,event_type,title,starts_at,ends_at,notes,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$1) RETURNING *`,[sessionProfile.id,body.ticketId||null,body.eventType,String(body.title).trim().slice(0,300),startsAt.toISOString(),endsAt.toISOString(),String(body.notes||'').trim().slice(0,2000)||null]);return json(res,201,{event:result.rows[0]});}catch(error){const incidentId=randomUUID();console.error('[TECH_CALENDAR_CREATE]',incidentId,error);return json(res,500,{error:'Não foi possível salvar o agendamento. Informe o código ao suporte.',incidentId});}
@@ -2990,6 +3044,7 @@ async function handleSupportApi(req, res, url) {
           }
           const openHere=(await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id])).rows[0];
           if(!openHere)await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),TRUE,'SERVICE',$3,$4,'TIMER')`,[ticket.id,sessionProfile.id,String(body.notes||'').slice(0,1000)||null,order.id]);
+          else await client.query(`UPDATE public.ticket_time_entries SET service_order_id=$1 WHERE ticket_id=$2 AND technician_id=$3 AND ended_at IS NULL AND service_order_id IS NULL`,[order.id,ticket.id,sessionProfile.id]);
           order=(await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 RETURNING *`,[order.id])).rows[0];
           await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()),assignment_status=CASE WHEN assignment_status='ASSIGNED' THEN 'ACCEPTED' ELSE assignment_status END,accepted_at=COALESCE(accepted_at,NOW()) WHERE id=$1`,[ticket.id]);
           await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,$3,$4)`,[ticket.id,sessionProfile.id,action==='RESUME'?'SERVICE_ORDER_RESUMED':'SERVICE_ORDER_STARTED',JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
@@ -3033,7 +3088,7 @@ async function handleSupportApi(req, res, url) {
       }
       const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado não encontrado ou não atribuído a você.'});
       if(action==='MANUAL'){
-        const startedAt=new Date(body.startedAt);const endedAt=new Date(body.endedAt);
+        const startedAt=parseDateTimeInput(body.startedAt);const endedAt=parseDateTimeInput(body.endedAt);
         if(Number.isNaN(startedAt.getTime())||Number.isNaN(endedAt.getTime()))return json(res,400,{error:'Informe início e fim válidos do apontamento.'});
         if(endedAt<=startedAt)return json(res,400,{error:'O fim deve ser posterior ao início.'});
         const minutes=Math.floor((endedAt-startedAt)/60000);

@@ -76,6 +76,7 @@ export default function TechnicianServiceOrderPage() {
   const [now, setNow] = useState(Date.now());
 
   const applyBundle = useCallback((data: any) => {
+    setNow(Date.now());
     if (data.ticket) setTicket(data.ticket);
     setOrder(data.order || null);
     setParts(
@@ -130,11 +131,23 @@ export default function TechnicianServiceOrderPage() {
     void load();
   }, [load]);
 
+  // O apontamento aberto pode vir em openEntry ou apenas na lista (ex.:
+  // cronômetro iniciado pelo dashboard antes da OS existir). A OS em
+  // execução também conta como cronômetro rodando, com started_at da OS
+  // como reserva, para a tela nunca mostrar "parado" com o timer ativo.
+  const effectiveOpenEntry = useMemo(
+    () => openEntry || timeEntries.find((entry) => !entry.ended_at) || null,
+    [openEntry, timeEntries],
+  );
+  const timerRunning = Boolean(effectiveOpenEntry) || order?.status === "IN_PROGRESS";
+  const timerStartedAt = effectiveOpenEntry?.started_at || (order?.status === "IN_PROGRESS" ? order?.started_at : null);
+
   useEffect(() => {
-    if (!openEntry) return;
+    if (!timerRunning) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [openEntry]);
+  }, [timerRunning, timerStartedAt]);
 
   const closedMinutes = useMemo(
     () =>
@@ -143,8 +156,8 @@ export default function TechnicianServiceOrderPage() {
         .reduce((sum, entry) => sum + Number(entry.duration_minutes || 0), 0),
     [timeEntries],
   );
-  const openSeconds = openEntry
-    ? Math.max(0, Math.floor((now - new Date(openEntry.started_at).getTime()) / 1000))
+  const openSeconds = timerStartedAt
+    ? Math.max(0, Math.floor((now - new Date(timerStartedAt).getTime()) / 1000))
     : 0;
   const liveTotalMinutes = closedMinutes + Math.floor(openSeconds / 60);
 
@@ -333,7 +346,13 @@ export default function TechnicianServiceOrderPage() {
                     <Timer className="h-4 w-4" /> Cronômetro
                   </p>
                   <p className="mt-1 text-3xl font-black tabular-nums">{formatClock(openSeconds)}</p>
-                  <p className="text-xs text-slate-500">{openEntry ? "em andamento" : "parado"}</p>
+                  <p className="text-xs font-bold text-slate-500">
+                    {timerRunning ? (
+                      <span className="rounded-full bg-green-100 px-2 py-0.5 text-green-800">em andamento</span>
+                    ) : (
+                      "parado"
+                    )}
+                  </p>
                 </div>
                 <div className="rounded-xl bg-slate-50 p-4 text-center">
                   <p className="flex items-center justify-center gap-1 text-sm font-bold text-slate-500">
@@ -351,7 +370,7 @@ export default function TechnicianServiceOrderPage() {
 
               {!isClosed && (
                 <div className="mt-5 flex flex-wrap gap-2">
-                  {!openEntry && status !== "IN_PROGRESS" && (
+                  {!timerRunning && (
                     <button
                       onClick={() => orderAction(status === "PAUSED" ? "RESUME" : "START")}
                       disabled={Boolean(busy)}
@@ -360,7 +379,7 @@ export default function TechnicianServiceOrderPage() {
                       <Play className="h-5 w-5" /> {status === "PAUSED" ? "Retomar" : "Iniciar cronômetro"}
                     </button>
                   )}
-                  {openEntry && (
+                  {timerRunning && (
                     <button
                       onClick={() => orderAction("PAUSE")}
                       disabled={Boolean(busy)}

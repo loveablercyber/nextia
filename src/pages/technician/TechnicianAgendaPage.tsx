@@ -34,11 +34,19 @@ export default function TechnicianAgendaPage() {
   useEffect(() => { void load(); }, []);
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
+    // datetime-local é horário de parede local: converte para o instante
+    // ISO (com fuso) antes de enviar, senão o servidor interpreta como UTC
+    // e o compromisso aparece 3h mais cedo na lista.
+    const payload = {
+      ...form,
+      startsAt: form.startsAt ? new Date(form.startsAt).toISOString() : form.startsAt,
+      endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : form.endsAt,
+    };
     const r = await fetch("/api/technician/calendar", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form),
+      body: JSON.stringify(payload),
     });
     const d = await r.json();
     if (!r.ok) {
@@ -157,17 +165,19 @@ export default function TechnicianAgendaPage() {
                         <b>
                           {new Date(event.starts_at).toLocaleDateString(
                             "pt-BR",
+                            { timeZone: "America/Sao_Paulo" },
                           )}
                         </b>
                         <p>
                           {new Date(event.starts_at).toLocaleTimeString(
                             "pt-BR",
-                            { hour: "2-digit", minute: "2-digit" },
+                            { hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" },
                           )}
                           –
                           {new Date(event.ends_at).toLocaleTimeString("pt-BR", {
                             hour: "2-digit",
                             minute: "2-digit",
+                            timeZone: "America/Sao_Paulo",
                           })}
                         </p>
                       </div>
