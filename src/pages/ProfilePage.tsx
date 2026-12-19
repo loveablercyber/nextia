@@ -46,6 +46,82 @@ export default function ProfilePage() {
   const [formError, setFormError] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(user?.avatarUrl || null);
   const [activity, setActivity] = useState<ProfileActivity>({ summary: { services: 0, requests: 0, supportTickets: 0 }, recentRequests: [] });
+  const [verifyMessage, setVerifyMessage] = useState('');
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [totpEnabled, setTotpEnabled] = useState(Boolean(user?.totpEnabled));
+  const [totpSecret, setTotpSecret] = useState('');
+  const [totpUrl, setTotpUrl] = useState('');
+  const [totpCode, setTotpCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [totpError, setTotpError] = useState('');
+  const [totpLoading, setTotpLoading] = useState(false);
+  const [disablePassword, setDisablePassword] = useState('');
+  const [disableCode, setDisableCode] = useState('');
+  const canUseTotp = ['admin', 'technician', 'financial', 'support'].includes(user?.role || '');
+
+  useEffect(() => {
+    setTotpEnabled(Boolean(user?.totpEnabled));
+  }, [user?.totpEnabled]);
+
+  const handleResendVerification = async () => {
+    setVerifyLoading(true);
+    setVerifyMessage('');
+    try {
+      const data = await requestJson<any>('/api/auth/resend-verification', { method: 'POST', body: JSON.stringify({}) });
+      setVerifyMessage(data.message || 'Link de verificação enviado.');
+    } catch (err: any) {
+      setVerifyMessage(err.message || 'Não foi possível enviar o link agora.');
+    } finally {
+      setVerifyLoading(false);
+    }
+  };
+
+  const handleTotpSetup = async () => {
+    setTotpLoading(true);
+    setTotpError('');
+    try {
+      const data = await requestJson<any>('/api/auth/2fa/setup', { method: 'POST', body: JSON.stringify({}) });
+      setTotpSecret(data.secret || '');
+      setTotpUrl(data.otpauthUrl || '');
+    } catch (err: any) {
+      setTotpError(err.message || 'Não foi possível iniciar a configuração.');
+    } finally {
+      setTotpLoading(false);
+    }
+  };
+
+  const handleTotpConfirm = async () => {
+    setTotpLoading(true);
+    setTotpError('');
+    try {
+      const data = await requestJson<any>('/api/auth/2fa/confirm', { method: 'POST', body: JSON.stringify({ code: totpCode }) });
+      setTotpEnabled(true);
+      setRecoveryCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : []);
+      setTotpSecret('');
+      setTotpUrl('');
+      setTotpCode('');
+    } catch (err: any) {
+      setTotpError(err.message || 'Código inválido.');
+    } finally {
+      setTotpLoading(false);
+    }
+  };
+
+  const handleTotpDisable = async () => {
+    setTotpLoading(true);
+    setTotpError('');
+    try {
+      await requestJson<any>('/api/auth/2fa/disable', { method: 'POST', body: JSON.stringify({ password: disablePassword, code: disableCode }) });
+      setTotpEnabled(false);
+      setRecoveryCodes([]);
+      setDisablePassword('');
+      setDisableCode('');
+    } catch (err: any) {
+      setTotpError(err.message || 'Não foi possível desativar.');
+    } finally {
+      setTotpLoading(false);
+    }
+  };
 
   const [formData, setFormData] = useState<ProfileFormData>({
     name: user?.name || '',
@@ -177,8 +253,8 @@ export default function ProfilePage() {
       setPwError('Informe a senha atual');
       return;
     }
-    if (pwForm.newPassword.length < 6) {
-      setPwError('A nova senha deve ter no mínimo 6 caracteres');
+    if (pwForm.newPassword.length < 10) {
+      setPwError('A nova senha deve ter no mínimo 10 caracteres');
       return;
     }
     if (pwForm.newPassword !== pwForm.confirmPassword) {
@@ -253,6 +329,20 @@ export default function ProfilePage() {
             : 'Gerencie suas informações pessoais e preferências de conta'}
         </p>
       </div>
+
+      {user && !user.emailVerified && (
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl flex flex-col sm:flex-row sm:items-center gap-3">
+          <Mail className="w-5 h-5 text-amber-600 flex-shrink-0" />
+          <div className="flex-1">
+            <p className="text-sm font-bold text-amber-900">Confirme seu e-mail</p>
+            <p className="text-sm text-amber-800">Enviamos um link de confirmação para {user.email}. A confirmação é necessária para contratar e pagar.</p>
+            {verifyMessage && <p className="text-sm font-semibold text-amber-900 mt-1">{verifyMessage}</p>}
+          </div>
+          <Button type="button" variant="gradient" size="sm" loading={verifyLoading} onClick={handleResendVerification}>
+            Reenviar link
+          </Button>
+        </div>
+      )}
 
       <div className="grid lg:grid-cols-3 gap-6">
         {/* Left Column - Avatar, Stats & Quick Links */}
@@ -717,7 +807,7 @@ export default function ProfilePage() {
                       value={pwForm.newPassword}
                       onChange={(e) => setPwForm({ ...pwForm, newPassword: e.target.value })}
                       className="w-full px-4 py-2.5 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:border-[#7c3aed] focus:ring-2 focus:ring-[#7c3aed]/10 outline-none transition-all text-sm"
-                      placeholder="Mínimo 6 caracteres"
+                      placeholder="Mínimo 10 caracteres"
                     />
                   </div>
 
@@ -754,6 +844,90 @@ export default function ProfilePage() {
                 </div>
               </form>
             </div>
+
+            {canUseTotp && (
+              <div className="bg-white rounded-3xl border border-gray-100 shadow-sm p-6 mt-6">
+                <div className="flex items-center gap-3 mb-2">
+                  <Shield className="w-5 h-5 text-[#7c3aed]" />
+                  <h3 className="text-base font-bold text-gray-900">Verificação em duas etapas (2FA)</h3>
+                </div>
+                <p className="text-sm text-gray-500 mb-4">
+                  {totpEnabled
+                    ? 'Ativa nesta conta. No login, além da senha, será pedido o código do aplicativo autenticador.'
+                    : 'Adicione uma camada extra de proteção: no login, além da senha, será pedido um código do seu aplicativo autenticador.'}
+                </p>
+                {totpError && (
+                  <div className="mb-4 p-3 bg-red-50 border border-red-100 rounded-xl text-sm text-red-700 font-medium">{totpError}</div>
+                )}
+                {recoveryCodes.length > 0 && (
+                  <div className="mb-4 p-4 bg-green-50 border border-green-100 rounded-2xl">
+                    <p className="text-sm font-bold text-green-800 mb-2">Guarde seus códigos de recuperação (uso único):</p>
+                    <div className="grid grid-cols-2 gap-2 font-mono text-sm text-green-900">
+                      {recoveryCodes.map((code) => <span key={code} className="bg-white rounded-lg px-3 py-1.5 text-center">{code}</span>)}
+                    </div>
+                    <p className="text-xs text-green-700 mt-2">Eles aparecem só agora. Use um deles se perder o acesso ao aplicativo.</p>
+                  </div>
+                )}
+                {!totpEnabled && !totpSecret && (
+                  <Button type="button" variant="gradient" size="sm" loading={totpLoading} onClick={handleTotpSetup}>
+                    Ativar verificação em duas etapas
+                  </Button>
+                )}
+                {!totpEnabled && totpSecret && (
+                  <div className="space-y-4">
+                    <div className="p-4 bg-gray-50 border border-gray-100 rounded-2xl">
+                      <p className="text-sm text-gray-700 mb-2">1. Abra seu aplicativo autenticador (Google Authenticator, Authy etc.) e adicione a conta com esta chave:</p>
+                      <p className="font-mono text-base font-bold text-gray-900 break-all">{totpSecret.replace(/(.{4})/g, '$1 ').trim()}</p>
+                      {totpUrl && (
+                        <a href={totpUrl} className="inline-block mt-3 text-sm font-bold text-[#5B4FE9] hover:underline">
+                          Abrir no aplicativo autenticador
+                        </a>
+                      )}
+                      <p className="text-sm text-gray-700 mt-3">2. Digite o código de 6 dígitos gerado pelo aplicativo:</p>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-3">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        value={totpCode}
+                        onChange={(e) => setTotpCode(e.target.value)}
+                        placeholder="000000"
+                        className="px-4 py-2.5 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:border-[#7c3aed] focus:ring-2 focus:ring-[#7c3aed]/10 outline-none transition-all text-sm tracking-widest sm:w-48"
+                      />
+                      <Button type="button" variant="gradient" size="sm" loading={totpLoading} onClick={handleTotpConfirm}>
+                        Confirmar e ativar
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {totpEnabled && (
+                  <div className="space-y-3">
+                    <p className="text-sm text-gray-600">Para desativar, confirme sua senha e um código válido (do aplicativo ou de recuperação). Outras sessões serão encerradas.</p>
+                    <div className="flex flex-col sm:flex-row gap-3">
+                      <input
+                        type="password"
+                        value={disablePassword}
+                        onChange={(e) => setDisablePassword(e.target.value)}
+                        placeholder="Sua senha"
+                        className="px-4 py-2.5 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:border-[#7c3aed] focus:ring-2 focus:ring-[#7c3aed]/10 outline-none transition-all text-sm"
+                      />
+                      <input
+                        type="text"
+                        autoComplete="one-time-code"
+                        value={disableCode}
+                        onChange={(e) => setDisableCode(e.target.value)}
+                        placeholder="Código 2FA ou recuperação"
+                        className="px-4 py-2.5 rounded-xl border border-gray-200 bg-gray-50 focus:bg-white focus:border-[#7c3aed] focus:ring-2 focus:ring-[#7c3aed]/10 outline-none transition-all text-sm"
+                      />
+                      <Button type="button" variant="gradient" size="sm" loading={totpLoading} onClick={handleTotpDisable}>
+                        Desativar 2FA
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

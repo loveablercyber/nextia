@@ -62,6 +62,22 @@ const contentTypes = {
   '.xml': 'application/xml; charset=utf-8',
 };
 
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://www.googletagmanager.com https://www.google-analytics.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "img-src 'self' data: blob: https:",
+  "media-src 'self' blob: https:",
+  "connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com https://api.mercadopago.com",
+  "worker-src 'self' blob:",
+  "frame-src https://www.googletagmanager.com",
+  "frame-ancestors 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join('; ');
+
 function securityHeaders() {
   return {
     'X-Content-Type-Options': 'nosniff',
@@ -69,6 +85,7 @@ function securityHeaders() {
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(self)',
     'Cross-Origin-Opener-Policy': 'same-origin',
+    'Content-Security-Policy': CONTENT_SECURITY_POLICY,
     ...(process.env.NODE_ENV === 'production' ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
   };
 }
@@ -529,6 +546,8 @@ function mapProfile(row) {
     permissions: effectivePermissions(storedRole, row.permission_overrides),
     createdAt: row.created_at || new Date().toISOString(),
     lastLogin: row.last_login_at || row.created_at || new Date().toISOString(),
+    emailVerified: Boolean(row.email_verified_at),
+    totpEnabled: Boolean(row.totp_enabled),
     mustChangePassword: row.must_change_password === true,
   };
 }
@@ -574,14 +593,258 @@ function sessionCookie(token) {
   return `nextia_session_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${secure}`;
 }
 
+const MIN_PASSWORD_LENGTH = 10;
+const MIN_PASSWORD_ERROR = 'A senha deve ter pelo menos 10 caracteres.';
+
+function hashTokenValue(token) {
+  return createHash('sha256').update(String(token)).digest('hex');
+}
+
+let authSecuritySchemaPromise;
+async function ensureAuthSecuritySchema(client) {
+  if (!authSecuritySchemaPromise) {
+    authSecuritySchemaPromise = (async () => {
+      await client.query(`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ`);
+      await client.query(`ALTER TABLE public.local_auth_users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0`);
+      await client.query(`ALTER TABLE public.local_auth_users ADD COLUMN IF NOT EXISTS totp_secret TEXT`);
+      await client.query(`ALTER TABLE public.local_auth_users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE`);
+      await client.query(`CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        token TEXT,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await client.query(`ALTER TABLE public.password_reset_tokens ADD COLUMN IF NOT EXISTS token_hash TEXT`);
+      await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS password_reset_tokens_token_hash_idx ON public.password_reset_tokens(token_hash) WHERE token_hash IS NOT NULL`);
+      await client.query(`CREATE TABLE IF NOT EXISTS public.email_verification_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        delivery_status TEXT NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await client.query(`CREATE TABLE IF NOT EXISTS public.revoked_sessions (
+        jti TEXT PRIMARY KEY,
+        user_id UUID NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await client.query(`CREATE TABLE IF NOT EXISTS public.user_recovery_codes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await client.query(`CREATE TABLE IF NOT EXISTS public.app_data_fixes (key TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+      const marker = await client.query(
+        `INSERT INTO public.app_data_fixes(key) VALUES('security_hardening_2026_12_19') ON CONFLICT(key) DO NOTHING RETURNING key`,
+      );
+      if (marker.rows[0]) {
+        // Contas existentes (inclui usuários de teste) nascem verificadas; tokens
+        // de reset antigos em texto puro são invalidados de uma vez.
+        await client.query(`UPDATE public.profiles SET email_verified_at = COALESCE(email_verified_at, created_at, NOW())`);
+        await client.query(`DELETE FROM public.password_reset_tokens WHERE token_hash IS NULL`);
+      }
+    })();
+  }
+  try {
+    await authSecuritySchemaPromise;
+  } catch (error) {
+    authSecuritySchemaPromise = undefined;
+    throw error;
+  }
+}
+
+async function issueSessionToken(client, userId) {
+  await ensureAuthSecuritySchema(client);
+  const result = await client.query(
+    `SELECT COALESCE(session_version, 0) AS session_version FROM public.local_auth_users WHERE id = $1`,
+    [userId],
+  );
+  const sessionVersion = Number(result.rows[0]?.session_version || 0);
+  return signToken({
+    sub: userId,
+    exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60,
+    sv: sessionVersion,
+    jti: randomUUID(),
+  });
+}
+
+async function sessionIsValid(client, payload) {
+  if (!payload?.sub) return false;
+  await ensureAuthSecuritySchema(client);
+  const result = await client.query(
+    `SELECT COALESCE(session_version, 0) AS session_version FROM public.local_auth_users WHERE id = $1`,
+    [payload.sub],
+  );
+  if (!result.rows[0]) return false;
+  if (Number(payload.sv || 0) !== Number(result.rows[0].session_version || 0)) return false;
+  if (payload.jti) {
+    const revoked = await client.query(
+      `SELECT 1 FROM public.revoked_sessions WHERE jti = $1 AND expires_at > NOW()`,
+      [payload.jti],
+    );
+    if (revoked.rows[0]) return false;
+  }
+  return true;
+}
+
+async function revokeSessionToken(client, payload) {
+  if (!payload?.jti || !payload?.sub) return;
+  await ensureAuthSecuritySchema(client);
+  const expiresAt = payload.exp ? new Date(payload.exp * 1000) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await client.query(
+    `INSERT INTO public.revoked_sessions (jti, user_id, expires_at) VALUES ($1, $2, $3) ON CONFLICT (jti) DO NOTHING`,
+    [payload.jti, payload.sub, expiresAt.toISOString()],
+  );
+}
+
+async function bumpSessionVersion(client, userId) {
+  await ensureAuthSecuritySchema(client);
+  await client.query(
+    `UPDATE public.local_auth_users SET session_version = COALESCE(session_version, 0) + 1, updated_at = NOW() WHERE id = $1`,
+    [userId],
+  );
+}
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32Encode(buffer) {
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (const byte of buffer) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return output;
+}
+
+function base32Decode(text) {
+  const clean = String(text || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const char of clean) {
+    value = (value << 5) | BASE32_ALPHABET.indexOf(char);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function totpCode(secret, counter) {
+  const counterBuffer = Buffer.alloc(8);
+  counterBuffer.writeBigUInt64BE(BigInt(counter));
+  const digest = createHmac('sha1', base32Decode(secret)).update(counterBuffer).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary = ((digest[offset] & 0x7f) << 24) | ((digest[offset + 1] & 0xff) << 16) | ((digest[offset + 2] & 0xff) << 8) | (digest[offset + 3] & 0xff);
+  return String(binary % 1000000).padStart(6, '0');
+}
+
+function verifyTotp(secret, code) {
+  const cleanCode = String(code || '').replace(/\D/g, '');
+  if (!secret || cleanCode.length !== 6) return false;
+  const counter = Math.floor(Date.now() / 30000);
+  return [-1, 0, 1].some((drift) => secureTextEqual(totpCode(secret, counter + drift), cleanCode));
+}
+
+function generateRecoveryCodes() {
+  return Array.from({ length: 10 }, () => {
+    const raw = randomBytes(5).toString('hex').toUpperCase();
+    return `${raw.slice(0, 5)}-${raw.slice(5)}`;
+  });
+}
+
+async function consumeRecoveryCode(client, userId, code) {
+  const codeHash = hashTokenValue(String(code || '').trim().toUpperCase());
+  const result = await client.query(
+    `UPDATE public.user_recovery_codes SET used_at = NOW()
+     WHERE id = (SELECT id FROM public.user_recovery_codes WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL LIMIT 1)
+     RETURNING id`,
+    [userId, codeHash],
+  );
+  return Boolean(result.rows[0]);
+}
+
+async function sendVerificationEmail({ email, name, verifyLink }) {
+  const resendApiKey = process.env.RESEND_API_KEY;
+  if (!resendApiKey) {
+    console.warn('[AUTH] RESEND_API_KEY não configurada; e-mail de verificação não enviado.');
+    return 'skipped_no_provider';
+  }
+  try {
+    const response = await fetchWithTimeout('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: process.env.RESEND_FROM || 'Nextia <suporte@nextia.dev.br>',
+        to: [email],
+        subject: 'Nextia — Confirme seu e-mail',
+        html: `
+          <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #5B4FE9;">Olá, ${escapeHtml(name || 'Cliente')}!</h2>
+            <p>Confirme seu e-mail para concluir o cadastro na Nextia e liberar contratações e pagamentos.</p>
+            <div style="margin: 30px 0;">
+              <a href="${escapeHtml(verifyLink)}" style="background-color: #5B4FE9; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: bold; display: inline-block;">Confirmar meu e-mail</a>
+            </div>
+            <p style="color: #666; font-size: 12px;">Link válido por 24 horas. Se você não criou esta conta, ignore este e-mail.</p>
+          </div>
+        `,
+      }),
+    });
+    if (!response.ok) {
+      console.error(`[AUTH] Resend retornou HTTP ${response.status} no e-mail de verificação`);
+      return 'failed';
+    }
+    return 'sent';
+  } catch (error) {
+    console.error('[AUTH] Falha ao enviar e-mail de verificação', error.message || error);
+    return 'failed';
+  }
+}
+
+async function issueEmailVerification(client, req, user) {
+  await ensureAuthSecuritySchema(client);
+  const token = randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  await client.query(`DELETE FROM public.email_verification_tokens WHERE user_id = $1`, [user.id]);
+  const inserted = await client.query(
+    `INSERT INTO public.email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) RETURNING id`,
+    [user.id, hashTokenValue(token), expiresAt.toISOString()],
+  );
+  const verifyLink = `${appBaseUrl(req)}/verificar-email?token=${token}`;
+  const deliveryStatus = await sendVerificationEmail({ email: user.email, name: user.name, verifyLink });
+  await client.query(
+    `UPDATE public.email_verification_tokens SET delivery_status = $2 WHERE id = $1`,
+    [inserted.rows[0].id, deliveryStatus],
+  );
+  return deliveryStatus;
+}
+
 async function getUserById(userId) {
   const client = dbClient();
   await client.connect();
   try {
     await client.query(`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ DEFAULT NOW()`).catch(() => {});
     await client.query(`UPDATE public.profiles SET last_login_at = NOW() WHERE id = $1 AND (last_login_at IS NULL OR last_login_at < NOW() - INTERVAL '2 minutes')`, [userId]).catch(() => {});
+    await ensureAuthSecuritySchema(client).catch(() => {});
     const result = await client.query(
       `SELECT p.id, p.email, p.name, p.company, p.phone, p.role, p.avatar_initials, p.created_at, p.last_login_at,
+              p.email_verified_at, COALESCE(a.totp_enabled,FALSE) totp_enabled,
               COALESCE(a.must_change_password,FALSE) must_change_password,
               EXISTS(SELECT 1 FROM public.partner_profiles WHERE user_id = p.id) as is_partner,
               COALESCE((SELECT jsonb_object_agg(up.permission_key, up.granted)
@@ -607,8 +870,9 @@ function requestToken(req) {
 async function getSessionProfile(req, client) {
   const payload = verifyToken(requestToken(req));
   if (!payload?.sub) return null;
+  if (!(await sessionIsValid(client, payload))) return null;
   const result = await client.query(
-    `SELECT p.id, p.email, p.name, p.phone, p.role,
+    `SELECT p.id, p.email, p.name, p.phone, p.role, p.email_verified_at,
             COALESCE((SELECT jsonb_object_agg(up.permission_key, up.granted)
                       FROM public.user_permissions up WHERE up.user_id = p.id), '{}'::jsonb) AS permission_overrides
      FROM public.profiles p
@@ -617,7 +881,20 @@ async function getSessionProfile(req, client) {
   );
   const profile = result.rows[0];
   if (!profile) return null;
-  return { ...profile, permissions: effectivePermissions(profile.role, profile.permission_overrides) };
+  return {
+    ...profile,
+    emailVerified: Boolean(profile.email_verified_at),
+    permissions: effectivePermissions(profile.role, profile.permission_overrides),
+  };
+}
+
+function requireVerifiedEmail(res, sessionProfile) {
+  if (sessionProfile?.emailVerified) return true;
+  json(res, 403, {
+    error: 'Confirme seu e-mail para continuar. Enviamos um link de verificação para a sua caixa de entrada.',
+    code: 'EMAIL_NOT_VERIFIED',
+  });
+  return false;
 }
 
 async function ensureSupportSchema(client) {
@@ -1476,7 +1753,7 @@ async function handleCatalogApi(req, res, url) {
           table: err.table,
           stack: err.stack,
         });
-        return json(res, 200, { addons: [] });
+        return json(res, 500, { error: 'Não foi possível carregar os opcionais agora. Tente novamente em instantes.', incidentId });
       }
     }
 
@@ -1793,13 +2070,15 @@ async function handleCatalogApi(req, res, url) {
         );
         return json(res, 200, { orders: result.rows });
       } catch (err) {
-        console.error('[Commerce Orders API Error]', err.message || err);
-        return json(res, 200, { orders: [] });
+        const incidentId = randomUUID();
+        console.error(`[Commerce Orders API Error ${incidentId}]`, err);
+        return json(res, 500, { error: 'Não foi possível consultar seus pedidos agora. Tente novamente em instantes.', incidentId });
       }
     }
 
     if (url.pathname === '/api/commerce/orders' && req.method === 'POST') {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para contratar.' });
+      if (!requireVerifiedEmail(res, sessionProfile)) return;
       const body = await readJson(req);
       const idempotencyHeader = String(req.headers['idempotency-key'] || '').trim();
       const quoteId = body.quoteId ? String(body.quoteId).trim() : null;
@@ -2941,9 +3220,9 @@ async function handleSupportApi(req, res, url) {
     if (url.pathname === '/api/admin/users/create') {
       const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='admin')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para administradores.'});const body=await readJson(req);
       const name=String(body.name||'').trim(),email=String(body.email||'').trim().toLowerCase(),password=String(body.password||''),role=String(body.role||'client');
-      if(!name||!/^\S+@\S+\.\S+$/.test(email)||password.length<6||!['client','partner','technician','admin','financial','support'].includes(role))return json(res,400,{error:'Informe nome, e-mail válido, perfil e senha com ao menos 6 caracteres.'});
+      if(!name||!/^\S+@\S+\.\S+$/.test(email)||password.length<MIN_PASSWORD_LENGTH||!['client','partner','technician','admin','financial','support'].includes(role))return json(res,400,{error:`Informe nome, e-mail válido, perfil e senha com ao menos ${MIN_PASSWORD_LENGTH} caracteres.`});
       const id=randomUUID(),initials=name.split(/\s+/).map(x=>x[0]).slice(0,2).join('').toUpperCase();await client.query('BEGIN');try{
-        await client.query(`INSERT INTO public.profiles(id,email,name,company,phone,role,avatar_initials) VALUES($1,$2,$3,$4,$5,$6,$7)`,[id,email,name,String(body.company||'').trim(),String(body.phone||'').trim(),role==='partner'?'client':role,initials]);
+        await client.query(`INSERT INTO public.profiles(id,email,name,company,phone,role,avatar_initials,email_verified_at) VALUES($1,$2,$3,$4,$5,$6,$7,NOW())`,[id,email,name,String(body.company||'').trim(),String(body.phone||'').trim(),role==='partner'?'client':role,initials]);
         await client.query(`INSERT INTO public.local_auth_users(id,password_hash) VALUES($1,$2)`,[id,hashPassword(password)]);
         if(role==='financial'||role==='support'){
           const requested=Array.isArray(body.permissions)?body.permissions.filter((key)=>PERMISSION_KEYS.includes(key)):defaultPermissions(role);
@@ -3983,8 +4262,8 @@ async function handleSupportApi(req, res, url) {
       if (!['client', 'admin', 'partner', 'technician', 'financial', 'support'].includes(role)) {
         return json(res, 400, { error: 'Perfil de acesso inválido.' });
       }
-      if (password && password.length < 6) {
-        return json(res, 400, { error: 'A nova senha deve conter ao menos 6 caracteres.' });
+      if (password && password.length < MIN_PASSWORD_LENGTH) {
+        return json(res, 400, { error: MIN_PASSWORD_ERROR });
       }
       const existingUser = (await client.query('SELECT role FROM public.profiles WHERE id=$1', [targetUserId])).rows[0];
       if (!existingUser) return json(res, 404, { error: 'Usuário não encontrado.' });
@@ -4025,6 +4304,7 @@ async function handleSupportApi(req, res, url) {
           );
         }
         await client.query('COMMIT');
+        if (password) await bumpSessionVersion(client, targetUserId);
         return json(res, 200, { status: 'success', user: result.rows[0] });
       } catch (error) {
         await client.query('ROLLBACK');
@@ -4044,7 +4324,7 @@ async function handleSupportApi(req, res, url) {
       const targetUserId = String(body.targetUserId || '');
       const password = String(body.password || '');
       if (!UUID_PATTERN.test(targetUserId)) return json(res, 400, { error: 'Usuário inválido.' });
-      if (password.length < 6) return json(res, 400, { error: 'A nova senha deve conter ao menos 6 caracteres.' });
+      if (password.length < MIN_PASSWORD_LENGTH) return json(res, 400, { error: MIN_PASSWORD_ERROR });
       if (password.length > 128) return json(res, 400, { error: 'A nova senha deve conter no máximo 128 caracteres.' });
 
       const result = await client.query(
@@ -4056,6 +4336,7 @@ async function handleSupportApi(req, res, url) {
         [hashPassword(password), targetUserId],
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Usuário não encontrado ou sem acesso por senha local.' });
+      await bumpSessionVersion(client, targetUserId);
       return json(res, 200, { status: 'success' });
     }
 
@@ -5362,8 +5643,8 @@ async function handlePartnerApi(req, res, url) {
 }
 
 async function handleAuth(req, res, pathname) {
-  if (req.method === 'POST' && ['/api/auth/login', '/api/auth/register', '/api/auth/forgot-password', '/api/auth/reset-password'].includes(pathname)) {
-    const limits = { '/api/auth/login': 10, '/api/auth/register': 5, '/api/auth/forgot-password': 5, '/api/auth/reset-password': 10 };
+  if (req.method === 'POST' && ['/api/auth/login', '/api/auth/register', '/api/auth/forgot-password', '/api/auth/reset-password', '/api/auth/resend-verification', '/api/auth/2fa/confirm', '/api/auth/2fa/disable'].includes(pathname)) {
+    const limits = { '/api/auth/login': 10, '/api/auth/register': 5, '/api/auth/forgot-password': 5, '/api/auth/reset-password': 10, '/api/auth/resend-verification': 5, '/api/auth/2fa/confirm': 10, '/api/auth/2fa/disable': 10 };
     if (!authRateLimit.allow(`${pathname}:${requestIp(req)}`, limits[pathname])) {
       return json(res, 429, { error: 'Muitas tentativas. Aguarde um minuto antes de tentar novamente.' });
     }
@@ -5373,8 +5654,203 @@ async function handleAuth(req, res, pathname) {
     const token = parseCookies(req).nextia_session_token || req.headers.authorization?.replace('Bearer ', '');
     const payload = verifyToken(token);
     if (!payload) return json(res, 200, { user: null });
+    const client = dbClient();
+    await client.connect();
+    try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 200, { user: null });
+    } finally {
+      await client.end();
+    }
     const user = await getUserById(payload.sub);
     return json(res, 200, { user });
+  }
+
+  if (pathname === '/api/auth/verify-email' && req.method === 'POST') {
+    const { token } = await readJson(req);
+    if (!token) return json(res, 400, { error: 'Token não informado.' });
+    const client = dbClient();
+    await client.connect();
+    try {
+      await ensureAuthSecuritySchema(client);
+      const tokenRes = await client.query(
+        `SELECT id, user_id, expires_at FROM public.email_verification_tokens WHERE token_hash = $1`,
+        [hashTokenValue(token)],
+      );
+      const row = tokenRes.rows[0];
+      if (!row || new Date(row.expires_at) < new Date()) {
+        return json(res, 400, { error: 'Link de verificação inválido ou expirado. Solicite um novo link.' });
+      }
+      await client.query('BEGIN');
+      await client.query(`UPDATE public.profiles SET email_verified_at = NOW() WHERE id = $1`, [row.user_id]);
+      await client.query(`DELETE FROM public.email_verification_tokens WHERE user_id = $1`, [row.user_id]);
+      await client.query('COMMIT');
+      return json(res, 200, { ok: true, message: 'E-mail confirmado com sucesso!' });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (pathname === '/api/auth/resend-verification' && req.method === 'POST') {
+    const payload = verifyToken(requestToken(req));
+    if (!payload?.sub) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+    const client = dbClient();
+    await client.connect();
+    try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+      const userRes = await client.query(
+        `SELECT id, name, email, email_verified_at FROM public.profiles WHERE id = $1`,
+        [payload.sub],
+      );
+      const user = userRes.rows[0];
+      if (!user) return json(res, 404, { error: 'Usuário não encontrado.' });
+      if (user.email_verified_at) return json(res, 200, { ok: true, message: 'Seu e-mail já está confirmado.' });
+      const deliveryStatus = await issueEmailVerification(client, req, user);
+      return json(res, 200, {
+        ok: true,
+        deliveryStatus,
+        message: deliveryStatus === 'sent'
+          ? 'Enviamos um novo link de verificação para o seu e-mail.'
+          : 'O link de verificação foi gerado, mas o envio de e-mail não está configurado neste ambiente.',
+      });
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (pathname === '/api/auth/2fa/status' && req.method === 'GET') {
+    const payload = verifyToken(requestToken(req));
+    if (!payload?.sub) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+    const client = dbClient();
+    await client.connect();
+    try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+      await ensureAuthSecuritySchema(client);
+      const result = await client.query(
+        `SELECT COALESCE(totp_enabled, FALSE) AS totp_enabled,
+                (SELECT COUNT(*)::int FROM public.user_recovery_codes WHERE user_id = $1 AND used_at IS NULL) AS recovery_codes_left
+         FROM public.local_auth_users WHERE id = $1`,
+        [payload.sub],
+      );
+      return json(res, 200, {
+        totpEnabled: Boolean(result.rows[0]?.totp_enabled),
+        recoveryCodesLeft: Number(result.rows[0]?.recovery_codes_left || 0),
+      });
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (pathname === '/api/auth/2fa/setup' && req.method === 'POST') {
+    const payload = verifyToken(requestToken(req));
+    if (!payload?.sub) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+    const client = dbClient();
+    await client.connect();
+    try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+      const userRes = await client.query(
+        `SELECT p.email, p.role, COALESCE(a.totp_enabled, FALSE) AS totp_enabled
+         FROM public.profiles p JOIN public.local_auth_users a ON a.id = p.id WHERE p.id = $1`,
+        [payload.sub],
+      );
+      const user = userRes.rows[0];
+      if (!user) return json(res, 404, { error: 'Usuário não encontrado.' });
+      if (!['admin', 'technician', 'financial', 'support'].includes(user.role)) {
+        return json(res, 403, { error: 'A verificação em duas etapas está disponível para contas administrativas e técnicas.' });
+      }
+      if (user.totp_enabled) return json(res, 409, { error: 'A verificação em duas etapas já está ativa nesta conta.' });
+      const secret = base32Encode(randomBytes(20));
+      await client.query(`UPDATE public.local_auth_users SET totp_secret = $1, totp_enabled = FALSE, updated_at = NOW() WHERE id = $2`, [secret, payload.sub]);
+      const otpauthUrl = `otpauth://totp/${encodeURIComponent(`Nextia:${user.email}`)}?secret=${secret}&issuer=Nextia&digits=6&period=30`;
+      return json(res, 200, { secret, otpauthUrl });
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (pathname === '/api/auth/2fa/confirm' && req.method === 'POST') {
+    const payload = verifyToken(requestToken(req));
+    if (!payload?.sub) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+    const { code } = await readJson(req);
+    const client = dbClient();
+    await client.connect();
+    try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+      const userRes = await client.query(
+        `SELECT totp_secret, COALESCE(totp_enabled, FALSE) AS totp_enabled FROM public.local_auth_users WHERE id = $1`,
+        [payload.sub],
+      );
+      const row = userRes.rows[0];
+      if (!row?.totp_secret) return json(res, 400, { error: 'Inicie a configuração da verificação em duas etapas antes de confirmar.' });
+      if (row.totp_enabled) return json(res, 409, { error: 'A verificação em duas etapas já está ativa nesta conta.' });
+      if (!verifyTotp(row.totp_secret, code)) {
+        return json(res, 400, { error: 'Código inválido. Confira o código do aplicativo autenticador e tente novamente.' });
+      }
+      const recoveryCodes = generateRecoveryCodes();
+      await client.query('BEGIN');
+      await client.query(`UPDATE public.local_auth_users SET totp_enabled = TRUE, updated_at = NOW() WHERE id = $1`, [payload.sub]);
+      await client.query(`DELETE FROM public.user_recovery_codes WHERE user_id = $1`, [payload.sub]);
+      for (const recoveryCode of recoveryCodes) {
+        await client.query(
+          `INSERT INTO public.user_recovery_codes (user_id, code_hash) VALUES ($1, $2)`,
+          [payload.sub, hashTokenValue(recoveryCode)],
+        );
+      }
+      await client.query('COMMIT');
+      return json(res, 200, { ok: true, recoveryCodes, message: 'Verificação em duas etapas ativada. Guarde os códigos de recuperação em local seguro.' });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (pathname === '/api/auth/2fa/disable' && req.method === 'POST') {
+    const payload = verifyToken(requestToken(req));
+    if (!payload?.sub) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+    const { password, code } = await readJson(req);
+    const client = dbClient();
+    await client.connect();
+    try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+      const userRes = await client.query(
+        `SELECT password_hash, totp_secret, COALESCE(totp_enabled, FALSE) AS totp_enabled FROM public.local_auth_users WHERE id = $1`,
+        [payload.sub],
+      );
+      const row = userRes.rows[0];
+      if (!row?.totp_enabled) return json(res, 400, { error: 'A verificação em duas etapas não está ativa nesta conta.' });
+      let validPassword = false;
+      if (row.password_hash?.startsWith('pbkdf2_sha256$')) {
+        validPassword = verifyPassword(password || '', row.password_hash);
+      } else if (row.password_hash) {
+        const cryptCheck = await client.query('SELECT $1 = crypt($2, $1) AS ok', [row.password_hash, password || '']);
+        validPassword = cryptCheck.rows[0]?.ok === true;
+      }
+      const validCode = verifyTotp(row.totp_secret, code) || (await consumeRecoveryCode(client, payload.sub, code));
+      if (!validPassword || !validCode) {
+        return json(res, 400, { error: 'Senha ou código de verificação incorretos.' });
+      }
+      await client.query('BEGIN');
+      await client.query(`UPDATE public.local_auth_users SET totp_enabled = FALSE, totp_secret = NULL, updated_at = NOW() WHERE id = $1`, [payload.sub]);
+      await client.query(`DELETE FROM public.user_recovery_codes WHERE user_id = $1`, [payload.sub]);
+      await client.query('COMMIT');
+      await bumpSessionVersion(client, payload.sub);
+      const token = await issueSessionToken(client, payload.sub);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Set-Cookie': sessionCookie(token),
+        'Cache-Control': 'no-store',
+      });
+      return res.end(JSON.stringify({ ok: true, message: 'Verificação em duas etapas desativada.' }));
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      await client.end();
+    }
   }
 
   if ((pathname === '/api/auth/update-profile' || pathname === '/api/auth/profile') && (req.method === 'PUT' || req.method === 'POST')) {
@@ -5396,15 +5872,19 @@ async function handleAuth(req, res, pathname) {
     const client = dbClient();
     await client.connect();
     try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
+      const currentRes = await client.query(`SELECT email FROM public.profiles WHERE id = $1`, [payload.sub]);
+      const emailChanged = currentRes.rows[0] && String(currentRes.rows[0].email).toLowerCase() !== email;
       const result = await client.query(
         `UPDATE public.profiles
-         SET name = $1, email = $2, phone = $3, company = $4, avatar_initials = $5
+         SET name = $1, email = $2, phone = $3, company = $4, avatar_initials = $5,
+             email_verified_at = CASE WHEN $7 THEN NULL ELSE email_verified_at END
          WHERE id = $6
-         RETURNING id, email, name, company, phone, role, avatar_initials, created_at,
+         RETURNING id, email, name, company, phone, role, avatar_initials, created_at, email_verified_at,
                    EXISTS(SELECT 1 FROM public.partner_profiles WHERE user_id = public.profiles.id) as is_partner,
                    COALESCE((SELECT jsonb_object_agg(up.permission_key,up.granted)
                              FROM public.user_permissions up WHERE up.user_id=public.profiles.id),'{}'::jsonb) AS permission_overrides`,
-        [name, email, phone, company, avatarInitials, payload.sub],
+        [name, email, phone, company, avatarInitials, payload.sub, emailChanged],
       );
 
       if (result.rows.length === 0) {
@@ -5412,6 +5892,10 @@ async function handleAuth(req, res, pathname) {
       }
 
       const user = mapProfile(result.rows[0]);
+      if (emailChanged) {
+        await issueEmailVerification(client, req, user);
+        return json(res, 200, { ok: true, user, message: 'Perfil atualizado. Confirme o novo e-mail pelo link que enviamos.' });
+      }
       return json(res, 200, { ok: true, user });
     } catch (err) {
       if (String(err.message || '').includes('duplicate')) {
@@ -5423,19 +5907,20 @@ async function handleAuth(req, res, pathname) {
     }
   }
 
-  if (pathname === '/api/auth/change-password' && req.method === 'POST') {
+  if (pathname === '/api/auth/change-password' && (req.method === 'POST' || req.method === 'PUT')) {
     const token = requestToken(req);
     const payload = verifyToken(token);
     if (!payload?.sub) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
 
     const { currentPassword, newPassword } = await readJson(req);
-    if (!currentPassword || !newPassword || newPassword.length < 6) {
-      return json(res, 400, { error: 'Preencha a senha atual e a nova senha (mínimo de 6 caracteres).' });
+    if (!currentPassword || !newPassword || newPassword.length < MIN_PASSWORD_LENGTH) {
+      return json(res, 400, { error: `Preencha a senha atual e a nova senha (mínimo de ${MIN_PASSWORD_LENGTH} caracteres).` });
     }
 
     const client = dbClient();
     await client.connect();
     try {
+      if (!(await sessionIsValid(client, payload))) return json(res, 401, { error: 'Não autorizado. Sessão expirada.' });
       const userRes = await client.query(
         `SELECT password_hash FROM public.local_auth_users WHERE id = $1`,
         [payload.sub],
@@ -5459,14 +5944,32 @@ async function handleAuth(req, res, pathname) {
         `UPDATE public.local_auth_users SET password_hash = $1, must_change_password=FALSE, temporary_password_expires_at=NULL, updated_at = NOW() WHERE id = $2`,
         [newHash, payload.sub],
       );
-
-      return json(res, 200, { ok: true, message: 'Senha alterada com sucesso!' });
+      await bumpSessionVersion(client, payload.sub);
+      const token = await issueSessionToken(client, payload.sub);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Set-Cookie': sessionCookie(token),
+        'Cache-Control': 'no-store',
+      });
+      return res.end(JSON.stringify({ ok: true, message: 'Senha alterada com sucesso! Outras sessões foram encerradas por segurança.' }));
     } finally {
       await client.end();
     }
   }
 
   if (pathname === '/api/auth/logout' && req.method === 'POST') {
+    const payload = verifyToken(requestToken(req));
+    if (payload?.jti) {
+      const client = dbClient();
+      await client.connect();
+      try {
+        await revokeSessionToken(client, payload);
+      } catch (error) {
+        console.error('[AUTH] Falha ao revogar sessão no logout', error.message || error);
+      } finally {
+        await client.end();
+      }
+    }
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
       'Set-Cookie': 'nextia_session_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
@@ -5476,13 +5979,14 @@ async function handleAuth(req, res, pathname) {
   }
 
   if (pathname === '/api/auth/login' && req.method === 'POST') {
-    const { email, password } = await readJson(req);
+    const { email, password, totpCode, recoveryCode } = await readJson(req);
     const client = dbClient();
     await client.connect();
     try {
+      await ensureAuthSecuritySchema(client);
       const result = await client.query(
-        `SELECT p.id, p.email, p.name, p.company, p.phone, p.role, p.avatar_initials, p.created_at, a.password_hash,
-                a.must_change_password,a.temporary_password_expires_at,
+        `SELECT p.id, p.email, p.name, p.company, p.phone, p.role, p.avatar_initials, p.created_at, p.email_verified_at, a.password_hash,
+                a.must_change_password,a.temporary_password_expires_at, a.totp_secret, COALESCE(a.totp_enabled,FALSE) totp_enabled,
                 EXISTS(SELECT 1 FROM public.partner_profiles WHERE user_id = p.id) as is_partner,
                 COALESCE((SELECT jsonb_object_agg(up.permission_key,up.granted)
                           FROM public.user_permissions up WHERE up.user_id=p.id),'{}'::jsonb) AS permission_overrides
@@ -5506,8 +6010,18 @@ async function handleAuth(req, res, pathname) {
       if (row.must_change_password && row.temporary_password_expires_at && new Date(row.temporary_password_expires_at).getTime() <= Date.now()) {
         return json(res, 401, { error: 'A senha temporária expirou. Use a recuperação de senha para criar uma nova.' });
       }
+      if (row.totp_enabled) {
+        if (!totpCode && !recoveryCode) {
+          return json(res, 200, { requiresTotp: true, message: 'Informe o código de verificação em duas etapas.' });
+        }
+        const totpOk = verifyTotp(row.totp_secret, totpCode);
+        const recoveryOk = !totpOk && recoveryCode ? await consumeRecoveryCode(client, row.id, recoveryCode) : false;
+        if (!totpOk && !recoveryOk) {
+          return json(res, 401, { error: 'Código de verificação inválido.', requiresTotp: true });
+        }
+      }
       const user = mapProfile(row);
-      const token = signToken({ sub: user.id, exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60 });
+      const token = await issueSessionToken(client, user.id);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Set-Cookie': sessionCookie(token),
@@ -5532,9 +6046,16 @@ async function handleAuth(req, res, pathname) {
       .join('')
       .toUpperCase() || 'NX';
     const isPartner = String(body.role || '').toLowerCase() === 'partner';
+    if (!String(body.name || '').trim() || !/^\S+@\S+\.\S+$/.test(String(body.email || '').trim())) {
+      return json(res, 400, { error: 'Informe nome e e-mail válido.' });
+    }
+    if (!body.password || String(body.password).length < MIN_PASSWORD_LENGTH) {
+      return json(res, 400, { error: MIN_PASSWORD_ERROR });
+    }
     const client = dbClient();
     await client.connect();
     try {
+      await ensureAuthSecuritySchema(client);
       if (isPartner || trackedReferralCode) {
         await ensurePartnerSchema(client);
       }
@@ -5584,14 +6105,25 @@ async function handleAuth(req, res, pathname) {
         role: 'client',
         avatarInitials: initials,
         isPartner,
+        emailVerified: false,
+        totpEnabled: false,
       };
-      const token = signToken({ sub: id, exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60 });
+      const deliveryStatus = await issueEmailVerification(client, req, userProfile);
+      const token = await issueSessionToken(client, id);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Set-Cookie': sessionCookie(token),
         'Cache-Control': 'no-store',
       });
-      return res.end(JSON.stringify({ ok: true, user: userProfile }));
+      return res.end(JSON.stringify({
+        ok: true,
+        user: userProfile,
+        emailVerificationRequired: true,
+        deliveryStatus,
+        message: deliveryStatus === 'sent'
+          ? 'Conta criada. Enviamos um link de confirmação para o seu e-mail.'
+          : 'Conta criada. Confirme seu e-mail pelo painel para liberar contratações e pagamentos.',
+      }));
     } catch (err) {
       await client.query('ROLLBACK');
       if (String(err.message || '').includes('duplicate')) {
@@ -5610,15 +6142,7 @@ async function handleAuth(req, res, pathname) {
     const client = dbClient();
     await client.connect();
     try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-          token TEXT NOT NULL UNIQUE,
-          expires_at TIMESTAMPTZ NOT NULL,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
+      await ensureAuthSecuritySchema(client);
 
       const userRes = await client.query(
         `SELECT id, name, email FROM public.profiles WHERE lower(email) = lower($1)`,
@@ -5632,8 +6156,8 @@ async function handleAuth(req, res, pathname) {
 
         await client.query(`DELETE FROM public.password_reset_tokens WHERE user_id = $1`, [user.id]);
         await client.query(
-          `INSERT INTO public.password_reset_tokens (user_id, token, expires_at) VALUES ($1, $2, $3)`,
-          [user.id, resetToken, expiresAt.toISOString()],
+          `INSERT INTO public.password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
+          [user.id, hashTokenValue(resetToken), expiresAt.toISOString()],
         );
 
         const resetLink = `${appBaseUrl(req)}/redefinir-senha?token=${resetToken}`;
@@ -5657,19 +6181,11 @@ async function handleAuth(req, res, pathname) {
     const client = dbClient();
     await client.connect();
     try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-          token TEXT NOT NULL UNIQUE,
-          expires_at TIMESTAMPTZ NOT NULL,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
+      await ensureAuthSecuritySchema(client);
 
       const tokenRes = await client.query(
-        `SELECT id, expires_at FROM public.password_reset_tokens WHERE token = $1`,
-        [token],
+        `SELECT id, expires_at FROM public.password_reset_tokens WHERE token_hash = $1`,
+        [hashTokenValue(token)],
       );
 
       if (tokenRes.rows.length === 0) {
@@ -5689,26 +6205,18 @@ async function handleAuth(req, res, pathname) {
 
   if (pathname === '/api/auth/reset-password' && req.method === 'POST') {
     const { token, password } = await readJson(req);
-    if (!token || !password || password.length < 6) {
-      return json(res, 400, { error: 'Token e nova senha (mínimo 6 caracteres) são obrigatórios.' });
+    if (!token || !password || password.length < MIN_PASSWORD_LENGTH) {
+      return json(res, 400, { error: `Token e nova senha (mínimo ${MIN_PASSWORD_LENGTH} caracteres) são obrigatórios.` });
     }
 
     const client = dbClient();
     await client.connect();
     try {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-          token TEXT NOT NULL UNIQUE,
-          expires_at TIMESTAMPTZ NOT NULL,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-      `);
+      await ensureAuthSecuritySchema(client);
 
       const tokenRes = await client.query(
-        `SELECT user_id, expires_at FROM public.password_reset_tokens WHERE token = $1`,
-        [token],
+        `SELECT user_id, expires_at FROM public.password_reset_tokens WHERE token_hash = $1`,
+        [hashTokenValue(token)],
       );
 
       if (tokenRes.rows.length === 0 || new Date(tokenRes.rows[0].expires_at) < new Date()) {
@@ -5726,8 +6234,9 @@ async function handleAuth(req, res, pathname) {
          WHERE id = $2`,
         [newHash, userId],
       );
-      await client.query(`DELETE FROM public.password_reset_tokens WHERE token = $1`, [token]);
+      await client.query(`DELETE FROM public.password_reset_tokens WHERE token_hash = $1`, [hashTokenValue(token)]);
       await client.query('COMMIT');
+      await bumpSessionVersion(client, userId);
 
       return json(res, 200, { ok: true, message: 'Senha redefinida com sucesso!' });
     } catch (err) {
@@ -5894,7 +6403,7 @@ createServer(async (req, res) => {
       return await handlePersonalFinanceApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
     }
     if (isAppApiPath(url.pathname)) {
-      return await handleAppApi(req, res, url, { dbClient, ensurePartnerSchema, ensureSupportSchema, getSessionProfile, json, readJson, appBaseUrl, sendSupportTicketEmail, tryAutomaticSupportReply });
+      return await handleAppApi(req, res, url, { dbClient, ensurePartnerSchema, ensureSupportSchema, getSessionProfile, json, readJson, appBaseUrl, sendSupportTicketEmail, tryAutomaticSupportReply, verifyMercadoPagoSignature, requireVerifiedEmail });
     }
     if (isCrmApiPath(url.pathname)) {
       return await handleCrmApi(req, res, url, { dbClient, getSessionProfile, json, readJson, calculateCommercialSelection });
@@ -5926,7 +6435,7 @@ createServer(async (req, res) => {
       }
     }
     if (isAcquisitionApiPath(url.pathname)) {
-      return await handleAcquisitionApi(req, res, url, { dbClient, getSessionProfile, json, readJson, hashPassword, signToken, sessionCookie });
+      return await handleAcquisitionApi(req, res, url, { dbClient, getSessionProfile, json, readJson, hashPassword, signToken, sessionCookie, issueSessionToken, issueEmailVerification });
     }
     if (isCustomerSuccessApiPath(url.pathname)) {
       return await handleCustomerSuccessApi(req, res, url, {

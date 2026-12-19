@@ -16,6 +16,8 @@ export interface User {
   createdAt: string;
   lastLogin?: string;
   mustChangePassword?: boolean;
+  emailVerified?: boolean;
+  totpEnabled?: boolean;
 }
 
 export interface AuthState {

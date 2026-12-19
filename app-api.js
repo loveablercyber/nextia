@@ -552,7 +552,7 @@ async function notifyPublicFormTicket(req, client, dependencies, ticket) {
 }
 
 export async function handleAppApi(req, res, url, dependencies) {
-  const { dbClient, ensurePartnerSchema, ensureSupportSchema, getSessionProfile, json, readJson } = dependencies;
+  const { dbClient, ensurePartnerSchema, ensureSupportSchema, getSessionProfile, json, readJson, verifyMercadoPagoSignature, requireVerifiedEmail } = dependencies;
   const client = dbClient();
   await client.connect();
   try {
@@ -708,6 +708,10 @@ export async function handleAppApi(req, res, url, dependencies) {
       const eventType = body.type || url.searchParams.get('type');
       const resourceId = body.data?.id || url.searchParams.get('data.id');
       if (eventType !== 'payment' || !resourceId) return json(res, 200, { status: 'ignored' });
+      if (typeof verifyMercadoPagoSignature !== 'function' || !verifyMercadoPagoSignature(req, resourceId)) {
+        console.warn('[PAYMENTS] Webhook rejeitado: assinatura inválida ou ausente.');
+        return json(res, 401, { error: 'Assinatura inválida.' });
+      }
 
       const accessToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
       if (!accessToken) return json(res, 503, { error: 'Mercado Pago não configurado.' });
@@ -933,6 +937,7 @@ export async function handleAppApi(req, res, url, dependencies) {
     }
 
     if (url.pathname === '/api/payments/create' && req.method === 'POST') {
+      if (typeof requireVerifiedEmail === 'function' && !requireVerifiedEmail(res, session)) return;
       const body = await readJson(req);
       const result = await client.query(
         `SELECT pay.id, pay.amount, pay.description, pay.status, p.name AS project_name,
@@ -1047,8 +1052,8 @@ export async function handleAppApi(req, res, url, dependencies) {
         );
         return json(res, 200, { engagements: engagementsRes.rows });
       } catch (err) {
-        console.error('[Engagements API Error]', err.message || err);
-        return json(res, 200, { engagements: [] });
+        console.error('[Engagements API Error]', err);
+        return json(res, 500, { error: 'Não foi possível consultar seus serviços agora. Tente novamente em instantes.' });
       }
     }
 

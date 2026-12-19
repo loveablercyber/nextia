@@ -14,6 +14,9 @@ export default function LoginPage() {
   const [form, setForm] = useState({ email: '', password: '' });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
 
   const { login } = useAuth();
   const navigate = useNavigate();
@@ -28,9 +31,15 @@ export default function LoginPage() {
     e.preventDefault();
     setLoading(true);
     setError(null);
-    const res = await login(form.email, form.password);
+    const verification = needsTotp
+      ? (useRecoveryCode ? { recoveryCode: totpCode.trim() } : { totpCode: totpCode.replace(/\D/g, '') })
+      : undefined;
+    const res = await login(form.email, form.password, verification);
     setLoading(false);
-    if (res.error) {
+    if (res.requiresTotp) {
+      setNeedsTotp(true);
+      if (res.error) setError(res.error);
+    } else if (res.error) {
       setError(res.error);
     } else {
       let targetPath = from;
@@ -108,8 +117,34 @@ export default function LoginPage() {
               </div>
             </div>
 
+            {needsTotp && (
+              <div>
+                <label htmlFor="login-totp" className="block text-sm font-semibold text-gray-700 mb-1.5">
+                  {useRecoveryCode ? 'Código de recuperação' : 'Código de verificação (2FA)'}
+                </label>
+                <input
+                  id="login-totp"
+                  type="text"
+                  required
+                  autoComplete="one-time-code"
+                  inputMode={useRecoveryCode ? 'text' : 'numeric'}
+                  value={totpCode}
+                  onChange={e => setTotpCode(e.target.value)}
+                  placeholder={useRecoveryCode ? 'XXXXX-XXXXX' : '000000'}
+                  className="w-full px-4 py-3 rounded-xl border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#5B4FE9] focus:border-transparent text-sm tracking-widest"
+                />
+                <button
+                  type="button"
+                  onClick={() => { setUseRecoveryCode(!useRecoveryCode); setTotpCode(''); }}
+                  className="mt-2 text-xs text-[#5B4FE9] hover:underline"
+                >
+                  {useRecoveryCode ? 'Usar código do aplicativo autenticador' : 'Usar um código de recuperação'}
+                </button>
+              </div>
+            )}
+
             <Button type="submit" variant="gradient" size="lg" fullWidth loading={loading}>
-              {loading ? 'Entrando...' : 'Entrar na plataforma'}
+              {loading ? 'Entrando...' : needsTotp ? 'Confirmar código e entrar' : 'Entrar na plataforma'}
             </Button>
           </form>
 

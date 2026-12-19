@@ -94,7 +94,7 @@ async function appendEvent(client, session, name, properties = {}, eventKey = nu
 }
 
 export async function handleAcquisitionApi(req, res, url, deps) {
-  const { dbClient, getSessionProfile, json, readJson, hashPassword, signToken, sessionCookie } = deps;
+  const { dbClient, getSessionProfile, json, readJson, hashPassword, signToken, sessionCookie, issueSessionToken, issueEmailVerification } = deps;
   const client = dbClient();
   await client.connect();
   try {
@@ -276,7 +276,6 @@ export async function handleAcquisitionApi(req, res, url, deps) {
           const initials = name.split(/\s+/).filter(Boolean).map((part) => part[0]).slice(0,2).join('').toUpperCase() || 'NX';
           await client.query(`INSERT INTO public.profiles(id,email,name,company,phone,role,avatar_initials) VALUES($1,$2,$3,$4,$5,'client',$6)`, [userId, contactEmail, name, preview.business_name, contactPhone || '', initials]);
           await client.query(`INSERT INTO public.local_auth_users(id,password_hash,must_change_password,temporary_password_expires_at) VALUES($1,$2,TRUE,NOW()+INTERVAL '24 hours')`, [userId, hashPassword(temporaryPassword)]);
-          authToken = signToken({ sub: userId, exp: Math.floor(Date.now()/1000) + 7*24*60*60 });
           accountCreated = true;
         }
         const addonRows = session.selected_addons?.length ? (await client.query('SELECT amount_cents,billing_cycle FROM public.commercial_addons WHERE active=TRUE AND code=ANY($1)', [session.selected_addons])).rows : [];
@@ -293,6 +292,16 @@ export async function handleAcquisitionApi(req, res, url, deps) {
         if (body.consentRecovery === true) await client.query(`INSERT INTO public.acquisition_abandonment_contacts(session_id,name,email,phone,consented_at) VALUES($1,$2,$3,$4,NOW()) ON CONFLICT(session_id) DO UPDATE SET name=EXCLUDED.name,email=EXCLUDED.email,phone=EXCLUDED.phone,consented_at=NOW(),revoked_at=NULL,updated_at=NOW()`, [session.id,name,contactEmail,contactPhone||null]);
         await appendEvent(client, session, 'demo_created', { planId: plan.id, segment: preview.segment_slug }, 'demo_created');
         await client.query('COMMIT');
+        if (accountCreated) {
+          authToken = typeof issueSessionToken === 'function'
+            ? await issueSessionToken(client, userId)
+            : signToken({ sub: userId, exp: Math.floor(Date.now()/1000) + 7*24*60*60 });
+          if (typeof issueEmailVerification === 'function') {
+            await issueEmailVerification(client, req, { id: userId, email: contactEmail, name }).catch((cause) => {
+              console.error('[ACQUISITION] Falha ao emitir verificação de e-mail', cause.message || cause);
+            });
+          }
+        }
         const headers = authToken ? { 'Set-Cookie': sessionCookie(authToken) } : {};
         return json(res, 201, { siteId:site.id,demoUrl:`/demonstracao/${site.public_key}`,expiresAt:site.demo_expires_at,dashboardUrl:'/painel/demonstracao',email:contactEmail,temporaryPassword,accountCreated,planName:plan.name,activationTotalCents:activationTotal,monthlyTotalCents:monthlyTotal }, headers);
       } catch (cause) { await client.query('ROLLBACK'); throw cause; }

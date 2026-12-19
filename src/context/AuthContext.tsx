@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 import type { AuthState, User } from '../types/auth';
 
 interface AuthContextValue extends AuthState {
-  login: (email: string, password: string) => Promise<{ error: string | null; user?: User }>;
+  login: (email: string, password: string, verification?: { totpCode?: string; recoveryCode?: string }) => Promise<{ error: string | null; user?: User; requiresTotp?: boolean }>;
   register: (bodyData: any) => Promise<{ error: string | null; user?: User }>;
   logout: () => Promise<void>;
   updateProfile: (data: Partial<User>) => Promise<{ error: string | null; user?: User }>;
@@ -50,18 +50,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     restoreSession();
   }, []);
 
-  const login = useCallback(async (email: string, password: string) => {
+  const login = useCallback(async (email: string, password: string, verification?: { totpCode?: string; recoveryCode?: string }) => {
     setState((current) => ({ ...current, loading: true, error: null }));
 
     try {
-      const data = await parseAuthResponse(
-        await fetch('/api/auth/login', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password }),
-        }),
-      );
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, ...(verification || {}) }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (data.requiresTotp) {
+        setState((current) => ({ ...current, loading: false, error: null }));
+        return { error: response.ok ? null : (data.error || 'Código de verificação inválido.'), requiresTotp: true };
+      }
+      if (!response.ok) {
+        throw new Error(data.error || 'Erro de autenticação.');
+      }
 
       const user = normalizeUser(data.user) as User;
       setState({ user, loading: false, error: null });

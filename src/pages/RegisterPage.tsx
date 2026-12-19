@@ -96,8 +96,8 @@ export default function RegisterPage() {
       return;
     }
 
-    if (form.password.length < 6) {
-      setError('A senha deve ter pelo menos 6 caracteres.');
+    if (form.password.length < 10) {
+      setError('A senha deve ter pelo menos 10 caracteres.');
       return;
     }
     if (form.password !== form.confirmPassword) {
@@ -529,7 +529,7 @@ export default function RegisterPage() {
                         required
                         value={form.password}
                         onChange={e => setForm({ ...form, password: e.target.value })}
-                        placeholder="Mín. 6 caracteres"
+                        placeholder="Mín. 10 caracteres"
                         className="w-full px-4 py-3 pr-10 rounded-xl border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#5B4FE9] focus:border-transparent text-sm"
                       />
                       <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400">

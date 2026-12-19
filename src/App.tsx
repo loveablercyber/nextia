@@ -44,6 +44,7 @@ const LoginPage = lazy(() => import('./pages/LoginPage'));
 const RegisterPage = lazy(() => import('./pages/RegisterPage'));
 const ForgotPasswordPage = lazy(() => import('./pages/ForgotPasswordPage'));
 const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage'));
+const VerifyEmailPage = lazy(() => import('./pages/VerifyEmailPage'));
 const QuotePage = lazy(() => import('./pages/QuotePage'));
 const ContentHubPage = lazy(() => import('./pages/ContentHubPage'));
 const ContentDetailPage = lazy(() => import('./pages/ContentDetailPage'));
@@ -220,7 +221,7 @@ function LegacyCityRedirect() {
 }
 
 // Pages that DON'T use the Layout (Header/Footer)
-const noLayoutPages = ['/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/parceiros', '/parceiros/cadastro', '/crie-seu-site'];
+const noLayoutPages = ['/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/verificar-email', '/parceiros', '/parceiros/cadastro', '/crie-seu-site'];
 
 function DashboardContainer({ children, title }: { children: React.ReactNode; title?: string }) {
   return (
@@ -268,7 +269,7 @@ function PartnerContainer() {
 
 function AppRoutes() {
   const { pathname } = useLocation();
-  const isPrivate = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/suporte/ticket'].some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+  const isPrivate = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/verificar-email', '/suporte/ticket'].some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
   const hasLayout = !noLayoutPages.includes(pathname) && !pathname.startsWith('/painel') && !pathname.startsWith('/admin') && !pathname.startsWith('/demo') && !pathname.startsWith('/demonstracao') && !pathname.startsWith('/parceiro') && !pathname.startsWith('/tecnico') && !pathname.startsWith('/bio');
 
   const content = (
@@ -334,6 +335,7 @@ function AppRoutes() {
       <Route path="/parceiros/cadastro" element={<PartnerRegisterPage />} />
       <Route path="/recuperar-senha" element={<ForgotPasswordPage />} />
       <Route path="/redefinir-senha" element={<ResetPasswordPage />} />
+      <Route path="/verificar-email" element={<VerifyEmailPage />} />
       <Route path="/suporte/ticket/:id" element={<TicketDetailPage />} />
       <Route path="/tecnico" element={<ProtectedRoute requireRole="technician"><TechnicianDashboardPage /></ProtectedRoute>} />
       <Route path="/tecnico/chamados" element={<ProtectedRoute requireRole="technician"><TechnicianTicketsPage /></ProtectedRoute>} />

@@ -147,8 +147,8 @@ export default function AdminClientsPage() {
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newPassword.length < 6) {
-      setError('A senha deve conter no mínimo 6 caracteres.');
+    if (newPassword.length < 10) {
+      setError('A senha deve conter no mínimo 10 caracteres.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -524,7 +524,7 @@ export default function AdminClientsPage() {
                 <input
                   type="password"
                   required
-                  minLength={6}
+                  minLength={10}
                   maxLength={128}
                   autoComplete="new-password"
                   value={newPassword}
@@ -539,7 +539,7 @@ export default function AdminClientsPage() {
                 <input
                   type="password"
                   required
-                  minLength={6}
+                  minLength={10}
                   maxLength={128}
                   autoComplete="new-password"
                   value={confirmPassword}

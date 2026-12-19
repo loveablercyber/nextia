@@ -57,8 +57,8 @@ export default function ResetPasswordPage() {
     e.preventDefault();
     setError(null);
 
-    if (password.length < 6) {
-      setError('A nova senha deve conter pelo menos 6 caracteres.');
+    if (password.length < 10) {
+      setError('A nova senha deve conter pelo menos 10 caracteres.');
       return;
     }
 
@@ -169,7 +169,7 @@ export default function ResetPasswordPage() {
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Mínimo de 6 caracteres"
+                    placeholder="Mínimo de 10 caracteres"
                     className="w-full pl-10 pr-10 py-3 rounded-xl border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#5B4FE9] focus:border-transparent text-sm"
                   />
                   <button
