@@ -4,12 +4,32 @@ import { AlertTriangle, RefreshCw, Home } from 'lucide-react';
 interface Props {
   children: ReactNode;
   fallbackTitle?: string;
+  resetKey?: string;
 }
 
 interface State {
   hasError: boolean;
   error: Error | null;
   errorId: string | null;
+  recovering: boolean;
+}
+
+const AUTO_RELOAD_KEY = 'nextia.errorBoundary.autoReloadAt';
+
+function isChunkLoadError(error: Error) {
+  return /dynamically imported module|loading chunk|module script failed|failed to fetch/i.test(error.message || '');
+}
+
+function shouldAutoReload(error: Error) {
+  try {
+    const last = Number(sessionStorage.getItem(AUTO_RELOAD_KEY) || 0);
+    if (Date.now() - last < 60_000) return false;
+    // Chunk failures after a deploy always recover with a fresh load; other
+    // first errors get one automatic retry as well.
+    return isChunkLoadError(error) || last === 0 || Date.now() - last >= 60_000;
+  } catch {
+    return isChunkLoadError(error);
+  }
 }
 
 export class AppErrorBoundary extends Component<Props, State> {
@@ -17,15 +37,26 @@ export class AppErrorBoundary extends Component<Props, State> {
     hasError: false,
     error: null,
     errorId: null,
+    recovering: false,
   };
 
   public static getDerivedStateFromError(error: Error): State {
     const errorId = `err_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    return { hasError: true, error, errorId };
+    return { hasError: true, error, errorId, recovering: shouldAutoReload(error) };
+  }
+
+  public componentDidUpdate(prevProps: Props) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false, error: null, errorId: null, recovering: false });
+    }
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error(`[AppErrorBoundary:${this.state.errorId}]`, error, errorInfo);
+    if (this.state.recovering) {
+      try { sessionStorage.setItem(AUTO_RELOAD_KEY, String(Date.now())); } catch { /* ignore */ }
+      window.setTimeout(() => window.location.reload(), 700);
+    }
     // Optionally report to backend audit/log endpoint
     try {
       fetch('/api/logs/client-error', {
@@ -53,6 +84,16 @@ export class AppErrorBoundary extends Component<Props, State> {
   };
 
   public render() {
+    if (this.state.hasError && this.state.recovering) {
+      return (
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 text-slate-900 font-sans">
+          <div className="flex flex-col items-center gap-4 text-center">
+            <span className="h-10 w-10 animate-spin rounded-full border-4 border-blue-200 border-t-[#1677ff]" aria-hidden="true" />
+            <p className="text-base font-bold text-slate-600">Recuperando a página…</p>
+          </div>
+        </div>
+      );
+    }
     if (this.state.hasError) {
       return (
         <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 text-slate-900 font-sans">

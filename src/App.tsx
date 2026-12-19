@@ -739,7 +739,7 @@ function AppRoutes() {
     </Routes>
   );
 
-  const securedContent = <>{isPrivate ? <Seo title="Área restrita" description="Área autenticada da plataforma Nextia." path={pathname} noindex /> : <StaticRouteSeo />}{content}</>;
+  const securedContent = <>{isPrivate ? <Seo title="Área restrita" description="Área autenticada da plataforma Nextia." path={pathname} noindex /> : <StaticRouteSeo />}<AppErrorBoundary key={pathname} resetKey={pathname}>{content}</AppErrorBoundary></>;
   return hasLayout ? <Layout>{securedContent}</Layout> : securedContent;
 }
 

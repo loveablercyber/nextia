@@ -202,7 +202,23 @@ export default function AdminLeadsPage() {
 }
 
 interface LeadDetail extends Lead {
-  metadata?: Record<string, unknown>;
+  city_slug?: string;
+  segment_slug?: string;
+  service_slug?: string;
+  template_slug?: string;
+  plan_slug?: string;
+  source_detail?: string;
+  notes?: string;
+  metadata?: {
+    quote_id?: string;
+    pages?: number;
+    estimated_min?: number;
+    estimated_max?: number;
+    recommended_plan?: string;
+    urgency?: string;
+    budget_range?: string;
+    [key: string]: unknown;
+  };
 }
 
 interface LeadOpportunity {
@@ -276,8 +292,66 @@ function LeadDetailPage({ leadId, onBack }: { leadId: string; onBack: () => void
             <div className="text-sm text-gray-400">Responsável</div>
             <div className="text-white">{lead.assigned_name || 'Não atribuído'}</div>
           </div>
+          {lead.segment_slug && (
+            <div>
+              <div className="text-sm text-gray-400">Segmento</div>
+              <div className="text-white">{lead.segment_slug}</div>
+            </div>
+          )}
+          {lead.city_slug && (
+            <div>
+              <div className="text-sm text-gray-400">Cidade</div>
+              <div className="text-white">{lead.city_slug}</div>
+            </div>
+          )}
+          {lead.service_slug && (
+            <div>
+              <div className="text-sm text-gray-400">Serviço</div>
+              <div className="text-white">{lead.service_slug}</div>
+            </div>
+          )}
         </div>
       </div>
+
+      {(lead.source === 'quote_form' || lead.metadata?.quote_id) && (
+        <div className="bg-[#1a2332] rounded-2xl p-6 border border-gray-800">
+          <h3 className="text-lg font-semibold text-white mb-4">Dados do orçamento</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <div className="text-sm text-gray-400">Segmento</div>
+              <div className="text-white">{lead.segment_slug || '-'}</div>
+            </div>
+            <div>
+              <div className="text-sm text-gray-400">Valor estimado</div>
+              <div className="text-white">
+                {lead.metadata?.estimated_min != null || lead.metadata?.estimated_max != null
+                  ? `${Number(lead.metadata?.estimated_min || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })} – ${Number(lead.metadata?.estimated_max || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`
+                  : '-'}
+              </div>
+            </div>
+            <div>
+              <div className="text-sm text-gray-400">Plano recomendado</div>
+              <div className="text-white">{lead.metadata?.recommended_plan || lead.plan_slug || '-'}</div>
+            </div>
+            <div>
+              <div className="text-sm text-gray-400">Urgência</div>
+              <div className="text-white">{lead.metadata?.urgency || '-'}</div>
+            </div>
+            <div>
+              <div className="text-sm text-gray-400">Faixa de orçamento</div>
+              <div className="text-white">{lead.metadata?.budget_range || '-'}</div>
+            </div>
+            <div>
+              <div className="text-sm text-gray-400">Páginas</div>
+              <div className="text-white">{lead.metadata?.pages ?? '-'}</div>
+            </div>
+            <div className="md:col-span-2">
+              <div className="text-sm text-gray-400">Observação</div>
+              <div className="text-white whitespace-pre-wrap">{lead.notes || '-'}</div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="bg-[#1a2332] rounded-2xl p-6 border border-gray-800">
         <h3 className="text-lg font-semibold text-white mb-4">Oportunidades ({opportunities.length})</h3>
