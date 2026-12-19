@@ -25,7 +25,7 @@ export default function PlansPage() {
           <p className="text-gray-400 text-lg max-w-2xl mx-auto mb-8">
             Sem surpresas. Tudo incluído. Suporte contínuo para fazer seu negócio crescer.
           </p>
-          <p className="text-xs text-gray-500">*Contrato mínimo de 12 meses. Valores promocionais podem alterar-se sem aviso prévio.</p>
+          <p className="text-xs text-gray-500">*Contrato mínimo de 12 meses. Valores promocionais podem alterar-se sem aviso prévio. O domínio é registrado em nome do cliente e administrado pela Nextia enquanto durar o plano.</p>
         </div>
       </div>
 
@@ -184,7 +184,7 @@ export default function PlansPage() {
               { q: 'Há contrato de fidelidade?', a: 'Sim, o contrato mínimo é de 12 meses. Isso garante que tenhamos tempo hábil para entregar os melhores resultados.' },
               { q: 'Posso mudar de plano?', a: 'Sim! Você pode fazer upgrade a qualquer momento. O downgrade é avaliado ao final do período contratado.' },
               { q: 'O que é uma "solicitação"?', a: 'Solicitação é qualquer alteração simples no site: troca de texto, imagem, banner, horário etc.' },
-              { q: 'Hospedagem e domínio estão incluídos?', a: 'Hospedagem sempre inclusa. O domínio é gratuito no primeiro ano nos planos Pro e Business, depois há renovação anual.' },
+              { q: 'Hospedagem e domínio estão incluídos?', a: 'Hospedagem sempre inclusa. O domínio é registrado em nome do cliente e administrado pela Nextia enquanto durar o plano; ele é gratuito no primeiro ano nos planos Pro e Business, com renovação anual depois.' },
               { q: 'E se eu precisar cancelar?', a: 'Entendemos que situações mudam. Solicite o cancelamento com 30 dias de antecedência ao fim do período mínimo.' },
               { q: 'Quais formas de pagamento?', a: 'Aceitamos cartão de crédito, PIX e boleto bancário. Futuramente via Mercado Pago e Asaas.' },
             ].map(({ q, a }) => (

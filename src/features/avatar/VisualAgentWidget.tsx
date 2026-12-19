@@ -109,6 +109,7 @@ export default function VisualAgentWidget() {
 
   function endDrag() { if (!dragStart.current) return; dragStart.current = null; savePreferences({ offset }); }
 
+  const isMobile = viewport === 'mobile';
   const deviceClass = `${settings?.config.mobile ? 'flex' : 'hidden'} ${settings?.config.tablet ? 'md:flex' : 'md:hidden'} ${settings?.config.desktop ? 'lg:flex' : 'lg:hidden'}`;
   if (!settings) return null;
   const avatarHeight = viewport === 'desktop' ? settings.config.desktopSize : viewport === 'tablet' ? settings.config.tabletSize : settings.config.mobileSize;
@@ -122,17 +123,18 @@ export default function VisualAgentWidget() {
       </section>}
 
       <div className="flex flex-col items-end gap-2">
-        {!open && !minimized && <button type="button" onClick={() => setOpen(true)} className="relative max-w-56 rounded-2xl border border-violet-100 bg-white px-4 py-2 text-left text-xs font-bold leading-5 text-slate-700 shadow-lg after:absolute after:-bottom-2 after:right-7 after:h-4 after:w-4 after:rotate-45 after:border-b after:border-r after:border-violet-100 after:bg-white" aria-label="Abrir conversa com o assistente">Olá! Como posso ajudar?</button>}
-        {!minimized && settings.live2dEnabled && <div data-avatar-state={state} onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag} style={{ height: avatarHeight, width: Math.round(avatarHeight * .794), touchAction: viewport === 'desktop' && settings.config.draggable ? 'none' : 'auto' }} className={`relative overflow-hidden rounded-[28px] bg-transparent ${viewport === 'desktop' && settings.config.draggable ? 'cursor-grab active:cursor-grabbing' : ''}`}>
+        {isMobile && !open && <button type="button" onClick={() => { setOpen(true); void track('avatar.opened'); }} className="grid h-14 w-14 place-items-center rounded-full bg-[#6535D9] text-white shadow-xl" aria-label={`Abrir conversa com ${settings.config.agentName}`}><MessageCircle className="h-6 w-6"/></button>}
+        {!isMobile && !open && !minimized && <button type="button" onClick={() => setOpen(true)} className="relative max-w-56 rounded-2xl border border-violet-100 bg-white px-4 py-2 text-left text-xs font-bold leading-5 text-slate-700 shadow-lg after:absolute after:-bottom-2 after:right-7 after:h-4 after:w-4 after:rotate-45 after:border-b after:border-r after:border-violet-100 after:bg-white" aria-label="Abrir conversa com o assistente">Olá! Como posso ajudar?</button>}
+        {!isMobile && !minimized && settings.live2dEnabled && <div data-avatar-state={state} onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag} style={{ height: avatarHeight, width: Math.round(avatarHeight * .794), touchAction: viewport === 'desktop' && settings.config.draggable ? 'none' : 'auto' }} className={`relative overflow-hidden rounded-[28px] bg-transparent ${viewport === 'desktop' && settings.config.draggable ? 'cursor-grab active:cursor-grabbing' : ''}`}>
           {fallback === 0 ? <Suspense fallback={null}><Live2DCanvas key={modelId} modelId={modelId} state={state} followCursor={settings.config.followCursor} onReady={handleLive2DReady} onFailure={handleLive2DFailure}/></Suspense> : fallback === 1 ? <><img src={model.fallbackImageUrl} alt={`Fallback do ${model.label}`} className="h-full w-full object-contain" onError={() => setFallback(2)}/><span className="absolute inset-x-2 bottom-2 rounded-lg bg-slate-950/80 px-2 py-1 text-center text-[10px] font-bold text-white">Modo alternativo — Live2D indisponível</span></> : <button type="button" onClick={() => setOpen(true)} className="absolute bottom-0 right-0 grid h-14 w-14 place-items-center rounded-full bg-[#6535D9] text-white shadow-xl" aria-label="Abrir assistente"><Bot/></button>}
         </div>}
 
-        <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-xl">
+        {!isMobile && <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-xl">
           <button type="button" onClick={() => { setOpen((value) => !value); void track('avatar.opened'); }} className="grid h-10 w-10 place-items-center rounded-xl bg-[#6535D9] text-white" aria-label="Abrir conversa"><MessageCircle className="h-5 w-5"/></button>
           {settings.voiceEnabled && <button type="button" onClick={() => { const next = !voice; setVoice(next); savePreferences({ voice: next }); }} className="grid h-10 w-10 place-items-center rounded-xl text-slate-600 hover:bg-slate-100" aria-label={voice ? 'Desativar voz' : 'Ativar voz'}>{voice ? <Volume2 className="h-5 w-5"/> : <VolumeX className="h-5 w-5"/>}</button>}
           {settings.config.minimizable && <button type="button" onClick={() => setMinimized((value) => !value)} className="grid h-10 w-10 place-items-center rounded-xl text-slate-600 hover:bg-slate-100" aria-label={minimized ? 'Restaurar avatar' : 'Minimizar avatar'}><ChevronDown className={`h-5 w-5 transition ${minimized ? 'rotate-180' : ''}`}/></button>}
           {settings.config.hideable && <button type="button" onClick={() => { setMinimized(true); setOpen(false); void track('avatar.hidden'); }} className="grid h-10 w-10 place-items-center rounded-xl text-slate-600 hover:bg-slate-100" aria-label="Ocultar avatar"><EyeOff className="h-5 w-5"/></button>}
-        </div>
+        </div>}
       </div>
     </div>
   </aside>;

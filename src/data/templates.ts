@@ -179,7 +179,7 @@ export const templates: Template[] = [
       "Template moderno para salões de beleza e barbearias com agendamento online, portfólio de serviços e integração com redes sociais. Conquiste mais clientes com uma presença digital incrível.",
     shortDescription: "Agendamento online, portfólio e redes sociais.",
     coverImage: "/images/templates/salao-elegance.webp",
-    price: 69,
+    price: 49,
     activationFee: 197,
     featured: true,
     badge: "Novo",

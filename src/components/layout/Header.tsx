@@ -39,6 +39,7 @@ export default function Header() {
           </div>)}
           <Link to="/solucoes" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Soluções</Link>
           <Link to="/planos" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Planos</Link>
+          <Link to="/crie-seu-site" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Prévia gratuita</Link>
           <Link to="/parceiros" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Parceiros</Link>
           <Link to="/contato" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Contato</Link>
         </nav>
@@ -62,6 +63,7 @@ export default function Header() {
           </div>)}
           <Link to="/solucoes" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Soluções por Segmento</Link>
           <Link to="/planos" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Planos</Link>
+          <Link to="/crie-seu-site" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Prévia gratuita</Link>
           <Link to="/parceiros" className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Parceiros</Link>
           <Link to="/contato" className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Contato</Link>
         </nav>

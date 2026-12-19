@@ -1275,6 +1275,193 @@ export const LOCAL_NICHE_SERVICES: Record<string, LocalNicheServiceData> = {
   },
 
   // ============================================================================
+  // BAURU - SALÕES & ESTÉTICA - CRIAÇÃO DE SITES
+  // ============================================================================
+  'bauru/saloes/criacao-de-sites': {
+    citySlug: 'bauru',
+    cityName: 'Bauru',
+    state: 'SP',
+    segmentSlug: 'saloes',
+    segmentName: 'Salões de Beleza & Estética',
+    serviceSlug: 'criacao-de-sites',
+    serviceName: 'Criação de Sites',
+    status: 'published',
+    publicationReason: 'ads_campaign',
+    seo: {
+      title: 'Site para Salão de Beleza em Bauru com Agendamento Online | Nextia',
+      description: 'Site profissional para salões de beleza, barbearias e estética em Bauru com agendamento online e sinal via Pix. R$ 49/mês + R$ 197 de ativação, prévia gratuita em 24h.',
+      keywords: ['site para salão de beleza bauru', 'agendamento online salão bauru', 'site para barbearia bauru', 'site para estética bauru', 'criação de site para salão'],
+      schemaServiceType: 'WebDesign'
+    },
+    leadSource: 'local_niche_bauru_saloes_sites',
+    formServiceValue: 'criacao-de-sites',
+    hero: {
+      badge: 'Oferta para Salões de Bauru: R$ 49/mês',
+      h1: 'Site para Salão de Beleza em Bauru com Agendamento Online',
+      h1Highlight: 'Salão de Beleza em Bauru',
+      subtitle: 'Sua cliente agenda sozinha — serviço, profissional e horário — sem você parar o atendimento para responder WhatsApp. R$ 49/mês + R$ 197 de ativação, com prévia gratuita em até 24h para você ver antes de decidir.',
+      ctaPrimaryText: 'Quero minha prévia gratuita',
+      ctaPrimaryLink: '/crie-seu-site',
+      ctaSecondaryText: 'Ver a demonstração do salão',
+      whatsappMessage: 'Olá! Tenho um salão em Bauru e quero a prévia gratuita do site com agendamento online de R$ 49/mês + R$ 197 de ativação.',
+      highlights: ['Agendamento Online com Sinal via Pix', 'R$ 49/mês + R$ 197 de Ativação', 'Prévia Gratuita em 24h', 'Lembrete Automático no WhatsApp']
+    },
+    problems: {
+      title: 'A Agenda no WhatsApp Está Custando Caro',
+      subtitle: 'Em Bauru, a cliente que não consegue agendar rápido agenda no salão concorrente.',
+      items: [
+        {
+          title: 'Parar o Atendimento para Marcar Horário',
+          description: 'Responder mensagem no meio do serviço, conferir a agenda na mão e ainda correr o risco de marcar duas clientes no mesmo horário.',
+          iconName: 'PhoneOff'
+        },
+        {
+          title: 'Faltas Sem Aviso',
+          description: 'Cliente marca, não aparece e não avisa. Sem sinal e sem lembrete, o horário vazio vira prejuízo direto.',
+          iconName: 'AlertOctagon'
+        },
+        {
+          title: 'Salão Invisível no Google',
+          description: 'Quem procura salão ou barbearia em Bauru encontra quem tem site e página profissional — quem só tem Instagram fica para trás.',
+          iconName: 'SearchX'
+        },
+        {
+          title: 'Preços Escondidos',
+          description: 'Cliente nova quer saber quanto custa antes de chamar. Sem serviços e preços visíveis, ela desiste e procura outro salão.',
+          iconName: 'ShieldAlert'
+        },
+        {
+          title: 'Agenda Presa em Uma Pessoa Só',
+          description: 'Se quem responde o WhatsApp falta ou está atendendo, ninguém agenda — e o salão perde o dia inteiro de marcações.',
+          iconName: 'UserX'
+        }
+      ]
+    },
+    solution: {
+      title: 'O Site Que Agenda Pelo Seu Salão',
+      subtitle: 'Estrutura pronta para salões de beleza, barbearias e estética de Bauru, com a sua cara e os seus preços.',
+      features: [
+        {
+          title: 'Agendamento Online Completo',
+          description: 'Cliente escolhe serviço, profissional, data e horário livre, com confirmação imediata e sinal via Pix opcional.',
+          iconName: 'MessageCircle'
+        },
+        {
+          title: 'Serviços e Preços Claros',
+          description: 'Cardápio de serviços com preço e duração, para a cliente decidir sem precisar perguntar.',
+          iconName: 'Heart'
+        },
+        {
+          title: 'Equipe e Galeria de Trabalhos',
+          description: 'Apresentação dos profissionais e fotos dos seus trabalhos, que são o que vende o salão.',
+          iconName: 'Users'
+        },
+        {
+          title: 'Lembrete Automático no WhatsApp',
+          description: 'Confirmação antes do horário para reduzir faltas e liberar a vaga com antecedência.',
+          iconName: 'Smartphone'
+        },
+        {
+          title: 'Prévia Gratuita em 24h',
+          description: 'Você vê o site do seu salão montado antes de pagar qualquer coisa — só ativa se gostar.',
+          iconName: 'Layout'
+        }
+      ]
+    },
+    ecosystem: {
+      title: 'Nextia 360 para o Seu Salão',
+      subtitle: 'Site, agendamento e tecnologia do salão em um só lugar.',
+      pillars: [
+        {
+          title: 'Site + Agendamento',
+          description: 'Presença profissional no Google com agenda automática.',
+          iconName: 'Layout'
+        },
+        {
+          title: 'WhatsApp Organizado',
+          description: 'Lembretes e confirmações automáticas para proteger sua agenda.',
+          iconName: 'Cpu'
+        }
+      ]
+    },
+    localContext: {
+      title: 'Beleza é Negócio Sério em Bauru',
+      paragraphs: [
+        'Bauru tem uma cena forte de beleza e estética — e a prova está no nosso próprio portfólio: a CarolSol, ecossistema digital de beleza, educação e impacto social criado pela Nextia aqui na região, com salão, loja e academia online integrados.',
+        'Para o salão de bairro ou do centro, o jogo é o mesmo: ser encontrado no Google, mostrar serviços e preços com clareza e deixar a cliente agendar sozinha, a qualquer hora, sem depender de alguém livre para responder o WhatsApp.'
+      ],
+      points: [
+        'Oferta do nicho: R$ 49/mês + R$ 197 de ativação',
+        'Prévia gratuita em até 24h, sem compromisso',
+        'Case real de beleza no portfólio: CarolSol',
+        'Atendimento e suporte aqui de Bauru'
+      ]
+    },
+    journey: {
+      title: 'Da Busca ao Horário Marcado',
+      steps: [
+        {
+          label: 'A Busca',
+          description: 'A cliente procura salão em Bauru no Google ou clica no link da bio do seu Instagram.'
+        },
+        {
+          label: 'A Escolha',
+          description: 'Vê serviços, preços, fotos dos trabalhos e escolhe a profissional.'
+        },
+        {
+          label: 'O Agendamento',
+          description: 'Marca data e horário sozinha e, se você ativar, já deixa o sinal via Pix.'
+        },
+        {
+          label: 'O Lembrete',
+          description: 'Recebe a confirmação no WhatsApp e chega no horário — sem falta e sem confusão.'
+        }
+      ]
+    },
+    faqs: [
+      {
+        question: 'Quanto custa o site para salão em Bauru?',
+        answer: 'A oferta para salões e estética é de R$ 49/mês + R$ 197 de ativação, com hospedagem, SSL e agendamento online incluídos. Antes de contratar, você recebe uma prévia gratuita em até 24h.'
+      },
+      {
+        question: 'Consigo migrar minha agenda atual?',
+        answer: 'Sim. Configuramos seus serviços, profissionais, durações e horários, e os agendamentos novos passam a entrar pelo site sem perder os horários já marcados.'
+      },
+      {
+        question: 'O sinal via Pix é obrigatório?',
+        answer: 'Não, é opcional e o valor é você quem define. Ele serve para reduzir faltas sem aviso nos horários mais disputados.'
+      },
+      {
+        question: 'Funciona para barbearia e estética também?',
+        answer: 'Sim. A mesma estrutura atende salões de beleza, barbearias, manicure, estética facial e corporal, com serviços e profissionais configurados do seu jeito.'
+      },
+      {
+        question: 'Preciso abandonar meu Instagram?',
+        answer: 'Não. O site trabalha junto: o link da bio leva direto ao agendamento, e o Google passa a encontrar seu salão também.'
+      }
+    ],
+    relatedPages: {
+      cityPage: '/bauru',
+      cityServicePage: '/bauru/criacao-de-sites',
+      segmentPage: '/solucoes/saloes',
+      relatedNichePages: []
+    },
+    templateSlugs: ['salao-elegance'],
+    formDefaults: {
+      city: 'Bauru',
+      segment: 'Salões & Estética',
+      service: 'Criação de Sites',
+      goalOptions: [
+        'Receber agendamentos online sem parar o atendimento',
+        'Reduzir faltas com lembrete e sinal via Pix',
+        'Mostrar serviços, preços e trabalhos',
+        'Ser encontrado no Google em Bauru',
+        'Organizar a agenda da equipe'
+      ]
+    }
+  },
+
+  // ============================================================================
   // BAURU - IMOBILIÁRIAS - CRIAÇÃO DE SITES
   // ============================================================================
   'bauru/imobiliarias/criacao-de-sites': {

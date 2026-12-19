@@ -93,8 +93,13 @@ export default function Footer() {
                 </Link>
               </li>
               <li>
-                <Link to="/conteudos" className="hover:text-white transition-colors">
-                  Conteúdos e Guias
+                <Link to="/crie-seu-site" className="hover:text-white transition-colors">
+                  Prévia gratuita do seu site
+                </Link>
+              </li>
+              <li>
+                <Link to="/bauru/saloes/criacao-de-sites" className="hover:text-white transition-colors">
+                  Site para salões em Bauru
                 </Link>
               </li>
               <li>

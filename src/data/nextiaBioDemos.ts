@@ -71,6 +71,11 @@ export const HERO_NEXTIA_DEMO: BioDemoProfile = {
   ],
   gallery: [
     {
+      src: '/images/templates/salao-elegance.webp',
+      alt: 'Site para salão de beleza com agendamento online',
+      caption: 'Site para salão com agendamento — R$ 49/mês',
+    },
+    {
       src: '/images/templates/servicos-profissionais.webp',
       alt: 'Sites profissionais Nextia',
       caption: 'Sites institucionais e presença digital',
@@ -91,6 +96,8 @@ export const HERO_NEXTIA_DEMO: BioDemoProfile = {
     { id: 'pro', title: 'Nextia Bio Pro', price: 99, planId: 'pro' },
   ],
   links: [
+    { label: 'Site para salão com agendamento — R$ 49/mês', to: '/bauru/saloes/criacao-de-sites' },
+    { label: 'Prévia gratuita do seu site em 24h', to: '/crie-seu-site' },
     { label: 'Conhecer Nextia Bio', to: '/nextia-bio' },
     { label: 'Ver modelos de sites', to: '/modelos' },
     { label: 'Solicitar orçamento', to: '/orcamento' },
