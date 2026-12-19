@@ -114,6 +114,7 @@ const AdminCustomerSuccessPage = lazy(() => import('./pages/admin/AdminCustomerS
 const AdminContentPage = lazy(() => import('./pages/admin/AdminContentPage'));
 const AdminAcquisitionPage = lazy(() => import('./pages/admin/AdminAcquisitionPage'));
 const TechnicianDashboardPage = lazy(() => import('./pages/technician/TechnicianDashboardPage'));
+const TechnicianTicketsPage = lazy(() => import('./pages/technician/TechnicianTicketsPage'));
 const TechnicianResourcesPage = lazy(() => import('./pages/technician/TechnicianResourcesPage'));
 const TechnicianAgendaPage = lazy(() => import('./pages/technician/TechnicianAgendaPage'));
 const TechnicianServiceOrderPage = lazy(() => import('./pages/technician/TechnicianServiceOrderPage'));
@@ -332,7 +333,8 @@ function AppRoutes() {
       <Route path="/recuperar-senha" element={<ForgotPasswordPage />} />
       <Route path="/redefinir-senha" element={<ResetPasswordPage />} />
       <Route path="/suporte/ticket/:id" element={<TicketDetailPage />} />
-      <Route path="/tecnico" element={<ProtectedRoute requireRole="technician"><Link to="/tecnico/recursos" className="fixed right-24 top-2.5 z-[70] inline-flex min-h-11 items-center px-4 text-base font-bold text-[#1677FF]">Recursos técnicos</Link><TechnicianDashboardPage /></ProtectedRoute>} />
+      <Route path="/tecnico" element={<ProtectedRoute requireRole="technician"><TechnicianDashboardPage /></ProtectedRoute>} />
+      <Route path="/tecnico/chamados" element={<ProtectedRoute requireRole="technician"><TechnicianTicketsPage /></ProtectedRoute>} />
       <Route path="/tecnico/recursos" element={<ProtectedRoute requireRole="technician"><TechnicianResourcesPage /></ProtectedRoute>} />
       <Route path="/tecnico/agenda" element={<ProtectedRoute requireRole="technician"><TechnicianAgendaPage /></ProtectedRoute>} />
       <Route path="/tecnico/os/:ticketId" element={<ProtectedRoute requireRole="technician"><TechnicianServiceOrderPage /></ProtectedRoute>} />
@@ -743,7 +745,7 @@ function AppRoutes() {
 
 function VisualAgentMount() {
   const { pathname } = useLocation();
-  if (/^\/(admin|painel|bio)(?:\/|$)/.test(pathname) || pathname === '/crie-seu-site') return null;
+  if (/^\/(admin|painel|bio|tecnico)(?:\/|$)/.test(pathname) || pathname === '/crie-seu-site') return null;
   return <Suspense fallback={null}><VisualAgentWidget /></Suspense>;
 }
 

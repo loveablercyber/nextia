@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, CalendarDays, Loader2, Plus } from "lucide-react";
 import { Link } from "react-router-dom";
+import TechnicianBottomNav from "../../components/technician/TechnicianBottomNav";
 type Event = {
   id: string;
   event_type: string;
@@ -54,7 +55,7 @@ export default function TechnicianAgendaPage() {
     load();
   };
   return (
-    <main className="min-h-screen bg-[#F4F8FC] px-5 py-8 text-[#07162B]">
+    <main className="min-h-screen bg-[#F4F8FC] px-5 pb-24 pt-8 text-[#07162B]">
       <div className="mx-auto max-w-6xl">
         <Link to="/tecnico" className="flex items-center gap-2 font-bold">
           <ArrowLeft className="h-4 w-4" />
@@ -93,9 +94,9 @@ export default function TechnicianAgendaPage() {
                 className="mt-2 min-h-11 w-full rounded border px-3"
               />
             </label>
-            <div className="mt-4 grid grid-cols-2 gap-3">
-              <label className="font-bold">
-                Início
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="min-w-0 font-bold">
+                Início (data e hora)
                 <input
                   required
                   type="datetime-local"
@@ -103,17 +104,17 @@ export default function TechnicianAgendaPage() {
                   onChange={(e) =>
                     setForm({ ...form, startsAt: e.target.value })
                   }
-                  className="mt-2 min-h-11 w-full rounded border px-3"
+                  className="mt-2 min-h-11 w-full min-w-0 rounded border px-3 pr-10 text-sm"
                 />
               </label>
-              <label className="font-bold">
-                Fim
+              <label className="min-w-0 font-bold">
+                Fim (data e hora)
                 <input
                   required
                   type="datetime-local"
                   value={form.endsAt}
                   onChange={(e) => setForm({ ...form, endsAt: e.target.value })}
-                  className="mt-2 min-h-11 w-full rounded border px-3"
+                  className="mt-2 min-h-11 w-full min-w-0 rounded border px-3 pr-10 text-sm"
                 />
               </label>
             </div>
@@ -183,6 +184,7 @@ export default function TechnicianAgendaPage() {
           </section>
         </div>
       </div>
+      <TechnicianBottomNav />
     </main>
   );
 }

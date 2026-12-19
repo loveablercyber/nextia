@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
+import TechnicianBottomNav from "../../components/technician/TechnicianBottomNav";
 type Ticket = {
   id: string;
   name: string;
@@ -362,26 +363,7 @@ export default function TechnicianDashboardPage() {
           </div>
         )}
       </main>
-      <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-4 border-t bg-white p-2 md:hidden">
-        <Link to="/tecnico" className="p-2 text-center text-xs font-bold">
-          Início
-        </Link>
-        <Link to="/tecnico" className="p-2 text-center text-xs font-bold">
-          Chamados
-        </Link>
-        <Link
-          to="/tecnico/agenda"
-          className="p-2 text-center text-xs font-bold"
-        >
-          Agenda
-        </Link>
-        <Link
-          to="/tecnico/recursos"
-          className="p-2 text-center text-xs font-bold"
-        >
-          Recursos
-        </Link>
-      </nav>
+      <TechnicianBottomNav />
     </div>
   );
 }
