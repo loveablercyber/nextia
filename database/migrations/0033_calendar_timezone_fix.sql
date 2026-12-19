@@ -19,13 +19,15 @@ CREATE TABLE IF NOT EXISTS public.app_data_fixes (
 );
 
 DO $$
+DECLARE
+  inserted_key TEXT;
 BEGIN
-  IF EXISTS (
-    INSERT INTO public.app_data_fixes(key)
-    VALUES ('calendar_tz_naive_2026_12_19')
-    ON CONFLICT (key) DO NOTHING
-    RETURNING key
-  ) THEN
+  INSERT INTO public.app_data_fixes (key)
+  VALUES ('calendar_tz_naive_2026_12_19')
+  ON CONFLICT (key) DO NOTHING
+  RETURNING key INTO inserted_key;
+
+  IF inserted_key IS NOT NULL THEN
     UPDATE public.technician_calendar_events
     SET starts_at = starts_at + INTERVAL '3 hours',
         ends_at = ends_at + INTERVAL '3 hours';
