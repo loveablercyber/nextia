@@ -2763,7 +2763,10 @@ async function handleSupportApi(req, res, url) {
       const [calendar,notifications,metrics]=await Promise.all([
         client.query(`SELECT * FROM public.technician_calendar_events WHERE technician_id=$1 AND ends_at>=NOW()-INTERVAL '1 day' ORDER BY starts_at LIMIT 100`,[sessionProfile.id]),
         client.query(`SELECT * FROM public.technician_notifications WHERE technician_id=$1 ORDER BY created_at DESC LIMIT 100`,[sessionProfile.id]),
-        client.query(`SELECT COUNT(*) FILTER(WHERE status<>'fechado')::int active,COUNT(*) FILTER(WHERE operational_status='ASSIGNED')::int awaiting_acceptance,COUNT(*) FILTER(WHERE operational_status='IN_SERVICE')::int in_service,COUNT(*) FILTER(WHERE service_mode='ONSITE' AND status<>'fechado')::int onsite,COUNT(*) FILTER(WHERE service_mode='REMOTE' AND status<>'fechado')::int remote FROM public.support_tickets WHERE assigned_technician_id=$1`,[sessionProfile.id])]);
+        // awaiting_acceptance usa assignment_status='ASSIGNED': é a mesma
+        // fonte que faz o cartão oferecer "Aceitar chamado" (operational_status
+        // nem sempre é preenchido nas atribuições manuais/automáticas).
+        client.query(`SELECT COUNT(*) FILTER(WHERE status<>'fechado')::int active,COUNT(*) FILTER(WHERE assignment_status='ASSIGNED' AND status<>'fechado')::int awaiting_acceptance,COUNT(*) FILTER(WHERE operational_status='IN_SERVICE')::int in_service,COUNT(*) FILTER(WHERE service_mode='ONSITE' AND status<>'fechado')::int onsite,COUNT(*) FILTER(WHERE service_mode='REMOTE' AND status<>'fechado')::int remote FROM public.support_tickets WHERE assigned_technician_id=$1`,[sessionProfile.id])]);
       return json(res,200,{calendar:calendar.rows,notifications:notifications.rows,metrics:metrics.rows[0]});
     }
 
@@ -2868,7 +2871,7 @@ async function handleSupportApi(req, res, url) {
       const message = [`Serviço: ${service.name}`, requestedItem && requestedItem !== service.name ? `Item solicitado: ${requestedItem}` : '', city ? `Cidade: ${city}` : '', '', details].filter(Boolean).join('\n').slice(0, 10000);
       await client.query('BEGIN');
       try {
-        await client.query(`INSERT INTO public.support_tickets (id,name,email,phone,company,subject,message,user_id,guest_token,assigned_technician_id,priority,service_slug,service_category,service_mode,service_city,service_state,required_specialty,assignment_status,assignment_score,assignment_reason,assignment_source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'normal',$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`, [ticketId,name,email,phone,company || null,subject,message,linkedProfile?.id || null,guestToken,technicianId,service.slug,service.category,serviceMode,city||null,state||null,SERVICE_SPECIALTY_MAP[service.slug]||null,technicianId?'ASSIGNED':'AWAITING_MANUAL',assignment?.score||null,assignment?assignment.reasons.join(', '):'Nenhum técnico elegível',technicianId?'AUTOMATIC':null]);
+        await client.query(`INSERT INTO public.support_tickets (id,name,email,phone,company,subject,message,user_id,guest_token,assigned_technician_id,priority,service_slug,service_category,service_mode,service_city,service_state,required_specialty,assignment_status,assignment_score,assignment_reason,assignment_source,operational_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'normal',$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`, [ticketId,name,email,phone,company || null,subject,message,linkedProfile?.id || null,guestToken,technicianId,service.slug,service.category,serviceMode,city||null,state||null,SERVICE_SPECIALTY_MAP[service.slug]||null,technicianId?'ASSIGNED':'AWAITING_MANUAL',assignment?.score||null,assignment?assignment.reasons.join(', '):'Nenhum técnico elegível',technicianId?'AUTOMATIC':null,technicianId?'ASSIGNED':'REQUESTED']);
         await client.query(`INSERT INTO public.ticket_messages (id,ticket_id,sender_role,message,sender_name) VALUES ($1,$2,'client',$3,$4)`, [messageId,ticketId,message,name]);
         const sla=(await client.query(`SELECT * FROM public.sla_rules WHERE active=TRUE AND priority='normal' AND (service_slug=$1 OR service_slug IS NULL) ORDER BY service_slug NULLS LAST LIMIT 1`,[service.slug])).rows[0];if(sla)await client.query(`UPDATE public.support_tickets SET sla_accept_by=NOW()+($2||' minutes')::interval,sla_response_by=NOW()+($3||' minutes')::interval WHERE id=$1`,[ticketId,sla.acceptance_minutes,sla.first_response_minutes]);
         if(technicianId){await client.query(`INSERT INTO public.ticket_assignment_history(ticket_id,new_technician_id,source,score,reason) VALUES($1,$2,'AUTOMATIC',$3,$4)`,[ticketId,technicianId,assignment.score,assignment.reasons.join(', ')]);await client.query(`INSERT INTO public.technician_notifications(technician_id,ticket_id,type,title,message) VALUES($1,$2,'NEW_TICKET','Novo atendimento',$3)`,[technicianId,ticketId,subject]);}
@@ -3164,9 +3167,11 @@ async function handleSupportApi(req, res, url) {
       }
       const previous=await client.query('SELECT assigned_technician_id FROM public.support_tickets WHERE id=$1',[body.ticketId]);
       const result = await client.query(
-        `UPDATE public.support_tickets SET assigned_technician_id = $1, priority = $2, assignment_status=$3,assignment_source='MANUAL',assignment_reason=$4
-         WHERE id = $5 RETURNING id, assigned_technician_id, priority, assignment_status`,
-        [technicianId, ['baixa','normal','alta','urgente'].includes(body.priority) ? body.priority : 'normal',technicianId?'ASSIGNED':'AWAITING_MANUAL',String(body.reason||'Atribuição manual pelo administrador').slice(0,1000),body.ticketId],
+        `UPDATE public.support_tickets SET assigned_technician_id = $1, priority = $2, assignment_status=$3,assignment_source='MANUAL',assignment_reason=$4,
+           operational_status=$6,
+           accepted_at=CASE WHEN assigned_technician_id IS DISTINCT FROM $1 THEN NULL ELSE accepted_at END
+         WHERE id = $5 RETURNING id, assigned_technician_id, priority, assignment_status, operational_status`,
+        [technicianId, ['baixa','normal','alta','urgente'].includes(body.priority) ? body.priority : 'normal',technicianId?'ASSIGNED':'AWAITING_MANUAL',String(body.reason||'Atribuição manual pelo administrador').slice(0,1000),body.ticketId,technicianId?'ASSIGNED':'REQUESTED'],
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Chamado não encontrado.' });
       await client.query(`INSERT INTO public.ticket_assignment_history(ticket_id,previous_technician_id,new_technician_id,source,reason,changed_by) VALUES($1,$2,$3,'MANUAL',$4,$5)`,[body.ticketId,previous.rows[0]?.assigned_technician_id||null,technicianId,String(body.reason||'Atribuição manual pelo administrador').slice(0,1000),sessionProfile.id]);
