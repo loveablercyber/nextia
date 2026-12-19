@@ -32,6 +32,10 @@ type Ticket = {
   service_mode?: string;
   service_city?: string;
   sla_accept_by?: string;
+  service_order_id?: string;
+  service_order_number?: number;
+  service_order_status?: string;
+  timer_running?: boolean;
 };
 type Metrics = {
   active: number;
@@ -65,6 +69,8 @@ export default function TechnicianDashboardPage() {
     }),
     [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true),
+    [rejectingId, setRejectingId] = useState(""),
+    [rejectReason, setRejectReason] = useState(""),
     [busy, setBusy] = useState(""),
     [error, setError] = useState(""),
     [availability, setAvailability] = useState("OFFLINE"),
@@ -279,7 +285,7 @@ export default function TechnicianDashboardPage() {
                 <p className="mt-4 rounded-xl bg-slate-50 p-4 leading-7">
                   {t.message}
                 </p>
-                {t.assignment_status === "ASSIGNED" && (
+                {t.assignment_status === "ASSIGNED" && rejectingId !== t.id && (
                   <div className="mt-4 grid grid-cols-2 gap-2">
                     <button
                       onClick={() => action(t.id, "ACCEPT")}
@@ -289,13 +295,46 @@ export default function TechnicianDashboardPage() {
                     </button>
                     <button
                       onClick={() => {
-                        const r = prompt("Motivo da recusa:");
-                        if (r) action(t.id, "REJECT", r);
+                        setRejectingId(t.id);
+                        setRejectReason("");
                       }}
                       className="min-h-11 rounded-xl border border-red-300 font-bold text-red-600"
                     >
                       Recusar
                     </button>
+                  </div>
+                )}
+                {t.assignment_status === "ASSIGNED" && rejectingId === t.id && (
+                  <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+                    <label className="grid gap-1 text-sm font-bold text-red-800">
+                      Motivo da recusa
+                      <textarea
+                        value={rejectReason}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                        rows={2}
+                        placeholder="Ex.: fora da minha área de atendimento"
+                        className="rounded-xl border bg-white p-3 font-normal text-[#07162B]"
+                      />
+                    </label>
+                    <div className="mt-2 flex gap-2">
+                      <button
+                        onClick={() => {
+                          if (!rejectReason.trim()) return;
+                          setRejectingId("");
+                          action(t.id, "REJECT", rejectReason.trim());
+                        }}
+                        disabled={!rejectReason.trim() || busy === t.id + "REJECT"}
+                        className="min-h-11 flex-1 rounded-xl bg-red-600 font-bold text-white disabled:opacity-50"
+                      >
+                        Confirmar recusa
+                      </button>
+                      <button
+                        onClick={() => setRejectingId("")}
+                        className="min-h-11 rounded-xl border bg-white px-4 font-bold"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
                   </div>
                 )}
                 {t.assignment_status === "ACCEPTED" && (
@@ -358,6 +397,18 @@ export default function TechnicianDashboardPage() {
                   <Save className="h-4 w-4" />
                   Salvar notas
                 </button>
+                <Link
+                  to={`/tecnico/os/${t.id}`}
+                  className="mt-2 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#07162B] font-bold text-white"
+                >
+                  <ClipboardList className="h-4 w-4" />
+                  {t.service_order_id
+                    ? `${t.service_order_status === "COMPLETED" ? "Ver" : "Abrir"} OS-${String(t.service_order_number).padStart(4, "0")}`
+                    : "Gerar OS"}
+                  {t.timer_running && (
+                    <span className="rounded-full bg-green-500 px-2 py-0.5 text-xs font-bold">cronômetro ativo</span>
+                  )}
+                </Link>
               </article>
             ))}
           </div>

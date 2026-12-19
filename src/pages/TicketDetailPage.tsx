@@ -2,11 +2,17 @@ import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useParams, useSearchParams, Link } from 'react-router-dom';
 import { 
   Zap, MessageCircle, Send, CheckCircle2, Clock, 
-  ArrowLeft, AlertTriangle, User, ShieldAlert, Sparkles
+  ArrowLeft, AlertTriangle, User, ShieldAlert, Sparkles, ClipboardList, Star
 } from 'lucide-react';
 import Button from '../components/ui/Button';
 import { useAuth } from '../context/AuthContext';
 import { hasPermission } from '../config/permissions';
+import {
+  SERVICE_ORDER_STATUS_CLASSES,
+  SERVICE_ORDER_STATUS_LABELS,
+  formatDateTime,
+  formatMinutes,
+} from '../lib/serviceOrder';
 
 interface Ticket {
   id: string;
@@ -53,10 +59,18 @@ export default function TicketDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
+  const [replyError, setReplyError] = useState('');
   const [sending, setSending] = useState(false);
   const [generatingSuggestion, setGeneratingSuggestion] = useState(false);
   const [aiSuggestion, setAiSuggestion] = useState<SupportAiSuggestion | null>(null);
   const [assistantError, setAssistantError] = useState<string | null>(null);
+  const [serviceOrder, setServiceOrder] = useState<any>(null);
+  const [serviceOrderParts, setServiceOrderParts] = useState<any[]>([]);
+  const [ticketReview, setTicketReview] = useState<any>(null);
+  const [reviewRating, setReviewRating] = useState(0);
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewSending, setReviewSending] = useState(false);
+  const [reviewMessage, setReviewMessage] = useState('');
 
   const fetchTicket = useCallback(async () => {
     try {
@@ -91,11 +105,52 @@ export default function TicketDetailPage() {
     }
   }, [id, fetchTicket]);
 
+  const isTicketOwner = Boolean(user && ticket && ticket.user_id === user.id);
+
+  useEffect(() => {
+    if (!id || !isTicketOwner) return;
+    fetch(`/api/client/service-order?ticketId=${id}`, { credentials: 'include', cache: 'no-store' })
+      .then(async (response) => {
+        if (!response.ok) return null;
+        return response.json();
+      })
+      .then((data) => {
+        if (!data) return;
+        setServiceOrder(data.order || null);
+        setServiceOrderParts(data.parts || []);
+        setTicketReview(data.review || null);
+      })
+      .catch(() => undefined);
+  }, [id, isTicketOwner]);
+
+  const submitReview = async () => {
+    if (!id || reviewRating < 1) return;
+    setReviewSending(true);
+    setReviewMessage('');
+    try {
+      const response = await fetch('/api/client/ticket-review', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticketId: id, rating: reviewRating, comment: reviewComment }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Erro ao registrar avaliação');
+      setTicketReview(data.review);
+      setReviewMessage('Avaliação registrada. Obrigado!');
+    } catch (err: any) {
+      setReviewMessage(err.message || 'Não foi possível registrar a avaliação.');
+    } finally {
+      setReviewSending(false);
+    }
+  };
+
   const handleReplySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!replyText.trim() || !id) return;
 
     setSending(true);
+    setReplyError('');
     try {
       const response = await fetch('/api/support/reply-ticket', {
         method: 'POST',
@@ -126,7 +181,7 @@ export default function TicketDetailPage() {
       }
     } catch (err: any) {
       console.error(err);
-      alert(err.message || 'Erro ao enviar mensagem.');
+      setReplyError(err.message || 'Erro ao enviar mensagem. Tente novamente.');
     } finally {
       setSending(false);
     }
@@ -365,6 +420,7 @@ export default function TicketDetailPage() {
                       {assistantError && <p role="alert" className="mt-3 text-xs font-semibold text-red-700">{assistantError}</p>}
                     </div>
                   )}
+                  {replyError && <p role="alert" className="text-xs font-semibold text-red-700">{replyError}</p>}
                   <div className="flex items-end gap-3">
                     <textarea
                       required
@@ -446,6 +502,117 @@ export default function TicketDetailPage() {
                 )}
               </div>
             </div>
+
+            {isTicketOwner && serviceOrder && (
+              <div className="bg-white rounded-3xl border border-gray-100 p-6 shadow-sm">
+                <h3 className="font-bold text-gray-900 text-sm mb-4 border-b border-gray-100 pb-3 flex items-center gap-2">
+                  <ClipboardList className="w-4 h-4 text-[#5B4FE9]" />
+                  Ordem de serviço {serviceOrder.label}
+                </h3>
+                <div className="space-y-3.5 text-xs">
+                  <div>
+                    <span className="text-gray-400 block mb-1">Situação</span>
+                    <span className={`inline-block rounded-full px-3 py-1 text-xs font-bold ${SERVICE_ORDER_STATUS_CLASSES[serviceOrder.status] || 'bg-slate-100 text-slate-700'}`}>
+                      {SERVICE_ORDER_STATUS_LABELS[serviceOrder.status] || serviceOrder.status}
+                    </span>
+                    {serviceOrder.timer_running && (
+                      <span className="ml-2 rounded-full bg-green-100 px-2 py-0.5 text-[10px] font-bold text-green-800">atendimento em andamento</span>
+                    )}
+                  </div>
+                  {serviceOrder.technician_name && (
+                    <div>
+                      <span className="text-gray-400 block mb-1">Técnico responsável</span>
+                      <span className="font-semibold text-gray-950 block">{serviceOrder.technician_name}</span>
+                    </div>
+                  )}
+                  <div>
+                    <span className="text-gray-400 block mb-1">Tempo de atendimento</span>
+                    <span className="font-semibold text-gray-950 block">{formatMinutes(serviceOrder.total_minutes)}</span>
+                  </div>
+                  <div>
+                    <span className="text-gray-400 block mb-1">Aberta em</span>
+                    <span className="font-medium text-gray-700 block">{formatDateTime(serviceOrder.opened_at)}</span>
+                  </div>
+                  {serviceOrder.finished_at && (
+                    <div>
+                      <span className="text-gray-400 block mb-1">Concluída em</span>
+                      <span className="font-medium text-gray-700 block">{formatDateTime(serviceOrder.finished_at)}</span>
+                    </div>
+                  )}
+                  {serviceOrder.diagnosis && (
+                    <div>
+                      <span className="text-gray-400 block mb-1">Diagnóstico</span>
+                      <span className="font-medium text-gray-700 block whitespace-pre-wrap">{serviceOrder.diagnosis}</span>
+                    </div>
+                  )}
+                  {serviceOrder.solution && (
+                    <div>
+                      <span className="text-gray-400 block mb-1">Solução realizada</span>
+                      <span className="font-medium text-gray-700 block whitespace-pre-wrap">{serviceOrder.solution}</span>
+                    </div>
+                  )}
+                  {serviceOrder.materials && (
+                    <div>
+                      <span className="text-gray-400 block mb-1">Materiais utilizados</span>
+                      <span className="font-medium text-gray-700 block whitespace-pre-wrap">{serviceOrder.materials}</span>
+                    </div>
+                  )}
+                  {serviceOrderParts.length > 0 && (
+                    <div>
+                      <span className="text-gray-400 block mb-1">Peças e materiais</span>
+                      <ul className="space-y-1">
+                        {serviceOrderParts.map((part: any) => (
+                          <li key={part.id} className="font-medium text-gray-700">
+                            {part.name} × {part.quantity} — {(Number(part.estimated_price_cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+
+                {ticket.status === 'fechado' && (
+                  <div className="mt-5 border-t border-gray-100 pt-4">
+                    <p className="text-sm font-bold text-gray-900">Avalie o atendimento</p>
+                    {ticketReview ? (
+                      <p className="mt-2 flex items-center gap-2 text-sm font-semibold text-amber-700">
+                        <Star className="w-4 h-4" /> Sua avaliação: {ticketReview.rating}/5
+                        {ticketReview.comment ? ` — ${ticketReview.comment}` : ''}
+                      </p>
+                    ) : (
+                      <div className="mt-3 space-y-3">
+                        <div className="flex gap-1" role="radiogroup" aria-label="Nota de 1 a 5">
+                          {[1, 2, 3, 4, 5].map((value) => (
+                            <button
+                              key={value}
+                              type="button"
+                              role="radio"
+                              aria-checked={reviewRating === value}
+                              aria-label={`${value} estrela${value > 1 ? 's' : ''}`}
+                              onClick={() => setReviewRating(value)}
+                              className="flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-gray-200"
+                            >
+                              <Star className={`w-5 h-5 ${value <= reviewRating ? 'fill-amber-400 text-amber-400' : 'text-gray-300'}`} />
+                            </button>
+                          ))}
+                        </div>
+                        <textarea
+                          value={reviewComment}
+                          onChange={(e) => setReviewComment(e.target.value)}
+                          rows={2}
+                          placeholder="Conte como foi o atendimento (opcional)"
+                          className="w-full rounded-xl border border-gray-200 px-4 py-3 text-sm text-gray-900 placeholder-gray-400 focus:border-transparent focus:outline-none focus:ring-2 focus:ring-[#5B4FE9]"
+                        />
+                        <Button type="button" variant="gradient" fullWidth disabled={reviewSending || reviewRating < 1} loading={reviewSending} onClick={submitReview}>
+                          Enviar avaliação
+                        </Button>
+                      </div>
+                    )}
+                    {reviewMessage && <p className="mt-2 text-xs font-semibold text-gray-600">{reviewMessage}</p>}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

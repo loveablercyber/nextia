@@ -42,6 +42,8 @@ export default function AdminNotesPage() {
   const [categories, setCategories] = useState<NoteCategory[]>([]);
   const [categoryName, setCategoryName] = useState('');
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
+  const [confirmingDeleteCategoryId, setConfirmingDeleteCategoryId] = useState('');
+  const [confirmingDeleteNote, setConfirmingDeleteNote] = useState(false);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -138,7 +140,7 @@ export default function AdminNotesPage() {
   };
 
   const deleteCategory = async (category: NoteCategory) => {
-    if (!window.confirm(`Excluir a categoria “${category.name}”? As notas continuarão existindo, mas ficarão sem categoria.`)) return;
+    setConfirmingDeleteCategoryId('');
     setError('');
     setNotice('');
     try {
@@ -215,7 +217,7 @@ export default function AdminNotesPage() {
   };
 
   const deleteNote = async (note: Note) => {
-    if (!window.confirm(`Excluir permanentemente a nota “${note.title || 'Sem título'}”?`)) return;
+    setConfirmingDeleteNote(false);
     setError('');
     try {
       await notesRequest(`/api/notes/${note.id}`, { method: 'DELETE' });
@@ -269,7 +271,7 @@ export default function AdminNotesPage() {
               <button type="submit" aria-label={editingCategoryId ? 'Salvar nome da categoria' : 'Criar categoria'} className="inline-flex items-center justify-center gap-1 rounded-lg bg-violet-700 px-3 py-2 text-sm font-semibold text-white hover:bg-violet-800"><FolderPlus className="h-4 w-4" />{editingCategoryId ? 'Salvar' : 'Criar'}</button>
               {editingCategoryId && <button type="button" onClick={resetCategoryForm} className="rounded-lg border border-slate-200 px-2 text-xs text-slate-600">Cancelar</button>}
             </form>
-            {categories.length > 0 ? <ul className="space-y-1">{categories.map((category) => <li key={category.id} className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-sm"><span className="min-w-0 truncate">{category.name} <span className="text-xs text-slate-400">({category.note_count ?? 0})</span></span><span className="flex shrink-0 gap-1"><button type="button" onClick={() => startEditCategory(category)} aria-label={`Renomear ${category.name}`} className="rounded p-1.5 text-slate-500 hover:bg-white hover:text-violet-700"><Pencil className="h-4 w-4" /></button><button type="button" onClick={() => void deleteCategory(category)} aria-label={`Excluir ${category.name}`} className="rounded p-1.5 text-slate-500 hover:bg-white hover:text-red-700"><Trash2 className="h-4 w-4" /></button></span></li>)}</ul> : <p className="text-xs text-slate-400">Nenhuma categoria criada.</p>}
+            {categories.length > 0 ? <ul className="space-y-1">{categories.map((category) => <li key={category.id} className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-sm"><span className="min-w-0 truncate">{category.name} <span className="text-xs text-slate-400">({category.note_count ?? 0})</span></span><span className="flex shrink-0 gap-1"><button type="button" onClick={() => startEditCategory(category)} aria-label={`Renomear ${category.name}`} className="rounded p-1.5 text-slate-500 hover:bg-white hover:text-violet-700"><Pencil className="h-4 w-4" /></button>{confirmingDeleteCategoryId === category.id ? <span className="inline-flex items-center gap-1" role="group" aria-label={`Confirmar exclusão da categoria ${category.name}`}><button type="button" onClick={() => void deleteCategory(category)} className="min-h-8 rounded-lg bg-red-600 px-2 text-xs font-bold text-white">Excluir</button><button type="button" onClick={() => setConfirmingDeleteCategoryId('')} className="min-h-8 rounded-lg border px-2 text-xs font-bold">Cancelar</button></span> : <button type="button" onClick={() => setConfirmingDeleteCategoryId(category.id)} aria-label={`Excluir ${category.name}`} className="rounded p-1.5 text-slate-500 hover:bg-white hover:text-red-700"><Trash2 className="h-4 w-4" /></button>}</span></li>)}</ul> : <p className="text-xs text-slate-400">Nenhuma categoria criada.</p>}
           </section>
           {loading ? <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500"><LoaderCircle className="h-4 w-4 animate-spin" /> Carregando notas...</div> : notes.length ? (
             <ul className="max-h-[560px] space-y-2 overflow-y-auto">
@@ -333,7 +335,15 @@ export default function AdminNotesPage() {
               <div className="flex gap-2">
                 {selectedId && <>
                   <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void updateArchived(note); }} className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-700 hover:bg-slate-50"><Archive className="h-4 w-4" />{archived ? 'Desarquivar' : 'Arquivar'}</button>
-                  <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void deleteNote(note); }} aria-label="Excluir nota" className="rounded-lg border border-red-200 p-2 text-red-700 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
+                  {confirmingDeleteNote ? (
+                    <span className="inline-flex flex-wrap items-center gap-1" role="group" aria-label="Confirmar exclusão da nota">
+                      <span className="text-xs font-bold text-red-700">Excluir permanentemente?</span>
+                      <button type="button" onClick={() => { const note = notes.find((item) => item.id === selectedId); if (note) void deleteNote(note); }} className="min-h-9 rounded-lg bg-red-600 px-3 text-xs font-bold text-white">Excluir</button>
+                      <button type="button" onClick={() => setConfirmingDeleteNote(false)} className="min-h-9 rounded-lg border px-3 text-xs font-bold">Cancelar</button>
+                    </span>
+                  ) : (
+                    <button type="button" onClick={() => setConfirmingDeleteNote(true)} aria-label="Excluir nota" className="rounded-lg border border-red-200 p-2 text-red-700 hover:bg-red-50"><Trash2 className="h-4 w-4" /></button>
+                  )}
                 </>}
               </div>
               <button type="submit" disabled={saving} className="inline-flex min-h-11 flex-1 sm:flex-none items-center justify-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-60">

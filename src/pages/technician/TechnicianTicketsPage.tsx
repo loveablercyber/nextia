@@ -17,6 +17,10 @@ type Ticket = {
   operational_status: string;
   service_mode?: string;
   service_city?: string;
+  service_order_id?: string;
+  service_order_number?: number;
+  service_order_status?: string;
+  timer_running?: boolean;
 };
 
 const priorities: Record<string, string> = {
@@ -127,8 +131,13 @@ export default function TechnicianTicketsPage() {
                   <span>{new Date(t.created_at).toLocaleDateString("pt-BR")}</span>
                 </div>
                 <p className="mt-3 line-clamp-3 rounded-xl bg-slate-50 p-3 text-sm leading-6">{t.message}</p>
-                <Link to={`/tecnico/os/${t.id}`} className="mt-4 flex min-h-11 items-center justify-center rounded-xl bg-[#1677FF] font-bold text-white">
-                  Abrir chamado
+                <Link to={`/tecnico/os/${t.id}`} className="mt-4 flex min-h-11 items-center justify-center gap-2 rounded-xl bg-[#1677FF] font-bold text-white">
+                  {t.service_order_id
+                    ? `${t.service_order_status === "COMPLETED" ? "Ver" : "Abrir"} OS-${String(t.service_order_number).padStart(4, "0")}`
+                    : "Gerar OS"}
+                  {t.timer_running && (
+                    <span className="rounded-full bg-green-500 px-2 py-0.5 text-xs font-bold">cronômetro ativo</span>
+                  )}
                 </Link>
               </article>
             ))}

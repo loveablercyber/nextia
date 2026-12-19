@@ -42,6 +42,7 @@ export default function AdminSupportPage() {
   const [notice,setNotice]=useState('');
 
   // Filters
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'todos' | 'aberto' | 'respondido' | 'fechado'>('todos');
 
@@ -131,15 +132,15 @@ export default function AdminSupportPage() {
       );
     } catch (err: any) {
       console.error(err);
-      alert(err.message || 'Erro ao atualizar status.');
+      setError(err.message || 'Erro ao atualizar status.');
     }
   };
 
   const handleDeleteTicket = async (ticket: SupportTicket) => {
-    if (!confirm(`Remover permanentemente o ticket "${ticket.subject}"?`)) return;
     const response = await fetch('/api/admin/support-ticket/delete', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticketId: ticket.id }) });
     const data = await response.json();
     if (!response.ok) { setError(data.error || 'Falha ao remover ticket.'); return; }
+    setConfirmingDeleteId('');
     setTickets((current) => current.filter((item) => item.id !== ticket.id));
   };
 
@@ -295,7 +296,15 @@ export default function AdminSupportPage() {
                       </Button>
                     </Link>
                     {canManageSupport && aiSettings?.mode==='auto' && <button type="button" onClick={()=>void toggleTicketAi(t)} className={`inline-flex min-h-9 items-center gap-1 rounded-lg border px-3 text-xs font-bold ${t.ai_paused?'border-emerald-200 text-emerald-700':'border-amber-200 text-amber-700'}`} title={t.ai_paused?'Retomar respostas automáticas':'Pausar respostas automáticas'}>{t.ai_paused?<PlayCircle className="h-3.5 w-3.5"/>:<PauseCircle className="h-3.5 w-3.5"/>}{t.ai_paused?'Retomar IA':'Pausar IA'}</button>}
-                    {canManageSupport && <button onClick={() => handleDeleteTicket(t)} className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-red-200 px-3 text-xs font-bold text-red-600" title="Remover ticket"><Trash2 className="h-3.5 w-3.5"/>Remover</button>}
+                    {canManageSupport && (confirmingDeleteId === t.id ? (
+                      <span className="inline-flex flex-wrap items-center gap-1" role="group" aria-label={`Confirmar remoção do ticket ${t.subject}`}>
+                        <span className="text-xs font-bold text-red-700">Remover permanentemente?</span>
+                        <button onClick={() => handleDeleteTicket(t)} className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-red-600 px-3 text-xs font-bold text-white" title="Confirmar remoção"><Trash2 className="h-3.5 w-3.5"/>Remover</button>
+                        <button onClick={() => setConfirmingDeleteId('')} className="inline-flex min-h-9 items-center rounded-lg border px-3 text-xs font-bold" title="Cancelar remoção">Cancelar</button>
+                      </span>
+                    ) : (
+                      <button onClick={() => setConfirmingDeleteId(t.id)} className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-red-200 px-3 text-xs font-bold text-red-600" title="Remover ticket"><Trash2 className="h-3.5 w-3.5"/>Remover</button>
+                    ))}
                   </div>
                 </div>
 

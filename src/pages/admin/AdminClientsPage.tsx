@@ -22,6 +22,7 @@ export default function AdminClientsPage() {
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [selectedProfile, setSelectedProfile] = useState<any>(null);
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState('');
 
   // Form states
   const [editForm, setEditForm] = useState({
@@ -110,10 +111,7 @@ export default function AdminClientsPage() {
   };
 
   const handleDeleteClient = async (profileId: string, name: string) => {
-    if (!confirm(`Deseja realmente remover o cliente "${name}"? Todos os seus projetos, marcos, faturas, arquivos e chamados serão excluídos permanentemente.`)) {
-      return;
-    }
-
+    setConfirmingDeleteId('');
     setLoading(true);
     setError(null);
     setSuccess(null);
@@ -353,15 +351,38 @@ export default function AdminClientsPage() {
                         >
                           <Key className="w-3.5 h-3.5 text-pink-600" />
                         </Button>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => handleDeleteClient(p.id, p.name)}
-                          title="Remover cliente"
-                          className="hover:bg-red-50 hover:text-red-600 hover:border-red-100"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-red-600" />
-                        </Button>
+                        {confirmingDeleteId === p.id ? (
+                          <span className="inline-flex flex-wrap items-center gap-1" role="group" aria-label={`Confirmar remoção do cliente ${p.name}`}>
+                            <span className="text-xs font-bold text-red-700">Excluir tudo permanentemente?</span>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => handleDeleteClient(p.id, p.name)}
+                              title="Confirmar remoção do cliente"
+                              className="bg-red-600 text-white hover:bg-red-700"
+                            >
+                              Excluir
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setConfirmingDeleteId('')}
+                              title="Cancelar remoção"
+                            >
+                              Cancelar
+                            </Button>
+                          </span>
+                        ) : (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setConfirmingDeleteId(p.id)}
+                            title="Remover cliente"
+                            className="hover:bg-red-50 hover:text-red-600 hover:border-red-100"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 text-red-600" />
+                          </Button>
+                        )}
                       </td>
                     </tr>
                   );

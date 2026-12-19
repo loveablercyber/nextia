@@ -6,6 +6,7 @@ import {
   Star,
   Wrench,
 } from "lucide-react";
+import { formatDateTime, formatMinutes } from "../../lib/serviceOrder";
 type Data = {
   tickets: any[];
   orders: any[];
@@ -21,7 +22,12 @@ export default function TechnicalOverviewPage() {
     }),
     [loading, setLoading] = useState(true),
     [error, setError] = useState(""),
-    [tab, setTab] = useState("Chamados");
+    [tab, setTab] = useState("Chamados"),
+    [reviewingId, setReviewingId] = useState(""),
+    [reviewRating, setReviewRating] = useState(0),
+    [reviewComment, setReviewComment] = useState(""),
+    [reviewBusy, setReviewBusy] = useState(false),
+    [reviewNotice, setReviewNotice] = useState("");
   const load = () =>
     fetch("/api/client/technical-overview", {
       credentials: "include",
@@ -45,16 +51,27 @@ export default function TechnicalOverviewPage() {
     load();
   };
   const review = async (ticketId: string) => {
-    const rating = Number(prompt("Nota de 1 a 5:"));
-    if (rating < 1 || rating > 5) return;
-    const comment = prompt("Comentário opcional:") || "";
-    await fetch("/api/client/ticket-review", {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ticketId, rating, comment }),
-    });
-    alert("Avaliação registrada.");
+    if (reviewRating < 1 || reviewRating > 5) return;
+    setReviewBusy(true);
+    setReviewNotice("");
+    try {
+      const r = await fetch("/api/client/ticket-review", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticketId, rating: reviewRating, comment: reviewComment }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw Error(d.error || "Falha ao registrar avaliação.");
+      setReviewNotice("Avaliação registrada. Obrigado!");
+      setReviewingId("");
+      setReviewRating(0);
+      setReviewComment("");
+    } catch (e) {
+      setReviewNotice(e instanceof Error ? e.message : "Falha ao registrar avaliação.");
+    } finally {
+      setReviewBusy(false);
+    }
   };
   if (loading)
     return (
@@ -110,14 +127,65 @@ export default function TechnicalOverviewPage() {
                   </p>
                 ))}
               </div>
-              {t.status === "fechado" && (
+              {t.status === "fechado" && reviewingId !== t.id && (
                 <button
-                  onClick={() => review(t.id)}
-                  className="mt-4 flex items-center gap-2 font-bold text-amber-600"
+                  onClick={() => {
+                    setReviewingId(t.id);
+                    setReviewRating(0);
+                    setReviewComment("");
+                    setReviewNotice("");
+                  }}
+                  className="mt-4 flex min-h-11 items-center gap-2 font-bold text-amber-600"
                 >
                   <Star className="h-4 w-4" />
                   Avaliar atendimento
                 </button>
+              )}
+              {t.status === "fechado" && reviewingId === t.id && (
+                <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                  <p className="font-bold text-amber-900">Como foi o atendimento?</p>
+                  <div className="mt-2 flex gap-1" role="radiogroup" aria-label="Nota de 1 a 5">
+                    {[1, 2, 3, 4, 5].map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={reviewRating === value}
+                        aria-label={`${value} estrela${value > 1 ? "s" : ""}`}
+                        onClick={() => setReviewRating(value)}
+                        className="flex min-h-11 min-w-11 items-center justify-center rounded-xl border border-amber-200 bg-white"
+                      >
+                        <Star className={`h-5 w-5 ${value <= reviewRating ? "fill-amber-400 text-amber-400" : "text-slate-300"}`} />
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    value={reviewComment}
+                    onChange={(e) => setReviewComment(e.target.value)}
+                    rows={2}
+                    placeholder="Comentário opcional"
+                    className="mt-3 w-full rounded-xl border p-3"
+                  />
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      onClick={() => review(t.id)}
+                      disabled={reviewBusy || reviewRating < 1}
+                      className="min-h-11 rounded-xl bg-amber-500 px-5 font-bold text-white disabled:opacity-50"
+                    >
+                      {reviewBusy ? "Enviando…" : "Enviar avaliação"}
+                    </button>
+                    <button
+                      onClick={() => setReviewingId("")}
+                      disabled={reviewBusy}
+                      className="min-h-11 rounded-xl border px-5 font-bold disabled:opacity-50"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+              {reviewNotice && reviewingId === "" && (
+                <p role="status" className="mt-3 text-sm font-bold text-green-700">{reviewNotice}</p>
               )}
             </article>
           ))}
@@ -141,13 +209,22 @@ export default function TechnicalOverviewPage() {
         <div className="space-y-4">
           {data.orders.map((o) => (
             <article key={o.id} className="rounded-2xl border bg-white p-5">
-              <h2 className="text-lg font-black">OS #{o.order_number}</h2>
+              <h2 className="text-lg font-black">OS-{String(o.order_number).padStart(4, "0")}</h2>
+              <p className="mt-1 text-sm text-slate-500">
+                Técnico: {o.technician_name || "—"} · Tempo de atendimento: {formatMinutes(o.total_minutes)}
+                {o.finished_at ? ` · Concluída em ${formatDateTime(o.finished_at)}` : ""}
+              </p>
               <p className="mt-2">
                 <b>Diagnóstico:</b> {o.diagnosis || "Em elaboração"}
               </p>
               <p>
                 <b>Serviço:</b> {o.service_performed || "Em elaboração"}
               </p>
+              {o.materials && (
+                <p>
+                  <b>Materiais:</b> {o.materials}
+                </p>
+              )}
               {(o.parts || []).map((p: any) => (
                 <div
                   key={p.id}

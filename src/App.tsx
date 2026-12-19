@@ -118,6 +118,8 @@ const TechnicianTicketsPage = lazy(() => import('./pages/technician/TechnicianTi
 const TechnicianResourcesPage = lazy(() => import('./pages/technician/TechnicianResourcesPage'));
 const TechnicianAgendaPage = lazy(() => import('./pages/technician/TechnicianAgendaPage'));
 const TechnicianServiceOrderPage = lazy(() => import('./pages/technician/TechnicianServiceOrderPage'));
+const TechnicianServiceOrdersPage = lazy(() => import('./pages/technician/TechnicianServiceOrdersPage'));
+const AdminServiceOrdersPage = lazy(() => import('./pages/admin/AdminServiceOrdersPage'));
 
 // CRM Pages
 const TemplateDemoPage = lazy(() => import('./pages/TemplateDemoPage'));
@@ -337,6 +339,7 @@ function AppRoutes() {
       <Route path="/tecnico/chamados" element={<ProtectedRoute requireRole="technician"><TechnicianTicketsPage /></ProtectedRoute>} />
       <Route path="/tecnico/recursos" element={<ProtectedRoute requireRole="technician"><TechnicianResourcesPage /></ProtectedRoute>} />
       <Route path="/tecnico/agenda" element={<ProtectedRoute requireRole="technician"><TechnicianAgendaPage /></ProtectedRoute>} />
+      <Route path="/tecnico/os" element={<ProtectedRoute requireRole="technician"><TechnicianServiceOrdersPage /></ProtectedRoute>} />
       <Route path="/tecnico/os/:ticketId" element={<ProtectedRoute requireRole="technician"><TechnicianServiceOrderPage /></ProtectedRoute>} />
 
       {/* Dashboard Subroutes */}
@@ -601,6 +604,14 @@ function AppRoutes() {
         element={
           <AdminContainer title="Gestão de Suporte / Tickets" permission="support.view" withAdminData={false}>
             <AdminSupportPage />
+          </AdminContainer>
+        }
+      />
+      <Route
+        path="/admin/ordens-servico"
+        element={
+          <AdminContainer title="Ordens de Serviço" permission="support.view" withAdminData={false}>
+            <AdminServiceOrdersPage />
           </AdminContainer>
         }
       />

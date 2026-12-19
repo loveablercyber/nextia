@@ -45,7 +45,9 @@ export default function AdminAutomationRunsPage() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [dead, setDead] = useState<Dead[]>([]);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [busyEventId, setBusyEventId] = useState('');
+  const [confirmingDiscardId, setConfirmingDiscardId] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -73,11 +75,13 @@ export default function AdminAutomationRunsPage() {
   };
 
   const discard = async (event: Dead) => {
-    if (!confirm(`Descartar o evento "${event.event_type}" sem reprocessar? Ele sai da dead-letter e não será executado.`)) return;
     try {
       setError('');
+      setNotice('');
       setBusyEventId(event.id);
       await automationApi(`/api/admin/automation-dead-letter/${event.id}/discard`, { method: 'POST' });
+      setConfirmingDiscardId('');
+      setNotice(`Evento "${event.event_type}" descartado sem reprocessar.`);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao descartar o evento.');
@@ -98,22 +102,48 @@ export default function AdminAutomationRunsPage() {
     </button>
   );
 
-  const deadActions = (event: Dead) => (
-    <div className="flex items-center gap-2">
-      {retryButton(`/api/admin/automation-dead-letter/${event.id}/retry`, 'Reprocessar evento')}
-      <button
-        type="button"
-        aria-label="Descartar evento"
-        title="Descartar evento sem reprocessar"
-        disabled={busyEventId === event.id}
-        onClick={() => void discard(event)}
-        className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 px-2.5 py-2 text-xs font-bold text-red-700 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <Trash2 className="h-4 w-4" />
-        Descartar
-      </button>
-    </div>
-  );
+  const deadActions = (event: Dead) => {
+    if (confirmingDiscardId === event.id) {
+      return (
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label={`Confirmar descarte do evento ${event.event_type}`}>
+          <span className="text-xs font-bold text-red-700">Descartar sem reprocessar?</span>
+          <button
+            type="button"
+            disabled={busyEventId === event.id}
+            onClick={() => void discard(event)}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-xs font-bold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Trash2 className="h-4 w-4" />
+            {busyEventId === event.id ? 'Descartando…' : 'Descartar'}
+          </button>
+          <button
+            type="button"
+            disabled={busyEventId === event.id}
+            onClick={() => setConfirmingDiscardId('')}
+            className="inline-flex min-h-9 items-center rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Cancelar
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div className="flex items-center gap-2">
+        {retryButton(`/api/admin/automation-dead-letter/${event.id}/retry`, 'Reprocessar evento')}
+        <button
+          type="button"
+          aria-label="Descartar evento"
+          title="Descartar evento sem reprocessar"
+          disabled={busyEventId === event.id}
+          onClick={() => setConfirmingDiscardId(event.id)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 px-2.5 py-2 text-xs font-bold text-red-700 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Trash2 className="h-4 w-4" />
+          Descartar
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6 text-slate-950">
@@ -122,6 +152,7 @@ export default function AdminAutomationRunsPage() {
         <p className="text-slate-600">Histórico operacional, erros correlacionados, reprocessamento manual e descarte de eventos mortos.</p>
       </header>
       {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">{error}</p>}
+      {notice && <p role="status" className="rounded-xl border border-green-200 bg-green-50 p-4 text-green-800">{notice}</p>}
       <Table
         title="Execuções"
         columns={['Automação', 'Evento', 'Status', 'Tentativa', 'Data', 'Erro']}

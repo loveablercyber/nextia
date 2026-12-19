@@ -43,6 +43,7 @@ if (process.env.NODE_ENV === 'production' && !configuredSessionSecret) {
 const sessionSecret = configuredSessionSecret || 'nextia-local-dev-secret';
 const authRateLimit = createSlidingWindowLimiter();
 let supportSchemaPromise;
+let serviceOrderSchemaPromise;
 let commercialCatalogSchemaPromise;
 const execFileAsync = promisify(execFile);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -633,6 +634,104 @@ async function ensureSupportSchema(client) {
     supportSchemaPromise = undefined;
     throw error;
   }
+}
+
+// Migration 0032: fluxo de OS (status IN_PROGRESS/PAUSED, marcos, materiais)
+// e apontamento de tempo vinculado à OS. Aplicada uma vez, no padrão do CRM.
+async function ensureServiceOrderSchema(client) {
+  if (!serviceOrderSchemaPromise) {
+    serviceOrderSchemaPromise = (async () => {
+      const check = await client.query(
+        `SELECT table_name, column_name FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND ((table_name = 'service_orders' AND column_name IN ('started_at','materials','total_minutes'))
+             OR (table_name = 'ticket_time_entries' AND column_name IN ('service_order_id','source')))`,
+      );
+      if (check.rows.length === 5) return;
+      const migrationSql = await readFile(join(process.cwd(), 'database', 'migrations', '0032_service_order_workflow.sql'), 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(migrationSql);
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    })();
+  }
+  try {
+    await serviceOrderSchemaPromise;
+  } catch (error) {
+    serviceOrderSchemaPromise = undefined;
+    throw error;
+  }
+}
+
+const SERVICE_ORDER_STATUSES = ['DRAFT','AWAITING_APPROVAL','APPROVED','IN_PROGRESS','PAUSED','COMPLETED','CANCELLED'];
+const SERVICE_ORDER_OPEN_STATUSES = ['DRAFT','AWAITING_APPROVAL','APPROVED','IN_PROGRESS','PAUSED'];
+
+function serviceOrderLabel(order) {
+  return order?.order_number ? `OS-${String(order.order_number).padStart(4, '0')}` : 'OS';
+}
+
+async function closeOpenTimeEntries(client, { ticketId, technicianId }) {
+  await client.query(
+    `UPDATE public.ticket_time_entries
+     SET ended_at = NOW(), duration_minutes = GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at)) / 60))::int
+     WHERE ticket_id = $1 AND technician_id = $2 AND ended_at IS NULL`,
+    [ticketId, technicianId],
+  );
+}
+
+// Total em minutos: apontamentos fechados + tempo decorrido do cronômetro aberto.
+async function serviceOrderTotalMinutes(client, orderId) {
+  const result = await client.query(
+    `SELECT COALESCE(SUM(CASE WHEN ended_at IS NOT NULL THEN COALESCE(duration_minutes, 0)
+                               ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at)) / 60))::int END), 0)::int AS total
+     FROM public.ticket_time_entries WHERE service_order_id = $1`,
+    [orderId],
+  );
+  return result.rows[0]?.total || 0;
+}
+
+async function loadServiceOrderBundle(client, order) {
+  if (!order) return { order: null, parts: [], timeEntries: [], totalMinutes: 0, openEntry: null };
+  const [parts, entries] = await Promise.all([
+    client.query(`SELECT * FROM public.service_order_parts WHERE service_order_id = $1 ORDER BY created_at`, [order.id]),
+    client.query(`SELECT * FROM public.ticket_time_entries WHERE service_order_id = $1 ORDER BY started_at`, [order.id]),
+  ]);
+  const totalMinutes = await serviceOrderTotalMinutes(client, order.id);
+  const openEntry = entries.rows.find((entry) => !entry.ended_at) || null;
+  return {
+    order: { ...order, label: serviceOrderLabel(order), total_minutes: totalMinutes },
+    parts: parts.rows,
+    timeEntries: entries.rows,
+    totalMinutes,
+    openEntry,
+  };
+}
+
+// Conclui a OS e o chamado vinculado (mesma transação do chamador).
+async function completeServiceOrder(client, { order, ticket, technicianId, solution, via }) {
+  await closeOpenTimeEntries(client, { ticketId: ticket.id, technicianId });
+  const totalMinutes = await serviceOrderTotalMinutes(client, order.id);
+  const completed = await client.query(
+    `UPDATE public.service_orders
+     SET status = 'COMPLETED', service_performed = $1, finished_at = NOW(), completed_at = NOW(), total_minutes = $2, updated_at = NOW()
+     WHERE id = $3 RETURNING *`,
+    [solution, totalMinutes, order.id],
+  );
+  await client.query(
+    `UPDATE public.support_tickets
+     SET operational_status = 'FINISHED', status = 'fechado', resolved_at = NOW(), service_finished_at = NOW()
+     WHERE id = $1`,
+    [ticket.id],
+  );
+  await client.query(
+    `INSERT INTO public.ticket_events(ticket_id, actor_id, event_type, details) VALUES($1,$2,'SERVICE_ORDER_COMPLETED',$3)`,
+    [ticket.id, technicianId, JSON.stringify({ serviceOrderId: order.id, label: serviceOrderLabel(order), totalMinutes, via: via || 'SERVICE_ORDER' })],
+  );
+  return completed.rows[0];
 }
 
 const TECHNICIAN_ASSIGNMENT_WEIGHTS = Object.freeze({ specialty:30, sameCity:20, available:20, relativeLoad:15, schedule:10, level:5 });
@@ -2585,10 +2684,17 @@ const supportApiMethods = new Map([
   ['/api/technician/ticket-action', 'POST'],
   ['/api/technician/calendar', 'POST'],
   ['/api/technician/service-order', 'POST'],
+  ['/api/technician/service-orders', 'GET'],
+  ['/api/technician/service-order/detail', 'GET'],
+  ['/api/technician/service-order/action', 'POST'],
+  ['/api/technician/time-entry', 'POST'],
   ['/api/technician/notifications/read', 'POST'],
   ['/api/client/technical-overview', 'GET'],
+  ['/api/client/service-order', 'GET'],
   ['/api/client/ticket-review', 'POST'],
   ['/api/client/part-approval', 'POST'],
+  ['/api/admin/service-orders', 'GET'],
+  ['/api/admin/service-order/detail', 'GET'],
   ['/api/admin/technical-analytics', 'GET'],
   ['/api/admin/technician-governance', 'POST'],
   ['/api/admin/technician-governance-data', 'GET'],
@@ -2776,16 +2882,16 @@ async function handleSupportApi(req, res, url) {
     }
 
     if (url.pathname === '/api/technician/ticket-action') {
-      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});const body=await readJson(req);const action=String(body.action||'').toUpperCase();
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureServiceOrderSchema(client);const body=await readJson(req);const action=String(body.action||'').toUpperCase();
       const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado não encontrado ou não atribuído a você.'});
       await client.query('BEGIN');try{
         if(action==='ACCEPT'){await client.query(`UPDATE public.support_tickets SET assignment_status='ACCEPTED',operational_status='ACCEPTED',accepted_at=NOW() WHERE id=$1`,[ticket.id]);}
         else if(action==='REJECT'){const reason=String(body.reason||'').trim();if(!reason){await client.query('ROLLBACK');return json(res,400,{error:'Informe o motivo da recusa.'});}const ranked=await rankTechnicians(client,{serviceSlug:ticket.service_slug,mode:ticket.service_mode||'FLEXIBLE',city:ticket.service_city,state:ticket.service_state,requiredSpecialty:ticket.required_specialty});const next=ranked.find(c=>c.eligible&&c.id!==sessionProfile.id)||null;await client.query(`UPDATE public.support_tickets SET assigned_technician_id=$1,assignment_status=$2,assignment_source=$3,assignment_score=$4,assignment_reason=$5,rejected_at=NOW(),rejection_reason=$6,operational_status=$7 WHERE id=$8`,[next?.id||null,next?'ASSIGNED':'AWAITING_MANUAL',next?'REASSIGNMENT':null,next?.score||null,next?next.reasons.join(', '):'Nenhum técnico elegível após recusa',reason,next?'ASSIGNED':'REQUESTED',ticket.id]);await client.query(`INSERT INTO public.ticket_assignment_history(ticket_id,previous_technician_id,new_technician_id,source,score,reason,changed_by) VALUES($1,$2,$3,'REASSIGNMENT',$4,$5,$6)`,[ticket.id,sessionProfile.id,next?.id||null,next?.score||null,reason,sessionProfile.id]);if(next)await client.query(`INSERT INTO public.technician_notifications(technician_id,ticket_id,type,title,message) VALUES($1,$2,'NEW_TICKET','Novo atendimento',$3)`,[next.id,ticket.id,ticket.subject]);}
-        else if(['START','RESUME'].includes(action)){const open=await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);if(!open.rows[0])await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes) VALUES($1,$2,NOW(),$3,'SERVICE',$4)`,[ticket.id,sessionProfile.id,body.billable!==false,String(body.notes||'').slice(0,1000)||null]);await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()) WHERE id=$1`,[ticket.id]);}
-        else if(action==='PAUSE'){await client.query(`UPDATE public.ticket_time_entries SET ended_at=NOW(),duration_minutes=GREATEST(1,FLOOR(EXTRACT(EPOCH FROM(NOW()-started_at))/60))::int WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1`,[ticket.id]);}
+        else if(['START','RESUME'].includes(action)){const open=await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);if(!open.rows[0]){const order=(await client.query(`SELECT id FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),$3,'SERVICE',$4,$5,'TIMER')`,[ticket.id,sessionProfile.id,body.billable!==false,String(body.notes||'').slice(0,1000)||null,order?.id||null]);if(order)await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 AND status IN ('DRAFT','APPROVED','PAUSED','AWAITING_APPROVAL')`,[order.id]);}await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()) WHERE id=$1`,[ticket.id]);}
+        else if(action==='PAUSE'){await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE ticket_id=$1 AND status='IN_PROGRESS'`,[ticket.id]);await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1`,[ticket.id]);}
         else if(action==='ON_ROUTE'){await client.query(`UPDATE public.support_tickets SET operational_status='ON_ROUTE',departure_at=NOW() WHERE id=$1`,[ticket.id]);}
         else if(action==='ON_SITE'){await client.query(`UPDATE public.support_tickets SET operational_status='ON_SITE',arrival_at=NOW() WHERE id=$1`,[ticket.id]);}
-        else if(action==='FINISH'){await client.query(`UPDATE public.ticket_time_entries SET ended_at=NOW(),duration_minutes=GREATEST(1,FLOOR(EXTRACT(EPOCH FROM(NOW()-started_at))/60))::int WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);await client.query(`UPDATE public.support_tickets SET operational_status='FINISHED',status='fechado',resolved_at=NOW(),service_finished_at=NOW() WHERE id=$1`,[ticket.id]);}
+        else if(action==='FINISH'){const order=(await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];if(order&&SERVICE_ORDER_OPEN_STATUSES.includes(order.status)){const solution=String(order.service_performed||'').trim()||String(ticket.technical_notes||'').trim();if(!solution){await client.query('ROLLBACK');return json(res,409,{error:`Existe uma OS aberta neste chamado (${serviceOrderLabel(order)}). Preencha a solução na OS para concluir os dois juntos, ou conclua a OS antes de finalizar o atendimento.`,code:'SERVICE_ORDER_OPEN',serviceOrderId:order.id});}await completeServiceOrder(client,{order,ticket,technicianId:sessionProfile.id,solution,via:'FINISH'});}else{await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});await client.query(`UPDATE public.support_tickets SET operational_status='FINISHED',status='fechado',resolved_at=NOW(),service_finished_at=NOW() WHERE id=$1`,[ticket.id]);}}
         else{await client.query('ROLLBACK');return json(res,400,{error:'Ação inválida.'});}
         await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,$3,$4)`,[ticket.id,sessionProfile.id,action,JSON.stringify({reason:body.reason||null})]);await client.query('COMMIT');return json(res,200,{status:'success'});
       }catch(error){await client.query('ROLLBACK');throw error;}
@@ -2801,17 +2907,229 @@ async function handleSupportApi(req, res, url) {
     }
 
     if (url.pathname === '/api/technician/service-order') {
-      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});const body=await readJson(req);const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado inválido.'});
-      if(body.status==='WAITING_APPROVAL')body.status='AWAITING_APPROVAL';const orderStatuses=['DRAFT','AWAITING_APPROVAL','APPROVED','COMPLETED','CANCELLED'];if(!orderStatuses.includes(body.status||'DRAFT'))return json(res,400,{error:'Status da ordem de serviço inválido.'});
-      const order=await client.query(`INSERT INTO public.service_orders(ticket_id,customer_id,technician_id,equipment_id,problem,diagnosis,service_performed,travel_km,travel_cost_cents,notes,status,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW()) ON CONFLICT(ticket_id) DO UPDATE SET equipment_id=EXCLUDED.equipment_id,problem=EXCLUDED.problem,diagnosis=EXCLUDED.diagnosis,service_performed=EXCLUDED.service_performed,travel_km=EXCLUDED.travel_km,travel_cost_cents=EXCLUDED.travel_cost_cents,notes=EXCLUDED.notes,status=EXCLUDED.status,updated_at=NOW() RETURNING *`,[ticket.id,ticket.user_id,sessionProfile.id,body.equipmentId||null,String(body.problem||ticket.message),String(body.diagnosis||''),String(body.servicePerformed||''),body.travelKm||null,body.travelCostCents||null,String(body.notes||''),body.status||'DRAFT']);
-      for(const part of Array.isArray(body.parts)?body.parts:[])await client.query(`INSERT INTO public.service_order_parts(service_order_id,name,description,quantity,estimated_price_cents,created_by) VALUES($1,$2,$3,$4,$5,$6)`,[order.rows[0].id,String(part.name),String(part.description||''),Number(part.quantity||1),Number(part.estimatedPriceCents||0),sessionProfile.id]);return json(res,200,{order:order.rows[0]});
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureServiceOrderSchema(client);const body=await readJson(req);const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado inválido.'});
+      if(body.status==='WAITING_APPROVAL')body.status='AWAITING_APPROVAL';const requestedStatus=body.status||'DRAFT';if(!SERVICE_ORDER_STATUSES.includes(requestedStatus))return json(res,400,{error:'Status da ordem de serviço inválido.'});
+      const existing=(await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];
+      if(existing&&['COMPLETED','CANCELLED'].includes(existing.status)){
+        if(requestedStatus!==existing.status)return json(res,409,{error:`A ${serviceOrderLabel(existing)} já está ${existing.status==='COMPLETED'?'concluída':'cancelada'} e não pode ser reaberta.`});
+        return json(res,200,await loadServiceOrderBundle(client,existing));
+      }
+      const solution=String(body.servicePerformed??existing?.service_performed??'').trim();
+      if(requestedStatus==='COMPLETED'&&!solution)return json(res,400,{error:'Preencha a solução (serviço realizado) para concluir a OS.'});
+      await client.query('BEGIN');
+      try{
+        const order=await client.query(`INSERT INTO public.service_orders(ticket_id,customer_id,technician_id,equipment_id,problem,diagnosis,service_performed,materials,travel_km,travel_cost_cents,notes,status,opened_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),NOW()) ON CONFLICT(ticket_id) DO UPDATE SET equipment_id=EXCLUDED.equipment_id,problem=EXCLUDED.problem,diagnosis=EXCLUDED.diagnosis,service_performed=EXCLUDED.service_performed,materials=EXCLUDED.materials,travel_km=EXCLUDED.travel_km,travel_cost_cents=EXCLUDED.travel_cost_cents,notes=EXCLUDED.notes,status=EXCLUDED.status,opened_at=COALESCE(public.service_orders.opened_at,NOW()),updated_at=NOW() RETURNING *`,[ticket.id,ticket.user_id,sessionProfile.id,body.equipmentId||null,String(body.problem??existing?.problem??ticket.message),String(body.diagnosis??existing?.diagnosis??''),solution,String(body.materials??existing?.materials??''),body.travelKm??existing?.travel_km??null,body.travelCostCents??existing?.travel_cost_cents??null,String(body.notes??existing?.notes??''),requestedStatus]);
+        const saved=order.rows[0];
+        if(Array.isArray(body.parts)){
+          const keepIds=[];
+          for(const part of body.parts){
+            if(!String(part.name||'').trim())continue;
+            if(part.id&&UUID_PATTERN.test(String(part.id))){
+              const updated=await client.query(`UPDATE public.service_order_parts SET name=$1,description=$2,quantity=$3,estimated_price_cents=$4 WHERE id=$5 AND service_order_id=$6 RETURNING id`,[String(part.name).trim(),String(part.description||''),Number(part.quantity||1),Number(part.estimatedPriceCents||0),part.id,saved.id]);
+              if(updated.rows[0])keepIds.push(updated.rows[0].id);
+            }else{
+              const inserted=await client.query(`INSERT INTO public.service_order_parts(service_order_id,name,description,quantity,estimated_price_cents,created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,[saved.id,String(part.name).trim(),String(part.description||''),Number(part.quantity||1),Number(part.estimatedPriceCents||0),sessionProfile.id]);
+              keepIds.push(inserted.rows[0].id);
+            }
+          }
+          await client.query(`DELETE FROM public.service_order_parts WHERE service_order_id=$1 AND approval_status='PENDING' AND NOT (id = ANY($2::uuid[]))`,[saved.id,keepIds]);
+        }
+        let finalOrder=saved;
+        if(requestedStatus==='COMPLETED'){
+          finalOrder=await completeServiceOrder(client,{order:saved,ticket,technicianId:sessionProfile.id,solution,via:'SERVICE_ORDER_SAVE'});
+        }else if(!existing){
+          await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_CREATED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:saved.id,label:serviceOrderLabel(saved)})]);
+        }
+        await client.query('COMMIT');
+        return json(res,200,await loadServiceOrderBundle(client,finalOrder));
+      }catch(error){await client.query('ROLLBACK');throw error;}
+    }
+
+    if (url.pathname === '/api/technician/service-orders') {
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureServiceOrderSchema(client);
+      const result=await client.query(
+        `SELECT o.*, t.subject AS ticket_subject, t.status AS ticket_status, t.operational_status AS ticket_operational_status,
+                COALESCE(cp.name, t.name) AS customer_name, COALESCE(cp.company, t.company) AS customer_company,
+                (SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id) AS total_minutes,
+                EXISTS(SELECT 1 FROM public.ticket_time_entries te WHERE te.service_order_id=o.id AND te.ended_at IS NULL) AS timer_running
+         FROM public.service_orders o
+         JOIN public.support_tickets t ON t.id=o.ticket_id
+         LEFT JOIN public.profiles cp ON cp.id=o.customer_id
+         WHERE o.technician_id=$1
+         ORDER BY CASE WHEN o.status IN ('IN_PROGRESS','PAUSED') THEN 0 WHEN o.status IN ('DRAFT','AWAITING_APPROVAL','APPROVED') THEN 1 ELSE 2 END, o.created_at DESC
+         LIMIT 200`,[sessionProfile.id]);
+      return json(res,200,{orders:result.rows.map(o=>({...o,label:serviceOrderLabel(o)}))});
+    }
+
+    if (url.pathname === '/api/technician/service-order/detail') {
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureServiceOrderSchema(client);
+      const ticketId=url.searchParams.get('ticketId');const orderId=url.searchParams.get('id');
+      const ticket=ticketId?(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[ticketId,sessionProfile.id])).rows[0]:null;
+      if(ticketId&&!ticket)return json(res,404,{error:'Chamado não encontrado ou não atribuído a você.'});
+      const order=orderId
+        ? (await client.query(`SELECT * FROM public.service_orders WHERE id=$1 AND technician_id=$2`,[orderId,sessionProfile.id])).rows[0]
+        : (await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];
+      if(orderId&&!order)return json(res,404,{error:'Ordem de serviço não encontrada.'});
+      const bundle=await loadServiceOrderBundle(client,order||null);
+      return json(res,200,{ticket:ticket?{id:ticket.id,subject:ticket.subject,message:ticket.message,name:ticket.name,company:ticket.company,status:ticket.status,operational_status:ticket.operational_status,assignment_status:ticket.assignment_status,technical_notes:ticket.technical_notes,created_at:ticket.created_at}:null,...bundle});
+    }
+
+    if (url.pathname === '/api/technician/service-order/action') {
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureServiceOrderSchema(client);const body=await readJson(req);const action=String(body.action||'').toUpperCase();
+      const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado não encontrado ou não atribuído a você.'});
+      await client.query('BEGIN');
+      try{
+        let order=(await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1 FOR UPDATE`,[ticket.id])).rows[0];
+        if(action==='START'||action==='RESUME'){
+          if(order&&['COMPLETED','CANCELLED'].includes(order.status)){await client.query('ROLLBACK');return json(res,409,{error:`A ${serviceOrderLabel(order)} já está ${order.status==='COMPLETED'?'concluída':'cancelada'}.`});}
+          const openElsewhere=(await client.query(`SELECT te.ticket_id, t.subject, o.order_number FROM public.ticket_time_entries te JOIN public.support_tickets t ON t.id=te.ticket_id LEFT JOIN public.service_orders o ON o.id=te.service_order_id WHERE te.technician_id=$1 AND te.ended_at IS NULL AND te.ticket_id<>$2 LIMIT 1`,[sessionProfile.id,ticket.id])).rows[0];
+          if(openElsewhere){await client.query('ROLLBACK');return json(res,409,{error:`Você já tem um cronômetro aberto em outro atendimento (${openElsewhere.order_number?serviceOrderLabel(openElsewhere):openElsewhere.subject}). Pause ou conclua aquele antes de iniciar este.`});}
+          if(!order){
+            order=(await client.query(`INSERT INTO public.service_orders(ticket_id,customer_id,technician_id,problem,status,opened_at) VALUES($1,$2,$3,$4,'IN_PROGRESS',NOW()) RETURNING *`,[ticket.id,ticket.user_id,sessionProfile.id,String(ticket.message||'')])).rows[0];
+            await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_CREATED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
+          }
+          const openHere=(await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id])).rows[0];
+          if(!openHere)await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),TRUE,'SERVICE',$3,$4,'TIMER')`,[ticket.id,sessionProfile.id,String(body.notes||'').slice(0,1000)||null,order.id]);
+          order=(await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 RETURNING *`,[order.id])).rows[0];
+          await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()),assignment_status=CASE WHEN assignment_status='ASSIGNED' THEN 'ACCEPTED' ELSE assignment_status END,accepted_at=COALESCE(accepted_at,NOW()) WHERE id=$1`,[ticket.id]);
+          await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,$3,$4)`,[ticket.id,sessionProfile.id,action==='RESUME'?'SERVICE_ORDER_RESUMED':'SERVICE_ORDER_STARTED',JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
+        }else if(action==='PAUSE'){
+          if(!order){await client.query('ROLLBACK');return json(res,404,{error:'Nenhuma OS aberta neste chamado.'});}
+          await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});
+          order=(await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE id=$1 AND status='IN_PROGRESS' RETURNING *`,[order.id])).rows[0]||order;
+          await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1 AND operational_status='IN_SERVICE'`,[ticket.id]);
+          await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_PAUSED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
+        }else if(action==='COMPLETE'){
+          if(!order){await client.query('ROLLBACK');return json(res,404,{error:'Nenhuma OS aberta neste chamado. Gere a OS antes de concluir.'});}
+          if(order.status==='COMPLETED'){await client.query('ROLLBACK');return json(res,409,{error:`A ${serviceOrderLabel(order)} já está concluída.`});}
+          if(order.status==='CANCELLED'){await client.query('ROLLBACK');return json(res,409,{error:`A ${serviceOrderLabel(order)} está cancelada.`});}
+          const solution=String(body.solution??order.service_performed??'').trim();
+          if(!solution){await client.query('ROLLBACK');return json(res,400,{error:'Preencha a solução (serviço realizado) para concluir a OS.'});}
+          if(body.diagnosis!==undefined||body.materials!==undefined||body.notes!==undefined){
+            order=(await client.query(`UPDATE public.service_orders SET diagnosis=$1,materials=$2,notes=$3,updated_at=NOW() WHERE id=$4 RETURNING *`,[String(body.diagnosis??order.diagnosis??''),String(body.materials??order.materials??''),String(body.notes??order.notes??''),order.id])).rows[0];
+          }
+          order=await completeServiceOrder(client,{order,ticket,technicianId:sessionProfile.id,solution,via:'SERVICE_ORDER_ACTION'});
+        }else if(action==='CANCEL'){
+          if(!order){await client.query('ROLLBACK');return json(res,404,{error:'Nenhuma OS aberta neste chamado.'});}
+          if(order.status==='COMPLETED'){await client.query('ROLLBACK');return json(res,409,{error:`A ${serviceOrderLabel(order)} já está concluída e não pode ser cancelada.`});}
+          await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});
+          order=(await client.query(`UPDATE public.service_orders SET status='CANCELLED',finished_at=NOW(),updated_at=NOW() WHERE id=$1 RETURNING *`,[order.id])).rows[0];
+          await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1 AND operational_status='IN_SERVICE'`,[ticket.id]);
+          await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_CANCELLED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order),reason:String(body.reason||'').slice(0,500)||null})]);
+        }else{await client.query('ROLLBACK');return json(res,400,{error:'Ação inválida.'});}
+        await client.query('COMMIT');
+        return json(res,200,await loadServiceOrderBundle(client,order));
+      }catch(error){await client.query('ROLLBACK');throw error;}
+    }
+
+    if (url.pathname === '/api/technician/time-entry') {
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='technician')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para técnicos.'});await ensureServiceOrderSchema(client);const body=await readJson(req);const action=String(body.action||'').toUpperCase();
+      if(action==='DELETE'){
+        const removed=await client.query(`DELETE FROM public.ticket_time_entries WHERE id=$1 AND technician_id=$2 AND source='MANUAL' RETURNING *`,[body.entryId,sessionProfile.id]);
+        if(!removed.rows[0])return json(res,404,{error:'Apontamento manual não encontrado.'});
+        const order=removed.rows[0].service_order_id?(await client.query(`SELECT * FROM public.service_orders WHERE id=$1`,[removed.rows[0].service_order_id])).rows[0]:null;
+        if(order)await client.query(`UPDATE public.service_orders SET total_minutes=$1,updated_at=NOW() WHERE id=$2`,[await serviceOrderTotalMinutes(client,order.id),order.id]);
+        return json(res,200,{status:'success'});
+      }
+      const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado não encontrado ou não atribuído a você.'});
+      if(action==='MANUAL'){
+        const startedAt=new Date(body.startedAt);const endedAt=new Date(body.endedAt);
+        if(Number.isNaN(startedAt.getTime())||Number.isNaN(endedAt.getTime()))return json(res,400,{error:'Informe início e fim válidos do apontamento.'});
+        if(endedAt<=startedAt)return json(res,400,{error:'O fim deve ser posterior ao início.'});
+        const minutes=Math.floor((endedAt-startedAt)/60000);
+        if(minutes<1)return json(res,400,{error:'O apontamento precisa ter ao menos 1 minuto.'});
+        if(minutes>1440)return json(res,400,{error:'O apontamento não pode passar de 24 horas. Divida em lançamentos menores.'});
+        const overlap=(await client.query(`SELECT te.id,t.subject,o.order_number FROM public.ticket_time_entries te JOIN public.support_tickets t ON t.id=te.ticket_id LEFT JOIN public.service_orders o ON o.id=te.service_order_id WHERE te.technician_id=$1 AND te.started_at<$3 AND COALESCE(te.ended_at,NOW())>$2 LIMIT 1`,[sessionProfile.id,startedAt.toISOString(),endedAt.toISOString()])).rows[0];
+        if(overlap)return json(res,409,{error:`Esse período se sobrepõe a um apontamento existente (${overlap.order_number?serviceOrderLabel(overlap):overlap.subject}). Ajuste os horários.`});
+        await client.query('BEGIN');
+        try{
+          let order=(await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];
+          if(!order){
+            order=(await client.query(`INSERT INTO public.service_orders(ticket_id,customer_id,technician_id,problem,status,opened_at) VALUES($1,$2,$3,$4,'DRAFT',NOW()) RETURNING *`,[ticket.id,ticket.user_id,sessionProfile.id,String(ticket.message||'')])).rows[0];
+            await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_CREATED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
+          }
+          const entry=(await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,ended_at,duration_minutes,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'MANUAL') RETURNING *`,[ticket.id,sessionProfile.id,startedAt.toISOString(),endedAt.toISOString(),minutes,body.billable!==false,['SERVICE','TRAVEL','ADMIN'].includes(body.entryType)?body.entryType:'SERVICE',String(body.notes||'').slice(0,1000)||null,order.id])).rows[0];
+          await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'TIME_ENTRY_MANUAL',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,entryId:entry.id,minutes})]);
+          await client.query('COMMIT');
+          return json(res,201,{entry,...(await loadServiceOrderBundle(client,order))});
+        }catch(error){await client.query('ROLLBACK');throw error;}
+      }
+      return json(res,400,{error:'Ação inválida. Use o cronômetro da OS para iniciar/pausar.'});
+    }
+
+    if (url.pathname === '/api/admin/service-orders') {
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='admin')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para administradores.'});await ensureServiceOrderSchema(client);
+      const status=url.searchParams.get('status');const technicianId=url.searchParams.get('technicianId');const from=url.searchParams.get('from');const to=url.searchParams.get('to');
+      if(status&&!SERVICE_ORDER_STATUSES.includes(status))return json(res,400,{error:'Status inválido.'});
+      const [orders,technicians]=await Promise.all([
+        client.query(
+          `SELECT o.*, t.subject AS ticket_subject, t.status AS ticket_status,
+                  COALESCE(cp.name,t.name) AS customer_name, COALESCE(cp.company,t.company) AS customer_company, COALESCE(cp.email,t.email) AS customer_email,
+                  tp.name AS technician_name,
+                  (SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id) AS total_minutes,
+                  EXISTS(SELECT 1 FROM public.ticket_time_entries te WHERE te.service_order_id=o.id AND te.ended_at IS NULL) AS timer_running,
+                  (SELECT COUNT(*)::int FROM public.service_order_parts p WHERE p.service_order_id=o.id) AS parts_count
+           FROM public.service_orders o
+           JOIN public.support_tickets t ON t.id=o.ticket_id
+           LEFT JOIN public.profiles cp ON cp.id=o.customer_id
+           LEFT JOIN public.profiles tp ON tp.id=o.technician_id
+           WHERE ($1::text IS NULL OR o.status=$1)
+             AND ($2::uuid IS NULL OR o.technician_id=$2)
+             AND ($3::date IS NULL OR o.created_at::date>=$3)
+             AND ($4::date IS NULL OR o.created_at::date<=$4)
+           ORDER BY o.created_at DESC LIMIT 300`,
+          [status||null,technicianId&&UUID_PATTERN.test(technicianId)?technicianId:null,from||null,to||null]),
+        client.query(`SELECT id,name FROM public.profiles WHERE role='technician' ORDER BY name`),
+      ]);
+      return json(res,200,{orders:orders.rows.map(o=>({...o,label:serviceOrderLabel(o)})),technicians:technicians.rows});
+    }
+
+    if (url.pathname === '/api/admin/service-order/detail') {
+      const sessionProfile=await getSessionProfile(req,client);if(sessionProfile?.role!=='admin')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para administradores.'});await ensureServiceOrderSchema(client);
+      const order=(await client.query(
+        `SELECT o.*, t.subject AS ticket_subject, t.message AS ticket_message, t.status AS ticket_status, t.operational_status AS ticket_operational_status, t.priority AS ticket_priority,
+                COALESCE(cp.name,t.name) AS customer_name, COALESCE(cp.company,t.company) AS customer_company, COALESCE(cp.email,t.email) AS customer_email, COALESCE(cp.phone,t.phone) AS customer_phone,
+                tp.name AS technician_name, tp.email AS technician_email
+         FROM public.service_orders o
+         JOIN public.support_tickets t ON t.id=o.ticket_id
+         LEFT JOIN public.profiles cp ON cp.id=o.customer_id
+         LEFT JOIN public.profiles tp ON tp.id=o.technician_id
+         WHERE o.id=$1`,[url.searchParams.get('id')])).rows[0];
+      if(!order)return json(res,404,{error:'Ordem de serviço não encontrada.'});
+      const bundle=await loadServiceOrderBundle(client,order);
+      const review=(await client.query(`SELECT rating,comment,created_at FROM public.ticket_reviews WHERE ticket_id=$1`,[order.ticket_id])).rows[0]||null;
+      return json(res,200,{...bundle,order:{...bundle.order,...order,label:serviceOrderLabel(order),total_minutes:bundle.totalMinutes},review});
+    }
+
+    if (url.pathname === '/api/client/service-order') {
+      const sessionProfile=await getSessionProfile(req,client);if(!sessionProfile||sessionProfile.role!=='client')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para clientes.'});await ensureServiceOrderSchema(client);
+      const ticket=(await client.query(`SELECT id,status FROM public.support_tickets WHERE id=$1 AND user_id=$2`,[url.searchParams.get('ticketId'),sessionProfile.id])).rows[0];
+      if(!ticket)return json(res,404,{error:'Chamado não encontrado.'});
+      const order=(await client.query(
+        `SELECT o.*, tp.name AS technician_name
+         FROM public.service_orders o LEFT JOIN public.profiles tp ON tp.id=o.technician_id
+         WHERE o.ticket_id=$1`,[ticket.id])).rows[0];
+      if(!order)return json(res,200,{order:null,parts:[],totalMinutes:0,review:null});
+      const bundle=await loadServiceOrderBundle(client,order);
+      const review=(await client.query(`SELECT rating,comment,created_at FROM public.ticket_reviews WHERE ticket_id=$1`,[ticket.id])).rows[0]||null;
+      return json(res,200,{
+        order:{
+          id:order.id,label:serviceOrderLabel(order),status:order.status,technician_name:order.technician_name,
+          problem:order.problem,diagnosis:order.diagnosis,
+          solution:order.status==='COMPLETED'?order.service_performed:null,
+          materials:order.status==='COMPLETED'?order.materials:null,
+          opened_at:order.opened_at,started_at:order.started_at,finished_at:order.finished_at,
+          total_minutes:bundle.totalMinutes,timer_running:Boolean(bundle.openEntry),
+        },
+        parts:bundle.parts,totalMinutes:bundle.totalMinutes,review,
+      });
     }
 
     if (url.pathname === '/api/client/technical-overview') {
-      const sessionProfile=await getSessionProfile(req,client);if(!sessionProfile||sessionProfile.role!=='client')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para clientes.'});
+      const sessionProfile=await getSessionProfile(req,client);if(!sessionProfile||sessionProfile.role!=='client')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para clientes.'});await ensureServiceOrderSchema(client);
       const [tickets,orders,equipment,balances]=await Promise.all([
         client.query(`SELECT t.id,t.subject,t.status,t.operational_status,t.priority,t.service_mode,t.created_at,t.accepted_at,t.started_at,t.resolved_at,t.assignment_status,p.name technician_name,(SELECT COALESCE(json_agg(json_build_object('type',e.event_type,'at',e.created_at,'details',e.details) ORDER BY e.created_at),'[]') FROM public.ticket_events e WHERE e.ticket_id=t.id) timeline FROM public.support_tickets t LEFT JOIN public.profiles p ON p.id=t.assigned_technician_id WHERE t.user_id=$1 ORDER BY t.created_at DESC`,[sessionProfile.id]),
-        client.query(`SELECT o.*,COALESCE((SELECT json_agg(x.*) FROM public.service_order_parts x WHERE x.service_order_id=o.id),'[]') parts FROM public.service_orders o WHERE o.customer_id=$1 ORDER BY o.created_at DESC`,[sessionProfile.id]),
+        client.query(`SELECT o.*,tp.name AS technician_name,(SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id) AS total_minutes,COALESCE((SELECT json_agg(x.*) FROM public.service_order_parts x WHERE x.service_order_id=o.id),'[]') parts FROM public.service_orders o LEFT JOIN public.profiles tp ON tp.id=o.technician_id WHERE o.customer_id=$1 ORDER BY o.created_at DESC`,[sessionProfile.id]),
         client.query(`SELECT * FROM public.customer_equipment WHERE user_id=$1 ORDER BY name`,[sessionProfile.id]),
         client.query(`SELECT b.*,(SELECT COALESCE(SUM(te.duration_minutes),0)::int FROM public.ticket_time_entries te JOIN public.support_tickets t ON t.id=te.ticket_id WHERE t.user_id=b.user_id AND te.billable=TRUE AND te.entry_type='SERVICE' AND te.started_at::date BETWEEN b.period_start AND b.period_end) used_minutes FROM public.techcare_balances b WHERE b.user_id=$1 ORDER BY period_start DESC`,[sessionProfile.id])]);
       return json(res,200,{tickets:tickets.rows,orders:orders.rows,equipment:equipment.rows,balances:balances.rows});
@@ -3189,11 +3507,16 @@ async function handleSupportApi(req, res, url) {
     if (url.pathname === '/api/technician/tickets') {
       const sessionProfile = await getSessionProfile(req, client);
       if (sessionProfile?.role !== 'technician') return json(res, sessionProfile ? 403 : 401, { error: 'Acesso exclusivo para técnicos.' });
+      await ensureServiceOrderSchema(client);
       const result = await client.query(
-        `SELECT id, name, company, phone, subject, message, status, priority, technical_notes,
-                created_at, started_at, resolved_at,assignment_status,operational_status,service_mode,service_city,service_state,sla_accept_by,sla_response_by
-         FROM public.support_tickets WHERE assigned_technician_id = $1 ORDER BY
-           CASE priority WHEN 'urgente' THEN 1 WHEN 'alta' THEN 2 WHEN 'normal' THEN 3 ELSE 4 END, created_at`,
+        `SELECT t.id, t.name, t.company, t.phone, t.subject, t.message, t.status, t.priority, t.technical_notes,
+                t.created_at, t.started_at, t.resolved_at,t.assignment_status,t.operational_status,t.service_mode,t.service_city,t.service_state,t.sla_accept_by,t.sla_response_by,
+                o.id AS service_order_id, o.order_number AS service_order_number, o.status AS service_order_status,
+                EXISTS(SELECT 1 FROM public.ticket_time_entries te WHERE te.ticket_id=t.id AND te.ended_at IS NULL) AS timer_running
+         FROM public.support_tickets t
+         LEFT JOIN public.service_orders o ON o.ticket_id=t.id
+         WHERE t.assigned_technician_id = $1 ORDER BY
+           CASE t.priority WHEN 'urgente' THEN 1 WHEN 'alta' THEN 2 WHEN 'normal' THEN 3 ELSE 4 END, t.created_at`,
         [sessionProfile.id],
       );
       return json(res, 200, { tickets: result.rows });

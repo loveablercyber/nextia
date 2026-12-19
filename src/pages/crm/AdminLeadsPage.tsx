@@ -42,6 +42,7 @@ export default function AdminLeadsPage() {
   const page = 1;
   const [total, setTotal] = useState(0);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState('');
 
   const fetchLeads = useCallback(async () => {
     await Promise.resolve();
@@ -69,7 +70,6 @@ export default function AdminLeadsPage() {
   }, [fetchLeads]);
 
   const handleDelete = async (leadId: string) => {
-    if (!confirm('Tem certeza que deseja arquivar este lead?')) return;
     try {
       const res = await fetch('/api/admin/crm/leads/delete', {
         method: 'DELETE',
@@ -77,9 +77,10 @@ export default function AdminLeadsPage() {
         body: JSON.stringify({ id: leadId })
       });
       if (!res.ok) throw new Error('Erro ao deletar');
+      setConfirmingDeleteId('');
       await fetchLeads();
     } catch (caught) {
-      alert('Erro: ' + (caught instanceof Error ? caught.message : 'Falha ao arquivar lead.'));
+      setError(caught instanceof Error ? caught.message : 'Falha ao arquivar lead.');
     }
   };
 
@@ -190,13 +191,32 @@ export default function AdminLeadsPage() {
                         >
                           <Eye className="w-4 h-4" />
                         </button>
-                        <button
-                          onClick={() => handleDelete(lead.id)}
-                          className="p-1.5 text-gray-400 hover:text-red-400 hover:bg-gray-800 rounded-lg transition-colors"
-                          title="Arquivar"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {confirmingDeleteId === lead.id ? (
+                          <span className="inline-flex items-center gap-1" role="group" aria-label="Confirmar arquivamento do lead">
+                            <button
+                              onClick={() => handleDelete(lead.id)}
+                              className="min-h-8 rounded-lg bg-red-600 px-2 text-xs font-bold text-white"
+                              title="Confirmar arquivamento"
+                            >
+                              Arquivar
+                            </button>
+                            <button
+                              onClick={() => setConfirmingDeleteId('')}
+                              className="min-h-8 rounded-lg border border-gray-600 px-2 text-xs font-bold text-gray-200"
+                              title="Cancelar"
+                            >
+                              Cancelar
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            onClick={() => setConfirmingDeleteId(lead.id)}
+                            className="p-1.5 text-gray-400 hover:text-red-400 hover:bg-gray-800 rounded-lg transition-colors"
+                            title="Arquivar"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -402,10 +422,12 @@ function LeadDetailPage({ leadId, onBack }: { leadId: string; onBack: () => void
 function CreateLeadModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const [form, setForm] = useState({ name: '', email: '', phone: '', whatsapp: '', companyName: '', source: 'manual' });
   const [loading, setLoading] = useState(false);
+  const [formError, setFormError] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
+    setFormError('');
     try {
       const res = await fetch('/api/admin/crm/leads/create', {
         method: 'POST',
@@ -416,7 +438,7 @@ function CreateLeadModal({ onClose, onCreated }: { onClose: () => void; onCreate
       onCreated();
       onClose();
     } catch (caught) {
-      alert('Erro: ' + (caught instanceof Error ? caught.message : 'Falha ao criar lead.'));
+      setFormError(caught instanceof Error ? caught.message : 'Falha ao criar lead.');
     } finally {
       setLoading(false);
     }
@@ -426,6 +448,7 @@ function CreateLeadModal({ onClose, onCreated }: { onClose: () => void; onCreate
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-[#1a2332] rounded-2xl p-6 max-w-md w-full border border-gray-800">
         <h3 className="text-xl font-bold text-white mb-4">Novo Lead</h3>
+        {formError && <p role="alert" className="mb-4 rounded-xl border border-red-800 bg-red-950/60 p-3 text-sm text-red-300">{formError}</p>}
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="text-sm text-gray-400">Nome *</label>

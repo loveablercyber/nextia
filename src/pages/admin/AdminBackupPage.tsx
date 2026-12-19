@@ -45,6 +45,7 @@ export default function AdminBackupPage() {
 
   // Modal States
   const [restoreModalBackup, setRestoreModalBackup] = useState<EnterpriseBackupItem | null>(null);
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState('');
   const [confirmationInput, setConfirmationInput] = useState('');
   const [loadingRestore, setLoadingRestore] = useState(false);
   const [logsModalBackup, setLogsModalBackup] = useState<EnterpriseBackupItem | null>(null);
@@ -139,7 +140,7 @@ export default function AdminBackupPage() {
   const handlePerformRestore = async () => {
     if (!restoreModalBackup) return;
     if (confirmationInput.trim() !== 'RESTAURAR') {
-      alert('Por favor, digite exatamente RESTAURAR para confirmar.');
+      addNotification('Confirmação necessária', 'Digite exatamente RESTAURAR para confirmar a restauração.', 'request');
       return;
     }
 
@@ -177,10 +178,7 @@ export default function AdminBackupPage() {
 
   // Delete backup from its original provider and update the database record.
   const handleDeleteBackup = async (backupId: string, filename: string) => {
-    if (!confirm(`Deseja realmente excluir o backup "${filename}" do armazenamento e do banco de dados?`)) {
-      return;
-    }
-
+    setConfirmingDeleteId('');
     try {
       const response = await fetch('/api/admin/backup/delete', {
         method: 'POST',
@@ -410,13 +408,32 @@ export default function AdminBackupPage() {
                             </button>
 
                             {/* Excluir */}
-                            <button
-                              onClick={() => handleDeleteBackup(b.id, b.filename)}
-                              className="p-1.5 text-gray-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition-all"
-                              title="Excluir backup"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {confirmingDeleteId === b.id ? (
+                              <span className="inline-flex items-center gap-1" role="group" aria-label={`Confirmar exclusão do backup ${b.filename}`}>
+                                <button
+                                  onClick={() => handleDeleteBackup(b.id, b.filename)}
+                                  className="min-h-8 rounded-lg bg-red-600 px-2 text-xs font-bold text-white"
+                                  title="Confirmar exclusão do backup"
+                                >
+                                  Excluir
+                                </button>
+                                <button
+                                  onClick={() => setConfirmingDeleteId('')}
+                                  className="min-h-8 rounded-lg border px-2 text-xs font-bold"
+                                  title="Cancelar exclusão"
+                                >
+                                  Cancelar
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                onClick={() => setConfirmingDeleteId(b.id)}
+                                className="p-1.5 text-gray-400 hover:text-red-600 rounded-lg hover:bg-red-50 transition-all"
+                                title="Excluir backup"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
