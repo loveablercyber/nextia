@@ -1,6 +1,17 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Plus, Search, Eye, Trash2 } from 'lucide-react';
+import { segments as quoteSegments } from '../../data/quoteConfig';
+import { getSegmentBySlug } from '../../data/segments';
+
+// segment_slug vem do formulário de orçamento (ex.: 'salao') ou do catálogo
+// de segmentos do site (ex.: 'saloes'); exibe o rótulo legível quando houver.
+function segmentLabel(slug?: string): string {
+  if (!slug) return '-';
+  return quoteSegments.find((segment) => segment.id === slug)?.label
+    ?? getSegmentBySlug(slug)?.name
+    ?? slug;
+}
 
 interface Lead {
   id: string;
@@ -295,7 +306,7 @@ function LeadDetailPage({ leadId, onBack }: { leadId: string; onBack: () => void
           {lead.segment_slug && (
             <div>
               <div className="text-sm text-gray-400">Segmento</div>
-              <div className="text-white">{lead.segment_slug}</div>
+              <div className="text-white">{segmentLabel(lead.segment_slug)}</div>
             </div>
           )}
           {lead.city_slug && (
@@ -319,7 +330,7 @@ function LeadDetailPage({ leadId, onBack }: { leadId: string; onBack: () => void
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <div className="text-sm text-gray-400">Segmento</div>
-              <div className="text-white">{lead.segment_slug || '-'}</div>
+              <div className="text-white">{segmentLabel(lead.segment_slug)}</div>
             </div>
             <div>
               <div className="text-sm text-gray-400">Valor estimado</div>
