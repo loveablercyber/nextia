@@ -665,6 +665,41 @@ async function ensureServiceOrderSchema(client) {
     serviceOrderSchemaPromise = undefined;
     throw error;
   }
+  await ensureServiceOrderTotalsFix(client);
+}
+
+// Correção única (19/12/2026): OS concluídas antes da unificação do total
+// gravaram total_minutes sem o cronômetro órfão (ex.: OS-0001 com 15 min
+// em vez de 40). Vincula os órfãos às suas OS e recalcula o total gravado
+// de todas as OS a partir dos apontamentos, uma única vez, com marcador.
+let serviceOrderTotalsFixPromise;
+async function ensureServiceOrderTotalsFix(client) {
+  if (!serviceOrderTotalsFixPromise) {
+    serviceOrderTotalsFixPromise = (async () => {
+      await client.query(`CREATE TABLE IF NOT EXISTS public.app_data_fixes (key TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+      const inserted = await client.query(
+        `INSERT INTO public.app_data_fixes(key) VALUES('service_order_totals_2026_12_19') ON CONFLICT(key) DO NOTHING RETURNING key`,
+      );
+      if (inserted.rows[0]) {
+        await client.query(
+          `UPDATE public.ticket_time_entries te SET service_order_id = o.id
+           FROM public.service_orders o
+           WHERE te.service_order_id IS NULL AND te.ticket_id = o.ticket_id`,
+        );
+        await client.query(
+          `UPDATE public.service_orders o
+           SET total_minutes = (SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id = o.id),
+               updated_at = NOW()`,
+        );
+      }
+    })();
+  }
+  try {
+    await serviceOrderTotalsFixPromise;
+  } catch (error) {
+    serviceOrderTotalsFixPromise = undefined;
+    throw error;
+  }
 }
 
 const SERVICE_ORDER_STATUSES = ['DRAFT','AWAITING_APPROVAL','APPROVED','IN_PROGRESS','PAUSED','COMPLETED','CANCELLED'];
@@ -683,15 +718,45 @@ async function closeOpenTimeEntries(client, { ticketId, technicianId }) {
   );
 }
 
+// Fonte única do total de tempo da OS: soma dos apontamentos vinculados à
+// OS mais os órfãos do chamado (cronômetro iniciado antes da OS existir,
+// ainda sem service_order_id). Lista, detalhe e campo gravado usam esta
+// mesma conta — sem ela, a lista ignorava o cronômetro órfão (15 min)
+// enquanto o detalhe o vinculava ao ler (40 min).
+const SERVICE_ORDER_TOTAL_EXPR = `(SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id OR (te.service_order_id IS NULL AND te.ticket_id=o.ticket_id))`;
+const SERVICE_ORDER_TIMER_EXPR = `EXISTS(SELECT 1 FROM public.ticket_time_entries te WHERE (te.service_order_id=o.id OR (te.service_order_id IS NULL AND te.ticket_id=o.ticket_id)) AND te.ended_at IS NULL)`;
+
 // Total em minutos: apontamentos fechados + tempo decorrido do cronômetro aberto.
-async function serviceOrderTotalMinutes(client, orderId) {
+async function serviceOrderTotalMinutes(client, order) {
   const result = await client.query(
     `SELECT COALESCE(SUM(CASE WHEN ended_at IS NOT NULL THEN COALESCE(duration_minutes, 0)
                                ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at)) / 60))::int END), 0)::int AS total
-     FROM public.ticket_time_entries WHERE service_order_id = $1`,
-    [orderId],
+     FROM public.ticket_time_entries
+     WHERE service_order_id = $1 OR (service_order_id IS NULL AND ticket_id = $2)`,
+    [order.id, order.ticket_id],
   );
   return result.rows[0]?.total || 0;
+}
+
+// Mantém o campo gravado total_minutes sincronizado com a fonte única em
+// toda escrita de apontamento (manual, pausa, cancelamento, conclusão).
+async function syncServiceOrderTotal(client, order) {
+  if (!order) return 0;
+  const totalMinutes = await serviceOrderTotalMinutes(client, order);
+  await client.query(
+    `UPDATE public.service_orders SET total_minutes = $1, updated_at = NOW() WHERE id = $2`,
+    [totalMinutes, order.id],
+  );
+  return totalMinutes;
+}
+
+// Vincula à OS os apontamentos órfãos do chamado (cronômetro iniciado
+// antes da OS existir).
+async function linkOrphanTimeEntries(client, order) {
+  await client.query(
+    `UPDATE public.ticket_time_entries SET service_order_id = $1 WHERE ticket_id = $2 AND service_order_id IS NULL`,
+    [order.id, order.ticket_id],
+  );
 }
 
 async function loadServiceOrderBundle(client, order) {
@@ -699,15 +764,12 @@ async function loadServiceOrderBundle(client, order) {
   // Cronômetro iniciado pelo dashboard antes da OS existir fica sem
   // service_order_id; vincula os apontamentos órfãos do chamado a esta OS
   // para o cronômetro aberto aparecer na tela da OS (e no total).
-  await client.query(
-    `UPDATE public.ticket_time_entries SET service_order_id = $1 WHERE ticket_id = $2 AND service_order_id IS NULL`,
-    [order.id, order.ticket_id],
-  );
+  await linkOrphanTimeEntries(client, order);
   const [parts, entries] = await Promise.all([
     client.query(`SELECT * FROM public.service_order_parts WHERE service_order_id = $1 ORDER BY created_at`, [order.id]),
     client.query(`SELECT * FROM public.ticket_time_entries WHERE service_order_id = $1 ORDER BY started_at`, [order.id]),
   ]);
-  const totalMinutes = await serviceOrderTotalMinutes(client, order.id);
+  const totalMinutes = await serviceOrderTotalMinutes(client, order);
   const openEntry = entries.rows.find((entry) => !entry.ended_at) || null;
   return {
     order: { ...order, label: serviceOrderLabel(order), total_minutes: totalMinutes },
@@ -720,8 +782,11 @@ async function loadServiceOrderBundle(client, order) {
 
 // Conclui a OS e o chamado vinculado (mesma transação do chamador).
 async function completeServiceOrder(client, { order, ticket, technicianId, solution, via }) {
+  // Vincula os órfãos antes de fechar e somar: sem isso, o cronômetro
+  // iniciado antes da OS ficava fora do total gravado na conclusão.
+  await linkOrphanTimeEntries(client, order);
   await closeOpenTimeEntries(client, { ticketId: ticket.id, technicianId });
-  const totalMinutes = await serviceOrderTotalMinutes(client, order.id);
+  const totalMinutes = await serviceOrderTotalMinutes(client, order);
   const completed = await client.query(
     `UPDATE public.service_orders
      SET status = 'COMPLETED', service_performed = $1, finished_at = NOW(), completed_at = NOW(), total_minutes = $2, updated_at = NOW()
@@ -2940,11 +3005,11 @@ async function handleSupportApi(req, res, url) {
       await client.query('BEGIN');try{
         if(action==='ACCEPT'){await client.query(`UPDATE public.support_tickets SET assignment_status='ACCEPTED',operational_status='ACCEPTED',accepted_at=NOW() WHERE id=$1`,[ticket.id]);}
         else if(action==='REJECT'){const reason=String(body.reason||'').trim();if(!reason){await client.query('ROLLBACK');return json(res,400,{error:'Informe o motivo da recusa.'});}const ranked=await rankTechnicians(client,{serviceSlug:ticket.service_slug,mode:ticket.service_mode||'FLEXIBLE',city:ticket.service_city,state:ticket.service_state,requiredSpecialty:ticket.required_specialty});const next=ranked.find(c=>c.eligible&&c.id!==sessionProfile.id)||null;await client.query(`UPDATE public.support_tickets SET assigned_technician_id=$1,assignment_status=$2,assignment_source=$3,assignment_score=$4,assignment_reason=$5,rejected_at=NOW(),rejection_reason=$6,operational_status=$7 WHERE id=$8`,[next?.id||null,next?'ASSIGNED':'AWAITING_MANUAL',next?'REASSIGNMENT':null,next?.score||null,next?next.reasons.join(', '):'Nenhum técnico elegível após recusa',reason,next?'ASSIGNED':'REQUESTED',ticket.id]);await client.query(`INSERT INTO public.ticket_assignment_history(ticket_id,previous_technician_id,new_technician_id,source,score,reason,changed_by) VALUES($1,$2,$3,'REASSIGNMENT',$4,$5,$6)`,[ticket.id,sessionProfile.id,next?.id||null,next?.score||null,reason,sessionProfile.id]);if(next)await client.query(`INSERT INTO public.technician_notifications(technician_id,ticket_id,type,title,message) VALUES($1,$2,'NEW_TICKET','Novo atendimento',$3)`,[next.id,ticket.id,ticket.subject]);}
-        else if(['START','RESUME'].includes(action)){const open=await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);const order=(await client.query(`SELECT id FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];if(!open.rows[0]){await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),$3,'SERVICE',$4,$5,'TIMER')`,[ticket.id,sessionProfile.id,body.billable!==false,String(body.notes||'').slice(0,1000)||null,order?.id||null]);}else if(order){await client.query(`UPDATE public.ticket_time_entries SET service_order_id=$1 WHERE ticket_id=$2 AND technician_id=$3 AND ended_at IS NULL AND service_order_id IS NULL`,[order.id,ticket.id,sessionProfile.id]);}if(order)await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 AND status IN ('DRAFT','APPROVED','PAUSED','AWAITING_APPROVAL')`,[order.id]);await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()) WHERE id=$1`,[ticket.id]);}
-        else if(action==='PAUSE'){await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE ticket_id=$1 AND status='IN_PROGRESS'`,[ticket.id]);await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1`,[ticket.id]);}
+        else if(['START','RESUME'].includes(action)){const open=await client.query(`SELECT 1 FROM public.ticket_time_entries WHERE ticket_id=$1 AND technician_id=$2 AND ended_at IS NULL`,[ticket.id,sessionProfile.id]);const order=(await client.query(`SELECT id FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];if(!open.rows[0]){await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,NOW(),$3,'SERVICE',$4,$5,'TIMER')`,[ticket.id,sessionProfile.id,body.billable!==false,String(body.notes||'').slice(0,1000)||null,order?.id||null]);}else if(order){await client.query(`UPDATE public.ticket_time_entries SET service_order_id=$1 WHERE ticket_id=$2 AND technician_id=$3 AND ended_at IS NULL AND service_order_id IS NULL`,[order.id,ticket.id,sessionProfile.id]);}if(order){await client.query(`UPDATE public.service_orders SET status='IN_PROGRESS',started_at=COALESCE(started_at,NOW()),opened_at=COALESCE(opened_at,NOW()),updated_at=NOW() WHERE id=$1 AND status IN ('DRAFT','APPROVED','PAUSED','AWAITING_APPROVAL')`,[order.id]);await syncServiceOrderTotal(client,(await client.query(`SELECT * FROM public.service_orders WHERE id=$1`,[order.id])).rows[0]);}await client.query(`UPDATE public.support_tickets SET operational_status='IN_SERVICE',status='respondido',started_at=COALESCE(started_at,NOW()) WHERE id=$1`,[ticket.id]);}
+        else if(action==='PAUSE'){await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});const pausedOrder=(await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE ticket_id=$1 AND status='IN_PROGRESS' RETURNING *`,[ticket.id])).rows[0];if(pausedOrder)await syncServiceOrderTotal(client,pausedOrder);await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1`,[ticket.id]);}
         else if(action==='ON_ROUTE'){await client.query(`UPDATE public.support_tickets SET operational_status='ON_ROUTE',departure_at=NOW() WHERE id=$1`,[ticket.id]);}
         else if(action==='ON_SITE'){await client.query(`UPDATE public.support_tickets SET operational_status='ON_SITE',arrival_at=NOW() WHERE id=$1`,[ticket.id]);}
-        else if(action==='FINISH'){const order=(await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];if(order&&SERVICE_ORDER_OPEN_STATUSES.includes(order.status)){const solution=String(order.service_performed||'').trim()||String(ticket.technical_notes||'').trim();if(!solution){await client.query('ROLLBACK');return json(res,409,{error:`Existe uma OS aberta neste chamado (${serviceOrderLabel(order)}). Preencha a solução na OS para concluir os dois juntos, ou conclua a OS antes de finalizar o atendimento.`,code:'SERVICE_ORDER_OPEN',serviceOrderId:order.id});}await completeServiceOrder(client,{order,ticket,technicianId:sessionProfile.id,solution,via:'FINISH'});}else{await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});await client.query(`UPDATE public.support_tickets SET operational_status='FINISHED',status='fechado',resolved_at=NOW(),service_finished_at=NOW() WHERE id=$1`,[ticket.id]);}}
+        else if(action==='FINISH'){const order=(await client.query(`SELECT * FROM public.service_orders WHERE ticket_id=$1`,[ticket.id])).rows[0];if(order&&SERVICE_ORDER_OPEN_STATUSES.includes(order.status)){const solution=String(order.service_performed||'').trim()||String(ticket.technical_notes||'').trim();if(!solution){await client.query('ROLLBACK');return json(res,409,{error:`Existe uma OS aberta neste chamado (${serviceOrderLabel(order)}). Preencha a solução na OS para concluir os dois juntos, ou conclua a OS antes de finalizar o atendimento.`,code:'SERVICE_ORDER_OPEN',serviceOrderId:order.id});}await completeServiceOrder(client,{order,ticket,technicianId:sessionProfile.id,solution,via:'FINISH'});}else{await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});if(order)await syncServiceOrderTotal(client,order);await client.query(`UPDATE public.support_tickets SET operational_status='FINISHED',status='fechado',resolved_at=NOW(),service_finished_at=NOW() WHERE id=$1`,[ticket.id]);}}
         else{await client.query('ROLLBACK');return json(res,400,{error:'Ação inválida.'});}
         await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,$3,$4)`,[ticket.id,sessionProfile.id,action,JSON.stringify({reason:body.reason||null})]);await client.query('COMMIT');return json(res,200,{status:'success'});
       }catch(error){await client.query('ROLLBACK');throw error;}
@@ -3004,8 +3069,8 @@ async function handleSupportApi(req, res, url) {
       const result=await client.query(
         `SELECT o.*, t.subject AS ticket_subject, t.status AS ticket_status, t.operational_status AS ticket_operational_status,
                 COALESCE(cp.name, t.name) AS customer_name, COALESCE(cp.company, t.company) AS customer_company,
-                (SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id) AS total_minutes,
-                EXISTS(SELECT 1 FROM public.ticket_time_entries te WHERE te.service_order_id=o.id AND te.ended_at IS NULL) AS timer_running
+                ${SERVICE_ORDER_TOTAL_EXPR} AS total_minutes,
+                ${SERVICE_ORDER_TIMER_EXPR} AS timer_running
          FROM public.service_orders o
          JOIN public.support_tickets t ON t.id=o.ticket_id
          LEFT JOIN public.profiles cp ON cp.id=o.customer_id
@@ -3051,7 +3116,7 @@ async function handleSupportApi(req, res, url) {
         }else if(action==='PAUSE'){
           if(!order){await client.query('ROLLBACK');return json(res,404,{error:'Nenhuma OS aberta neste chamado.'});}
           await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});
-          order=(await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE id=$1 AND status='IN_PROGRESS' RETURNING *`,[order.id])).rows[0]||order;
+          order=(await client.query(`UPDATE public.service_orders SET status='PAUSED',updated_at=NOW() WHERE id=$1 AND status='IN_PROGRESS' RETURNING *`,[order.id])).rows[0]||order;await syncServiceOrderTotal(client,order);
           await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1 AND operational_status='IN_SERVICE'`,[ticket.id]);
           await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_PAUSED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
         }else if(action==='COMPLETE'){
@@ -3068,7 +3133,7 @@ async function handleSupportApi(req, res, url) {
           if(!order){await client.query('ROLLBACK');return json(res,404,{error:'Nenhuma OS aberta neste chamado.'});}
           if(order.status==='COMPLETED'){await client.query('ROLLBACK');return json(res,409,{error:`A ${serviceOrderLabel(order)} já está concluída e não pode ser cancelada.`});}
           await closeOpenTimeEntries(client,{ticketId:ticket.id,technicianId:sessionProfile.id});
-          order=(await client.query(`UPDATE public.service_orders SET status='CANCELLED',finished_at=NOW(),updated_at=NOW() WHERE id=$1 RETURNING *`,[order.id])).rows[0];
+          order=(await client.query(`UPDATE public.service_orders SET status='CANCELLED',finished_at=NOW(),updated_at=NOW() WHERE id=$1 RETURNING *`,[order.id])).rows[0];await syncServiceOrderTotal(client,order);
           await client.query(`UPDATE public.support_tickets SET operational_status='PAUSED' WHERE id=$1 AND operational_status='IN_SERVICE'`,[ticket.id]);
           await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_CANCELLED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order),reason:String(body.reason||'').slice(0,500)||null})]);
         }else{await client.query('ROLLBACK');return json(res,400,{error:'Ação inválida.'});}
@@ -3083,7 +3148,7 @@ async function handleSupportApi(req, res, url) {
         const removed=await client.query(`DELETE FROM public.ticket_time_entries WHERE id=$1 AND technician_id=$2 AND source='MANUAL' RETURNING *`,[body.entryId,sessionProfile.id]);
         if(!removed.rows[0])return json(res,404,{error:'Apontamento manual não encontrado.'});
         const order=removed.rows[0].service_order_id?(await client.query(`SELECT * FROM public.service_orders WHERE id=$1`,[removed.rows[0].service_order_id])).rows[0]:null;
-        if(order)await client.query(`UPDATE public.service_orders SET total_minutes=$1,updated_at=NOW() WHERE id=$2`,[await serviceOrderTotalMinutes(client,order.id),order.id]);
+        if(order)await syncServiceOrderTotal(client,order);
         return json(res,200,{status:'success'});
       }
       const ticket=(await client.query(`SELECT * FROM public.support_tickets WHERE id=$1 AND assigned_technician_id=$2`,[body.ticketId,sessionProfile.id])).rows[0];if(!ticket)return json(res,404,{error:'Chamado não encontrado ou não atribuído a você.'});
@@ -3104,7 +3169,7 @@ async function handleSupportApi(req, res, url) {
             await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'SERVICE_ORDER_CREATED',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,label:serviceOrderLabel(order)})]);
           }
           const entry=(await client.query(`INSERT INTO public.ticket_time_entries(ticket_id,technician_id,started_at,ended_at,duration_minutes,billable,entry_type,notes,service_order_id,source) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'MANUAL') RETURNING *`,[ticket.id,sessionProfile.id,startedAt.toISOString(),endedAt.toISOString(),minutes,body.billable!==false,['SERVICE','TRAVEL','ADMIN'].includes(body.entryType)?body.entryType:'SERVICE',String(body.notes||'').slice(0,1000)||null,order.id])).rows[0];
-          await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'TIME_ENTRY_MANUAL',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,entryId:entry.id,minutes})]);
+          await syncServiceOrderTotal(client,order);await client.query(`INSERT INTO public.ticket_events(ticket_id,actor_id,event_type,details) VALUES($1,$2,'TIME_ENTRY_MANUAL',$3)`,[ticket.id,sessionProfile.id,JSON.stringify({serviceOrderId:order.id,entryId:entry.id,minutes})]);
           await client.query('COMMIT');
           return json(res,201,{entry,...(await loadServiceOrderBundle(client,order))});
         }catch(error){await client.query('ROLLBACK');throw error;}
@@ -3121,8 +3186,8 @@ async function handleSupportApi(req, res, url) {
           `SELECT o.*, t.subject AS ticket_subject, t.status AS ticket_status,
                   COALESCE(cp.name,t.name) AS customer_name, COALESCE(cp.company,t.company) AS customer_company, COALESCE(cp.email,t.email) AS customer_email,
                   tp.name AS technician_name,
-                  (SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id) AS total_minutes,
-                  EXISTS(SELECT 1 FROM public.ticket_time_entries te WHERE te.service_order_id=o.id AND te.ended_at IS NULL) AS timer_running,
+                  ${SERVICE_ORDER_TOTAL_EXPR} AS total_minutes,
+                  ${SERVICE_ORDER_TIMER_EXPR} AS timer_running,
                   (SELECT COUNT(*)::int FROM public.service_order_parts p WHERE p.service_order_id=o.id) AS parts_count
            FROM public.service_orders o
            JOIN public.support_tickets t ON t.id=o.ticket_id
@@ -3184,7 +3249,7 @@ async function handleSupportApi(req, res, url) {
       const sessionProfile=await getSessionProfile(req,client);if(!sessionProfile||sessionProfile.role!=='client')return json(res,sessionProfile?403:401,{error:'Acesso exclusivo para clientes.'});await ensureServiceOrderSchema(client);
       const [tickets,orders,equipment,balances]=await Promise.all([
         client.query(`SELECT t.id,t.subject,t.status,t.operational_status,t.priority,t.service_mode,t.created_at,t.accepted_at,t.started_at,t.resolved_at,t.assignment_status,p.name technician_name,(SELECT COALESCE(json_agg(json_build_object('type',e.event_type,'at',e.created_at,'details',e.details) ORDER BY e.created_at),'[]') FROM public.ticket_events e WHERE e.ticket_id=t.id) timeline FROM public.support_tickets t LEFT JOIN public.profiles p ON p.id=t.assigned_technician_id WHERE t.user_id=$1 ORDER BY t.created_at DESC`,[sessionProfile.id]),
-        client.query(`SELECT o.*,tp.name AS technician_name,(SELECT COALESCE(SUM(CASE WHEN te.ended_at IS NOT NULL THEN COALESCE(te.duration_minutes,0) ELSE GREATEST(0,FLOOR(EXTRACT(EPOCH FROM (NOW()-te.started_at))/60))::int END),0)::int FROM public.ticket_time_entries te WHERE te.service_order_id=o.id) AS total_minutes,COALESCE((SELECT json_agg(x.*) FROM public.service_order_parts x WHERE x.service_order_id=o.id),'[]') parts FROM public.service_orders o LEFT JOIN public.profiles tp ON tp.id=o.technician_id WHERE o.customer_id=$1 ORDER BY o.created_at DESC`,[sessionProfile.id]),
+        client.query(`SELECT o.*,tp.name AS technician_name,${SERVICE_ORDER_TOTAL_EXPR} AS total_minutes,COALESCE((SELECT json_agg(x.*) FROM public.service_order_parts x WHERE x.service_order_id=o.id),'[]') parts FROM public.service_orders o LEFT JOIN public.profiles tp ON tp.id=o.technician_id WHERE o.customer_id=$1 ORDER BY o.created_at DESC`,[sessionProfile.id]),
         client.query(`SELECT * FROM public.customer_equipment WHERE user_id=$1 ORDER BY name`,[sessionProfile.id]),
         client.query(`SELECT b.*,(SELECT COALESCE(SUM(te.duration_minutes),0)::int FROM public.ticket_time_entries te JOIN public.support_tickets t ON t.id=te.ticket_id WHERE t.user_id=b.user_id AND te.billable=TRUE AND te.entry_type='SERVICE' AND te.started_at::date BETWEEN b.period_start AND b.period_end) used_minutes FROM public.techcare_balances b WHERE b.user_id=$1 ORDER BY period_start DESC`,[sessionProfile.id])]);
       return json(res,200,{tickets:tickets.rows,orders:orders.rows,equipment:equipment.rows,balances:balances.rows});
