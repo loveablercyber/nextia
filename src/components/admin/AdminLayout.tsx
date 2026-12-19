@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard, Users, MessageSquare, CreditCard,
   Zap, Menu, ChevronRight, Bell, ExternalLink,
-  FileText, Briefcase, HelpCircle, UserCog, Database, DollarSign, FolderOpen, BarChart3, ChevronDown, Settings, Workflow, Bot, ShieldCheck, HeartHandshake, BookOpen, KeyRound, StickyNote, ClipboardList
+  FileText, Briefcase, HelpCircle, UserCog, Database, BarChart3, ChevronDown, Settings, Workflow, Bot, KeyRound, ClipboardList
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useAuth } from '../../context/AuthContext';
@@ -15,115 +15,46 @@ interface AdminLayoutProps {
   title?: string;
 }
 
-interface NavGroup {
-  title?: string;
-  items: {
-    to: string;
-    icon: React.ElementType;
-    label: string;
-    exact?: boolean;
-    permission?: PermissionKey | 'admin.full';
-  }[];
+interface NavItem {
+  to: string;
+  icon: React.ElementType;
+  label: string;
+  exact?: boolean;
+  permission?: PermissionKey | 'admin.full';
 }
 
-const navGroups: NavGroup[] = [
-  {
-    items: [
-      { to: '/admin', icon: LayoutDashboard, label: 'Visão Geral', exact: true },
-    ],
-  },
-  {
-    title: 'Comercial',
-    items: [
-      { to: '/admin/pedidos', icon: Briefcase, label: 'Pedidos e Assinaturas' },
-      { to: '/admin/orcamentos', icon: FileText, label: 'Orçamentos (Quotes)' },
-      { to: '/admin/catalogo', icon: FileText, label: 'Catálogo Comercial' },
-      { to: '/admin/modelos', icon: FileText, label: 'Modelos de Sites' },
-      { to: '/admin/planos', icon: CreditCard, label: 'Planos Digitais' },
-      { to: '/admin/customer-success', icon: HeartHandshake, label: 'Recorrência e pós-venda' },
-      { to: '/admin/conteudos', icon: BookOpen, label: 'Conteúdo e SEO' },
-      { to: '/admin/aquisicao', icon: BarChart3, label: 'Aquisição e campanhas' },
-    ],
-  },
-  {
-    title: 'Projetos & Clientes',
-    items: [
-      { to: '/admin/clientes', icon: Users, label: 'Gerenciar Clientes' },
-      { to: '/admin/usuarios/novo', icon: UserCog, label: 'Cadastrar Usuário' },
-      { to: '/admin/permissoes', icon: KeyRound, label: 'Permissões de Usuários' },
-      { to: '/admin/projetos', icon: Briefcase, label: 'Gerenciar Projetos' },
-      { to: '/admin/solicitacoes', icon: MessageSquare, label: 'Solicitações' },
-    ],
-  },
-  {
-    title: 'CRM',
-    items: [
-      { to: '/admin/crm', icon: BarChart3, label: 'Dashboard CRM' },
-      { to: '/admin/crm/leads', icon: Users, label: 'Leads' },
-      { to: '/admin/crm/opportunities', icon: Zap, label: 'Oportunidades' },
-      { to: '/admin/crm/activities', icon: MessageSquare, label: 'Atividades e Follow-ups' },
-      { to: '/admin/crm/proposals', icon: FileText, label: 'Propostas' },
-      { to: '/admin/crm/settings', icon: Settings, label: 'Configurações' },
-    ],
-  },
-  {
-    title: 'Automação & IA',
-    items: [
-      { to: '/admin/automacoes', icon: Workflow, label: 'Automações', exact: true },
-      { to: '/admin/automacoes/execucoes', icon: BarChart3, label: 'Execuções e erros' },
-      { to: '/admin/automacoes/aprovacoes', icon: ShieldCheck, label: 'Aprovações' },
-      { to: '/admin/whatsapp', icon: MessageSquare, label: 'WhatsApp e Marketing' },
-      { to: '/admin/ia', icon: Bot, label: 'Inteligência Artificial' },
-      { to: '/admin/ia/assistente', icon: Bot, label: 'Assistente IA e Live2D' },
-    ],
-  },
-  {
-    title: 'Técnico',
-    items: [
-      { to: '/admin/servicos-tecnicos', icon: Briefcase, label: 'Serviços Técnicos' },
-      { to: '/admin/tecnicos', icon: UserCog, label: 'Técnicos' },
-      { to: '/admin/recursos-tecnicos', icon: FolderOpen, label: 'Recursos Técnicos' },
-      { to: '/admin/indicadores-tecnicos', icon: BarChart3, label: 'Indicadores Técnicos' },
-    ],
-  },
-  {
-    title: 'Suporte',
-    items: [
-      { to: '/admin/suporte', icon: HelpCircle, label: 'Suporte / Tickets', permission: 'support.view' },
-      { to: '/admin/ordens-servico', icon: ClipboardList, label: 'Ordens de Serviço', permission: 'support.view' },
-    ],
-  },
-  {
-    title: 'Financeiro',
-    items: [
-      { to: '/admin/pagamentos', icon: CreditCard, label: 'Financeiro / Faturas', permission: 'finance.view' },
-    ],
-  },
-  {
-    title: 'Parceiros',
-    items: [
-      { to: '/admin/parceiros', icon: Users, label: 'Parceiros', exact: true },
-      { to: '/admin/parceiros/comissoes', icon: DollarSign, label: 'Comissões Parceiros' },
-      { to: '/admin/parceiros/materiais', icon: FolderOpen, label: 'Materiais Parceiros' },
-    ],
-  },
-  {
-    title: 'Governança & Operações',
-    items: [
-      { to: '/admin/servicos-contratados', icon: Briefcase, label: 'Serviços Contratados' },
-      { to: '/admin/dominios', icon: Database, label: 'Gestor de Domínios' },
-      { to: '/admin/integridade-dados', icon: Database, label: 'Fila de Integridade' },
-      { to: '/admin/notas', icon: StickyNote, label: 'Notas privadas' },
-      { to: '/admin/financeiro', icon: DollarSign, label: 'Finanças Pessoais' },
-    ],
-  },
-  {
-    title: 'Sistema',
-    items: [
-      { to: '/admin/backup', icon: Database, label: 'Backup & Restauração' },
-    ],
-  },
+const essentialNavItems: NavItem[] = [
+  { to: '/admin', icon: LayoutDashboard, label: 'Visão Geral', exact: true },
+  { to: '/admin/crm/leads', icon: Users, label: 'Leads' },
+  { to: '/admin/orcamentos', icon: FileText, label: 'Orçamentos (Quotes)' },
+  { to: '/admin/pedidos', icon: Briefcase, label: 'Pedidos e Assinaturas' },
+  { to: '/admin/clientes', icon: Users, label: 'Gerenciar Clientes' },
+  { to: '/admin/suporte', icon: HelpCircle, label: 'Suporte / Tickets', permission: 'support.view' },
+  { to: '/admin/ordens-servico', icon: ClipboardList, label: 'Ordens de Serviço', permission: 'support.view' },
+  { to: '/admin/pagamentos', icon: CreditCard, label: 'Financeiro / Faturas', permission: 'finance.view' },
 ];
+
+const moreToolsNavItems: NavItem[] = [
+  { to: '/admin/catalogo', icon: FileText, label: 'Catálogo Comercial' },
+  { to: '/admin/planos', icon: CreditCard, label: 'Planos Digitais' },
+  { to: '/admin/modelos', icon: FileText, label: 'Modelos de Sites' },
+  { to: '/admin/crm/opportunities', icon: Zap, label: 'Oportunidades' },
+  { to: '/admin/projetos', icon: Briefcase, label: 'Gerenciar Projetos' },
+  { to: '/admin/solicitacoes', icon: MessageSquare, label: 'Solicitações' },
+  { to: '/admin/usuarios/novo', icon: UserCog, label: 'Cadastrar Usuário' },
+  { to: '/admin/permissoes', icon: KeyRound, label: 'Permissões de Usuários' },
+  { to: '/admin/servicos-tecnicos', icon: Briefcase, label: 'Serviços Técnicos' },
+  { to: '/admin/tecnicos', icon: UserCog, label: 'Técnicos' },
+  { to: '/admin/automacoes', icon: Workflow, label: 'Automações', exact: true },
+  { to: '/admin/automacoes/execucoes', icon: BarChart3, label: 'Execuções e erros' },
+  { to: '/admin/whatsapp', icon: MessageSquare, label: 'WhatsApp e Marketing' },
+  { to: '/admin/ia', icon: Bot, label: 'Inteligência Artificial' },
+  { to: '/admin/servicos-contratados', icon: Briefcase, label: 'Serviços Contratados' },
+  { to: '/admin/dominios', icon: Database, label: 'Gestor de Domínios' },
+  { to: '/admin/backup', icon: Database, label: 'Backup & Restauração' },
+];
+
+const MORE_TOOLS_SESSION_KEY = 'nextia-admin-more-tools-open';
 
 export default function AdminLayout({ children, title }: AdminLayoutProps) {
   const { user, logout } = useAuth();
@@ -132,18 +63,49 @@ export default function AdminLayout({ children, title }: AdminLayoutProps) {
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
-  const visibleNavGroups = navGroups
-    .map((group) => ({
-      ...group,
-      items: group.items.filter((item) => hasPermission(user, item.permission || 'admin.full')),
-    }))
-    .filter((group) => group.items.length > 0);
+  const visibleEssentialNavItems = essentialNavItems.filter((item) =>
+    hasPermission(user, item.permission || 'admin.full')
+  );
+  const visibleMoreToolsNavItems = moreToolsNavItems.filter((item) =>
+    hasPermission(user, item.permission || 'admin.full')
+  );
 
-  // Track collapsed state for groups
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const matchesRoute = (to: string, exact?: boolean) => {
+    if (exact) return location.pathname === to;
+    return location.pathname === to || location.pathname.startsWith(`${to}/`);
+  };
 
-  const toggleGroup = (groupTitle: string) => {
-    setCollapsedGroups((prev) => ({ ...prev, [groupTitle]: !prev[groupTitle] }));
+  const isMoreToolsRoute = visibleMoreToolsNavItems.some((item) => matchesRoute(item.to, item.exact));
+
+  const [moreToolsOpen, setMoreToolsOpen] = useState<boolean>(() => {
+    if (isMoreToolsRoute) return true;
+    try {
+      return window.sessionStorage.getItem(MORE_TOOLS_SESSION_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (!isMoreToolsRoute) return;
+    setMoreToolsOpen(true);
+    try {
+      window.sessionStorage.setItem(MORE_TOOLS_SESSION_KEY, 'true');
+    } catch {
+      // Session storage is only a convenience for remembering the menu state.
+    }
+  }, [isMoreToolsRoute, location.pathname]);
+
+  const toggleMoreTools = () => {
+    setMoreToolsOpen((current) => {
+      const next = !current;
+      try {
+        window.sessionStorage.setItem(MORE_TOOLS_SESSION_KEY, String(next));
+      } catch {
+        // Session storage is only a convenience for remembering the menu state.
+      }
+      return next;
+    });
   };
 
   const handleLogout = async () => {
@@ -151,9 +113,27 @@ export default function AdminLayout({ children, title }: AdminLayoutProps) {
     navigate('/login', { replace: true });
   };
 
-  const isActive = (to: string, exact?: boolean) => {
-    if (exact) return location.pathname === to;
-    return location.pathname === to || (to !== '/admin' && location.pathname.startsWith(to));
+  const isActive = (to: string, exact?: boolean) => matchesRoute(to, exact);
+
+  const renderNavItem = ({ to, icon: Icon, label, exact }: NavItem) => {
+    const active = isActive(to, exact);
+    return (
+      <Link
+        key={to}
+        to={to}
+        onClick={() => setMobileOpen(false)}
+        className={clsx(
+          'flex items-center gap-3 px-3 py-2 rounded-xl text-sm font-medium transition-all duration-200',
+          active
+            ? 'bg-gradient-to-r from-[#7c3aed]/20 to-[#db2777]/20 border-l-4 border-pink-500 text-white'
+            : 'text-gray-400 hover:bg-gray-800 hover:text-white'
+        )}
+      >
+        <Icon className="w-4 h-4 flex-shrink-0" />
+        <span>{label}</span>
+        {active && <ChevronRight className="w-3.5 h-3.5 ml-auto text-pink-500" />}
+      </Link>
+    );
   };
 
   const sidebar = (
@@ -182,49 +162,36 @@ export default function AdminLayout({ children, title }: AdminLayoutProps) {
         </div>
       </div>
 
-      {/* Grouped Navigation */}
+      {/* Essential navigation, with less frequent tools grouped below. */}
       <nav className="flex-1 px-3 py-4 space-y-4 overflow-y-auto">
-        {visibleNavGroups.map((group, idx) => {
-          const isCollapsed = group.title ? Boolean(collapsedGroups[group.title]) : false;
-          return (
-            <div key={group.title || idx} className="space-y-1">
-              {group.title && (
-                <button
-                  type="button"
-                  onClick={() => toggleGroup(group.title!)}
-                  className="flex items-center justify-between w-full px-3 py-1 text-xs font-bold uppercase tracking-wider text-gray-400 hover:text-gray-200 transition-colors"
-                >
-                  <span>{group.title}</span>
-                  <ChevronDown className={clsx('w-3.5 h-3.5 transition-transform duration-200', isCollapsed && '-rotate-90')} />
-                </button>
-              )}
-              {!isCollapsed && (
-                <div className="space-y-1">
-                  {group.items.map(({ to, icon: Icon, label, exact }) => {
-                    const active = isActive(to, exact);
-                    return (
-                      <Link
-                        key={to}
-                        to={to}
-                        onClick={() => setMobileOpen(false)}
-                        className={clsx(
-                          'flex items-center gap-3 px-3 py-2 rounded-xl text-sm font-medium transition-all duration-200',
-                          active
-                            ? 'bg-gradient-to-r from-[#7c3aed]/20 to-[#db2777]/20 border-l-4 border-pink-500 text-white'
-                            : 'text-gray-400 hover:bg-gray-800 hover:text-white'
-                        )}
-                      >
-                        <Icon className="w-4 h-4 flex-shrink-0" />
-                        <span>{label}</span>
-                        {active && <ChevronRight className="w-3.5 h-3.5 ml-auto text-pink-500" />}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })}
+        <div className="space-y-1">
+          {visibleEssentialNavItems.map(renderNavItem)}
+        </div>
+
+        {visibleMoreToolsNavItems.length > 0 && (
+          <div className="space-y-1 border-t border-gray-800 pt-3">
+            <button
+              type="button"
+              onClick={toggleMoreTools}
+              aria-expanded={moreToolsOpen}
+              className="flex items-center gap-3 w-full px-3 py-2 rounded-xl text-sm font-semibold text-gray-300 hover:bg-gray-800 hover:text-white transition-colors"
+            >
+              <Settings className="w-4 h-4 flex-shrink-0" />
+              <span>Mais ferramentas</span>
+              <ChevronDown
+                className={clsx(
+                  'w-4 h-4 ml-auto transition-transform duration-200',
+                  !moreToolsOpen && '-rotate-90'
+                )}
+              />
+            </button>
+            {moreToolsOpen && (
+              <div className="space-y-1">
+                {visibleMoreToolsNavItems.map(renderNavItem)}
+              </div>
+            )}
+          </div>
+        )}
       </nav>
 
       {/* Footer */}
