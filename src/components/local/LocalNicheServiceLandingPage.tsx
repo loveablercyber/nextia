@@ -442,6 +442,16 @@ export default function LocalNicheServiceLandingPage({ data }: { data: LocalNich
                 </li>
               ))}
             </ul>
+            {data.localContext.proof && (
+              <div className="mt-8 pt-6 border-t border-blue-100">
+                <p className="text-xs font-bold uppercase tracking-wider text-blue-600 mb-2">Prova real</p>
+                <h4 className="font-bold text-slate-900 text-lg mb-2">{data.localContext.proof.title}</h4>
+                <p className="text-slate-600 mb-4">{data.localContext.proof.text}</p>
+                <Link to={data.localContext.proof.linkPath} className="inline-flex items-center gap-2 font-bold text-blue-700 hover:text-blue-800">
+                  {data.localContext.proof.linkLabel} <ArrowRight className="w-4 h-4" />
+                </Link>
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -471,8 +481,8 @@ export default function LocalNicheServiceLandingPage({ data }: { data: LocalNich
                         <h3 className="text-xl font-bold text-slate-900">{template.name}</h3>
                         <p className="text-sm text-slate-500 mt-1">{template.category} • {template.shortDescription}</p>
                       </div>
-                      <div className="bg-emerald-50 text-emerald-700 font-bold px-3 py-1 rounded-full text-sm">
-                        R$ {template.price.toLocaleString('pt-BR')}
+                      <div className="bg-emerald-50 text-emerald-700 font-bold px-3 py-1 rounded-full text-sm whitespace-nowrap">
+                        R$ {template.price.toLocaleString('pt-BR')}/mês + R$ {template.activationFee.toLocaleString('pt-BR')} de ativação
                       </div>
                     </div>
                     <p className="text-slate-600 mb-6 flex-1">{template.description}</p>
@@ -487,6 +497,28 @@ export default function LocalNicheServiceLandingPage({ data }: { data: LocalNich
                   </div>
                 </div>
               ))}
+              {matchingTemplates.length === 1 && (
+                <div className="bg-[#07162B] rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col justify-center p-8 text-white">
+                  <h3 className="text-2xl font-bold mb-3">Veja o seu negócio neste modelo</h3>
+                  <p className="text-slate-300 mb-6">Montamos uma prévia gratuita com a identidade, os serviços e os preços do seu negócio para você ver como fica antes de decidir.</p>
+                  <ul className="space-y-3 mb-8">
+                    {data.hero.highlights.map((highlight) => (
+                      <li key={highlight} className="flex gap-3 text-slate-200">
+                        <CheckCircle2 className="w-5 h-5 text-emerald-400 flex-shrink-0 mt-0.5" />
+                        <span>{highlight}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="grid grid-cols-2 gap-3 mt-auto">
+                    <Link to={data.hero.ctaPrimaryLink} className="flex items-center justify-center px-4 py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 min-h-[44px] text-center">
+                      {data.hero.ctaPrimaryText}
+                    </Link>
+                    <a href={getWhatsAppLink('geral', data.hero.whatsappMessage)} target="_blank" rel="noopener noreferrer" onClick={() => handleWhatsAppClick('template_preview_card')} className="flex items-center justify-center px-4 py-3 border border-white/30 rounded-xl font-medium text-white hover:bg-white/10 min-h-[44px] text-center">
+                      Falar no WhatsApp
+                    </a>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -701,21 +733,21 @@ export default function LocalNicheServiceLandingPage({ data }: { data: LocalNich
             Fale com nossos especialistas e descubra como podemos ajudar a escalar a sua empresa de {data.segmentName} em {data.cityName}.
           </p>
           <div className="flex flex-col sm:flex-row justify-center gap-4">
-            <a 
+            <Link
+              to={data.hero.ctaPrimaryLink}
+              className="inline-flex items-center justify-center px-8 py-4 text-base font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl transition-colors min-h-[44px]"
+            >
+              {data.hero.ctaPrimaryText}
+            </Link>
+            <a
               href={getWhatsAppLink('geral', data.hero.whatsappMessage)}
-              target="_blank" 
+              target="_blank"
               rel="noopener noreferrer"
               onClick={() => handleWhatsAppClick('footer_cta')}
-              className="inline-flex items-center justify-center px-8 py-4 text-base font-bold text-[#07162B] bg-[#25D366] hover:bg-[#1EBE5D] rounded-xl transition-colors min-h-[44px]"
+              className="inline-flex items-center justify-center px-8 py-4 text-base font-bold text-white bg-transparent border-2 border-white/20 hover:bg-white/10 rounded-xl transition-colors min-h-[44px]"
             >
               <MessageCircle className="w-5 h-5 mr-2" />
               Falar no WhatsApp
-            </a>
-            <a 
-              href="#formulario" 
-              className="inline-flex items-center justify-center px-8 py-4 text-base font-bold text-white bg-transparent border-2 border-white/20 hover:bg-white/10 rounded-xl transition-colors min-h-[44px]"
-            >
-              Solicitar Orçamento
             </a>
           </div>
         </div>

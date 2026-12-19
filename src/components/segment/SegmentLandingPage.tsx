@@ -671,7 +671,12 @@ export default function SegmentLandingPage({ segment }: SegmentLandingPageProps)
                         <TemplateIllustration category={tpl.category} slug={tpl.slug} coverImage={tpl.coverImage} />
                       </div>
                       <div className="p-6 space-y-2">
-                        <span className="text-xs font-bold uppercase tracking-wider text-blue-400">{tpl.category}</span>
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-xs font-bold uppercase tracking-wider text-blue-400">{tpl.category}</span>
+                          <span className="bg-emerald-500/10 text-emerald-300 font-bold px-3 py-1 rounded-full text-xs whitespace-nowrap border border-emerald-500/20">
+                            R$ {tpl.price.toLocaleString('pt-BR')}/mês + R$ {tpl.activationFee.toLocaleString('pt-BR')} de ativação
+                          </span>
+                        </div>
                         <h3 className="text-lg font-bold text-white">{tpl.name}</h3>
                         <p className="text-xs text-slate-300 leading-relaxed">{tpl.description}</p>
                       </div>
@@ -694,6 +699,42 @@ export default function SegmentLandingPage({ segment }: SegmentLandingPageProps)
                     </div>
                   </div>
                 ))}
+                {matchingTemplates.length < 3 && (
+                  <div className={`rounded-2xl bg-white/[0.03] border border-white/10 overflow-hidden flex flex-col justify-center p-6 sm:p-8 ${matchingTemplates.length === 1 ? 'lg:col-span-2' : ''}`}>
+                    <span className="text-xs font-bold uppercase tracking-wider text-emerald-400 mb-3">Prévia gratuita</span>
+                    <h3 className="text-xl sm:text-2xl font-black text-white mb-3">Veja o seu negócio em um modelo</h3>
+                    <p className="text-sm text-slate-300 leading-relaxed mb-6">
+                      Montamos uma prévia gratuita com a identidade, os serviços e os preços do seu negócio para você ver como fica antes de decidir.
+                    </p>
+                    {segment.solutions[0] && (
+                      <ul className="space-y-2.5 mb-8">
+                        {segment.solutions[0].features.slice(0, 3).map((feat) => (
+                          <li key={feat} className="flex items-start gap-2.5 text-sm text-slate-300">
+                            <Check className="w-4 h-4 text-emerald-400 mt-0.5 flex-shrink-0" />
+                            <span>{feat}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="flex flex-col sm:flex-row gap-3 mt-auto">
+                      <Link
+                        to="/crie-seu-site"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl py-3 text-sm font-bold text-white shadow-md transition-all hover:opacity-95"
+                        style={{ backgroundColor: segment.colorTheme.primary }}
+                      >
+                        {segment.heroCtaPrimary} <ArrowRight className="w-4 h-4" />
+                      </Link>
+                      <a
+                        href={getWhatsAppLink('geral', segment.whatsappMessage)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/10 hover:bg-white/15 py-3 text-sm font-bold text-white border border-white/10 transition-colors"
+                      >
+                        Falar no WhatsApp
+                      </a>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </section>
@@ -904,6 +945,24 @@ export default function SegmentLandingPage({ segment }: SegmentLandingPageProps)
                 <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
                   Conte o que você deseja melhorar e a equipe da Nextia ajuda a identificar quais soluções fazem mais sentido para sua operação.
                 </p>
+
+                <div className="flex flex-col sm:flex-row gap-3 pt-2">
+                  <Link
+                    to="/crie-seu-site"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl px-6 py-3.5 text-sm font-bold text-white shadow-xl transition-all hover:opacity-95"
+                    style={{ backgroundColor: segment.colorTheme.primary }}
+                  >
+                    {segment.heroCtaPrimary} <ArrowRight className="w-4 h-4" />
+                  </Link>
+                  <a
+                    href={getWhatsAppLink('geral', segment.whatsappMessage)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-white/10 hover:bg-white/15 px-6 py-3.5 text-sm font-bold text-white border border-white/10 transition-all"
+                  >
+                    <Phone className="w-4 h-4 text-[#16A36A]" /> Falar no WhatsApp
+                  </a>
+                </div>
 
                 <div className="space-y-3 text-xs sm:text-sm text-slate-300 pt-2">
                   <div className="flex items-center gap-3">

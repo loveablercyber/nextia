@@ -95,6 +95,12 @@ export interface LocalNicheServiceData {
     title: string;
     paragraphs: string[];
     points: string[];
+    proof?: {
+      title: string;
+      text: string;
+      linkLabel: string;
+      linkPath: string;
+    };
   };
 
   // Journey
@@ -1395,7 +1401,13 @@ export const LOCAL_NICHE_SERVICES: Record<string, LocalNicheServiceData> = {
         'Prévia gratuita em até 24h, sem compromisso',
         'Case real de beleza no portfólio: CarolSol',
         'Atendimento e suporte aqui de Bauru'
-      ]
+      ],
+      proof: {
+        title: 'Case real de beleza: CarolSol',
+        text: 'A CarolSol, ecossistema digital de beleza, educação e impacto social criado pela Nextia, reúne salão, loja e academia online integrados — a mesma estrutura de site com agendamento que o seu salão pode ter.',
+        linkLabel: 'Ver o case CarolSol',
+        linkPath: '/portfolio/carolsol'
+      }
     },
     journey: {
       title: 'Da Busca ao Horário Marcado',

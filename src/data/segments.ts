@@ -997,7 +997,7 @@ export const SEGMENTS: Record<string, SegmentData> = {
       {
         title: 'Site com Agendamento Online',
         description: 'Sua cliente escolhe serviço, profissional, data e horário direto no site, com confirmação imediata — você só olha a agenda pronta.',
-        badge: 'Oferta do Nicho: R$ 49/mês',
+        badge: 'Oferta do Nicho: R$ 49/mês + R$ 197 de ativação',
         features: [
           'Agendamento por serviço, profissional e duração',
           'Opção de sinal via Pix para reduzir faltas',
