@@ -88,6 +88,12 @@ export interface SegmentData {
   formServiceOptions: string[];
   whatsappMessage: string;
   relatedSegments: string[];
+  proof?: {
+    title: string;
+    text: string;
+    linkLabel: string;
+    linkPath: string;
+  };
   cityLinks: {
     cityName: string;
     citySlug: string;
@@ -1104,6 +1110,12 @@ export const SEGMENTS: Record<string, SegmentData> = {
     ],
     whatsappMessage: 'Olá! Tenho um salão/estética e quero saber mais sobre o site com agendamento online de R$ 49/mês + R$ 197 de ativação. Pode me mandar a prévia gratuita?',
     relatedSegments: ['clinicas', 'lojas', 'contabilidade'],
+    proof: {
+      title: 'Case real de beleza: CarolSol',
+      text: 'A CarolSol, ecossistema digital de beleza, educação e impacto social criado pela Nextia, reúne salão, loja e academia online integrados — a mesma estrutura de site com agendamento que o seu salão pode ter.',
+      linkLabel: 'Ver o case CarolSol',
+      linkPath: '/portfolio/carolsol',
+    },
     cityLinks: [
       { cityName: 'Bauru', citySlug: 'bauru', label: 'Salões em Bauru / SP' },
     ],

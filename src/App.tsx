@@ -194,6 +194,7 @@ const staticSeo: Record<string, { title: string; description: string }> = {
   '/contato': { title: 'Contato', description: 'Entre em contato com a Nextia para falar sobre tecnologia, suporte ou um novo projeto.' },
   '/orcamento': { title: 'Solicitar Orçamento', description: 'Informe as necessidades do projeto para receber uma avaliação comercial da Nextia.' },
   '/crie-seu-site': { title: 'Crie uma prévia personalizada do seu site', description: 'Escolha seu segmento e veja uma prévia navegável do seu site antes de contratar.' },
+  '/parceiros': { title: 'Programa de Parceiros', description: 'Indique clientes para a Nextia e ganhe comissão recorrente todos os meses. Cadastro gratuito, painel exclusivo e saque via Pix.' },
   '/termos': { title: 'Termos de Uso', description: 'Termos de uso dos serviços e canais digitais da Nextia.' },
   '/privacidade': { title: 'Política de Privacidade', description: 'Política de privacidade e tratamento de dados pessoais da Nextia.' },
   '/cookies': { title: 'Política de Cookies', description: 'Informações sobre o uso de cookies nos canais digitais da Nextia.' },
@@ -264,7 +265,7 @@ function PartnerContainer() {
 
 function AppRoutes() {
   const { pathname } = useLocation();
-  const isPrivate = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/suporte/ticket'].some((prefix) => pathname.startsWith(prefix));
+  const isPrivate = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/suporte/ticket'].some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
   const hasLayout = !noLayoutPages.includes(pathname) && !pathname.startsWith('/painel') && !pathname.startsWith('/admin') && !pathname.startsWith('/demo') && !pathname.startsWith('/demonstracao') && !pathname.startsWith('/parceiro') && !pathname.startsWith('/tecnico') && !pathname.startsWith('/bio');
 
   const content = (

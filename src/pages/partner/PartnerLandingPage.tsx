@@ -11,18 +11,18 @@ export default function PartnerLandingPage() {
     <div className="min-h-screen bg-[#0A0A0F] text-white selection:bg-[#D4A853]/30">
       {/* Header */}
       <header className="fixed top-0 left-0 right-0 z-50 bg-[#0A0A0F]/80 backdrop-blur-md border-b border-white/5">
-        <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between gap-4">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-20 flex items-center justify-between gap-3">
+          <div className="flex shrink-0 items-center gap-2">
             <div className="w-8 h-8 shrink-0 bg-gradient-to-br from-[#D4A853] to-[#A37E35] rounded-lg flex items-center justify-center">
               <span className="font-bold text-white">N</span>
             </div>
-            <span className="whitespace-nowrap font-bold text-lg tracking-wide sm:text-xl">Nextia <span className="text-[#D4A853]">Partner</span></span>
+            <span className="whitespace-nowrap font-bold text-base tracking-wide sm:text-xl">Nextia <span className="text-[#D4A853]">Partner</span></span>
           </div>
-          <div className="flex shrink-0 items-center gap-4">
-            <Link to="/login" className="text-gray-300 hover:text-white font-medium transition-colors">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-4">
+            <Link to="/login" className="whitespace-nowrap text-sm sm:text-base text-gray-300 hover:text-white font-medium transition-colors">
               Entrar
             </Link>
-            <Link to="/parceiros/cadastro" className="bg-[#D4A853] text-[#0A0A0F] px-5 py-2.5 rounded-xl font-bold hover:bg-[#A37E35] transition-colors">
+            <Link to="/parceiros/cadastro" className="whitespace-nowrap bg-[#D4A853] text-[#0A0A0F] px-3 py-2 sm:px-5 sm:py-2.5 rounded-xl text-sm sm:text-base font-bold hover:bg-[#A37E35] transition-colors">
               Ser Parceiro
             </Link>
           </div>
@@ -103,17 +103,19 @@ export default function PartnerLandingPage() {
             <table className="w-full text-left">
               <thead>
                 <tr className="border-b border-white/10 bg-white/5">
-                  <th className="p-6 font-bold text-lg">Plano do Cliente</th>
-                  <th className="p-6 font-bold text-lg text-center">Mensalidade</th>
-                  <th className="p-6 font-bold text-lg text-right text-[#D4A853]">Sua Comissão (Mês)</th>
+                  <th className="p-4 sm:p-6 font-bold text-base sm:text-lg">Plano do Cliente</th>
+                  <th className="p-4 sm:p-6 font-bold text-base sm:text-lg text-center">Mensalidade</th>
+                  <th className="p-4 sm:p-6 font-bold text-base sm:text-lg text-center">Ativação</th>
+                  <th className="p-4 sm:p-6 font-bold text-base sm:text-lg text-right text-[#D4A853]">Sua Comissão (Mês)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
                 {commissionRows.map((plan) => (
                   <tr key={plan.id} className="hover:bg-white/5 transition-colors">
-                    <td className="p-6 font-medium">{plan.name}</td>
-                    <td className="p-6 text-center text-gray-400">{money.format(plan.price)}</td>
-                    <td className="p-6 text-right font-bold text-[#D4A853]">{money.format(plan.price * 0.25)}</td>
+                    <td className="p-4 sm:p-6 font-medium">{plan.name}</td>
+                    <td className="p-4 sm:p-6 text-center text-gray-400">{money.format(plan.price)}</td>
+                    <td className="p-4 sm:p-6 text-center text-gray-400">{money.format(plan.activationFee)}</td>
+                    <td className="p-4 sm:p-6 text-right font-bold text-[#D4A853]">{money.format(plan.price * 0.25)}</td>
                   </tr>
                 ))}
               </tbody>

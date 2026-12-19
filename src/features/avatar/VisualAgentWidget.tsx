@@ -1,6 +1,7 @@
 import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { Bot, ChevronDown, EyeOff, MessageCircle, Send, ThumbsDown, ThumbsUp, Volume2, VolumeX, X } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
 import { avatarEventBus } from './eventBus';
 import { getAvatarModel, isAuthorizedModelId } from './registry';
 import { avatarStateController } from './stateController';
@@ -117,12 +118,15 @@ export default function VisualAgentWidget() {
 
   function endDrag() { if (!dragStart.current) return; dragStart.current = null; savePreferences({ offset }); }
 
+  const { pathname } = useLocation();
   const isMobile = viewport === 'mobile';
+  // Model pages have a fixed mobile CTA bar at the bottom; lift the widget above it so they never overlap.
+  const bottomClass = isMobile && pathname.startsWith('/modelos/') ? 'bottom-[max(92px,calc(env(safe-area-inset-bottom)+80px))]' : 'bottom-[max(12px,env(safe-area-inset-bottom))]';
   const deviceClass = `${settings?.config.mobile ? 'flex' : 'hidden'} ${settings?.config.tablet ? 'md:flex' : 'md:hidden'} ${settings?.config.desktop ? 'lg:flex' : 'lg:hidden'}`;
   if (!settings) return null;
   const avatarHeight = viewport === 'desktop' ? settings.config.desktopSize : viewport === 'tablet' ? settings.config.tabletSize : settings.config.mobileSize;
 
-  return <aside data-visual-agent-widget aria-label={`Assistente ${settings.config.agentName}`} style={{ transform: viewport === 'desktop' ? `translate(${offset.x}px, ${offset.y}px)` : undefined }} className={`fixed bottom-[max(12px,env(safe-area-inset-bottom))] z-[80] ${alignment} ${deviceClass}`}>
+  return <aside data-visual-agent-widget aria-label={`Assistente ${settings.config.agentName}`} style={{ transform: viewport === 'desktop' ? `translate(${offset.x}px, ${offset.y}px)` : undefined }} className={`fixed ${bottomClass} z-[80] ${alignment} ${deviceClass}`}>
     <div className={`flex max-w-[calc(100vw-24px)] flex-col items-end gap-2 lg:items-end lg:gap-3 ${settings.config.position === 'left' ? 'lg:flex-row-reverse' : 'lg:flex-row'}`}>
       {open && <section className="mb-2 flex h-[min(520px,70vh)] w-[min(360px,calc(100vw-24px))] flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl lg:mb-14" role="dialog" aria-label="Conversa com o assistente">
         <header className="flex items-center gap-3 bg-[#11132B] px-4 py-3 text-white"><Bot className="h-5 w-5"/><strong className="flex-1">{settings.config.agentName}</strong><button type="button" onClick={() => setOpen(false)} aria-label="Fechar conversa"><X className="h-5 w-5"/></button></header>

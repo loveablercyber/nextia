@@ -465,6 +465,23 @@ export default function SegmentLandingPage({ segment }: SegmentLandingPageProps)
           </section>
         )}
 
+        {segment.proof && (
+          <section className="py-16 sm:py-20 bg-[#050E1C] border-b border-white/5">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+              <div className="rounded-3xl border border-white/10 bg-white/[0.03] p-8 sm:p-10">
+                <span className="text-xs font-bold uppercase tracking-wider block mb-3" style={{ color: segment.colorTheme.accent }}>
+                  Prova real
+                </span>
+                <h2 className="text-2xl sm:text-3xl font-black text-white mb-3">{segment.proof.title}</h2>
+                <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-3xl">{segment.proof.text}</p>
+                <Link to={segment.proof.linkPath} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-white/10 hover:bg-white/15 px-5 py-3 text-sm font-bold text-white transition-colors">
+                  {segment.proof.linkLabel} <ArrowRight className="w-4 h-4" />
+                </Link>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* Problems Section */}
         <section className="py-16 sm:py-20 bg-[#07162B] border-b border-white/5">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
