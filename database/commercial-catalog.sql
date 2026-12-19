@@ -31,6 +31,15 @@ VALUES ('start', 'Nextia Start', 5900, 19700, 10),
        ('business', 'Nextia Business', 15900, 29700, 30)
 ON CONFLICT (id) DO NOTHING;
 
+-- Ciclo anual (Nextia Bio): preço mensal equivalente no plano anual.
+ALTER TABLE public.commercial_plans
+  ADD COLUMN IF NOT EXISTS annual_monthly_amount_cents INTEGER
+  CHECK (annual_monthly_amount_cents IS NULL OR annual_monthly_amount_cents > 0);
+
+UPDATE public.commercial_plans SET annual_monthly_amount_cents = 4900 WHERE id = 'start' AND annual_monthly_amount_cents IS NULL;
+UPDATE public.commercial_plans SET annual_monthly_amount_cents = 8200 WHERE id = 'pro' AND annual_monthly_amount_cents IS NULL;
+UPDATE public.commercial_plans SET annual_monthly_amount_cents = 13200 WHERE id = 'business' AND annual_monthly_amount_cents IS NULL;
+
 INSERT INTO public.commercial_services (slug, name, category, price_cents, price_label, recurring, sort_order)
 VALUES
   ('sites', 'Sites profissionais', 'digital', 19700, 'ativação a partir de', FALSE, 10),

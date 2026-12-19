@@ -27,6 +27,7 @@ interface Contract {
   status: string;
   activation_checkout_url: string | null;
   subscription_checkout_url: string | null;
+  billing_cycle?: string;
   created_at: string;
 }
 
@@ -127,7 +128,9 @@ export default function OrdersPage() {
                     <div>
                       <p className="text-lg font-black text-slate-900">Plano {contract.plan_name}</p>
                       <p className="mt-1 text-sm text-slate-600">
-                        Ativação {money.format(contract.activation_amount_cents / 100)} · Mensalidade {money.format(contract.monthly_amount_cents / 100)}
+                        Ativação {money.format(contract.activation_amount_cents / 100)} · {contract.billing_cycle === 'annual'
+                          ? `Plano anual ${money.format(contract.monthly_amount_cents / 100)}/ano (12 × ${money.format(contract.monthly_amount_cents / 1200)})`
+                          : `Mensalidade ${money.format(contract.monthly_amount_cents / 100)}`}
                       </p>
                     </div>
                     <span
@@ -150,7 +153,7 @@ export default function OrdersPage() {
                       className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#1677FF] px-5 font-bold text-white shadow-sm hover:bg-blue-600"
                     >
                       <CreditCard className="h-4 w-4" />
-                      {contract.status === 'activation_pending' ? 'Pagar taxa de ativação' : 'Autorizar mensalidade'}
+                      {contract.status === 'activation_pending' ? 'Pagar taxa de ativação' : contract.billing_cycle === 'annual' ? 'Autorizar plano anual' : 'Autorizar mensalidade'}
                       <ExternalLink className="h-4 w-4" />
                     </a>
                   )}

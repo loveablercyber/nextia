@@ -24,10 +24,17 @@ interface StoreDraftData {
 interface CommercePreview {
   quoteId: string;
   expiresAt: string;
-  oneTimeItems: Array<{ code: string; name: string; amountCents: number }>;
-  monthlyItems: Array<{ code: string; name: string; amountCents: number }>;
+  oneTimeItems: Array<{ code: string; name: string; amountCents: number; billingCycle?: string }>;
+  monthlyItems: Array<{ code: string; name: string; amountCents: number; billingCycle?: string }>;
   oneTimeTotalCents: number;
   monthlyTotalCents: number;
+  billingCycle?: 'monthly' | 'annual';
+  recurring?: {
+    billingCycle: 'monthly' | 'annual';
+    periodMonths: number;
+    periodAmountCents: number;
+    monthlyEquivalentCents: number;
+  } | null;
   serviceSlug?: string;
   serviceName?: string;
   proposalId?: string | null;
@@ -240,6 +247,7 @@ export default function CheckoutPage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         serviceSlug,
+        billingCycle: params.get('billing') === 'annual' ? 'annual' : 'monthly',
         planId: selection.kind === 'draft' ? draft?.plan_id : selection.kind === 'plan' ? selection.id : params.get('plan'),
         templateId: selection.kind === 'draft' ? draft?.model_id : params.get('template'),
         draftId: selection.kind === 'draft' ? selection.id : undefined,
@@ -369,7 +377,11 @@ export default function CheckoutPage() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível iniciar a contratação.');
-      // Redireciona para o painel de pedidos do cliente com o pedido registrado
+      // Vai direto ao pagamento no Mercado Pago; sem link, cai em Meus pedidos.
+      if (data.checkoutUrl) {
+        window.location.assign(data.checkoutUrl);
+        return;
+      }
       navigate(`/painel/pedidos?success=1&orderId=${encodeURIComponent(data.orderId || '')}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao iniciar contratação.');
@@ -597,11 +609,17 @@ export default function CheckoutPage() {
               ) : null}
               {preview?.monthlyItems.map((item) => (
                 <div key={`monthly-${item.code}`} className="flex justify-between gap-3 text-sm">
-                  <span className="text-slate-300">{item.name}</span><strong>{money.format(item.amountCents / 100)}/mês</strong>
+                  <span className="text-slate-300">{item.name}</span><strong>{money.format(item.amountCents / 100)}{item.billingCycle === 'annual' ? '/ano' : '/mês'}</strong>
                 </div>
               ))}
               {preview?.monthlyTotalCents ? (
-                <div><p className="text-sm text-slate-300">Total mensal</p><p className="text-3xl font-black">{money.format(preview.monthlyTotalCents / 100)}<span className="text-base font-semibold text-slate-300">/mês</span></p></div>
+                <div>
+                  <p className="text-sm text-slate-300">{preview.billingCycle === 'annual' ? 'Total anual (equivale a)' : 'Total mensal'}</p>
+                  <p className="text-3xl font-black">{money.format(preview.monthlyTotalCents / 100)}<span className="text-base font-semibold text-slate-300">/mês</span></p>
+                  {preview.billingCycle === 'annual' && preview.recurring ? (
+                    <p className="mt-1 text-sm text-slate-300">Cobrança anual de {money.format(preview.recurring.periodAmountCents / 100)} (12 × {money.format(preview.recurring.monthlyEquivalentCents / 100)}), autorizada após o pagamento da ativação.</p>
+                  ) : null}
+                </div>
               ) : null}
             </div>
 

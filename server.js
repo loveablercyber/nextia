@@ -32,6 +32,17 @@ import {
   syncProviderSubscription,
   syncRecurringPayment,
 } from './customer-success.js';
+import {
+  annualMonthlyCents,
+  buildPreapprovalPayload,
+  mercadoPagoConfig,
+  pickCheckoutUrl,
+  reconciliationDecision,
+  recurringTerms,
+  shouldProcessOrderPayment,
+  verifyMpSignature,
+} from './mp-payments.js';
+import { confirmLegacyPayment } from './app-api.js';
 
 const port = Number(process.env.PORT || 3000);
 const distDir = join(process.cwd(), 'dist');
@@ -170,15 +181,19 @@ function normalizeDomainName(value) {
 }
 
 function verifyMercadoPagoSignature(req, resourceId) {
-  const secret = process.env.MERCADO_PAGO_WEBHOOK_SECRET;
-  if (!secret) return process.env.NODE_ENV !== 'production';
-  const signature = String(req.headers['x-signature'] || '');
-  const requestId = String(req.headers['x-request-id'] || '');
-  const parts = Object.fromEntries(signature.split(',').map((part) => part.trim().split('=')));
-  if (!parts.ts || !parts.v1 || !requestId || !resourceId) return false;
-  const manifest = `id:${String(resourceId).toLowerCase()};request-id:${requestId};ts:${parts.ts};`;
-  const expected = createHmac('sha256', secret).update(manifest).digest('hex');
-  return secureTextEqual(expected, parts.v1);
+  const config = mercadoPagoConfig();
+  return verifyMpSignature({
+    secrets: config.webhookSecrets,
+    signatureHeader: req.headers['x-signature'],
+    requestId: req.headers['x-request-id'],
+    resourceId,
+    nodeEnv: process.env.NODE_ENV,
+  });
+}
+
+function mercadoPagoAccessToken() {
+  const config = mercadoPagoConfig();
+  return config.configured ? config.accessToken : '';
 }
 
 const WORKFLOW_MILESTONES = {
@@ -1396,9 +1411,13 @@ async function processPendingSupportAutoReplies(client, limit = 10) {
   return { processed: results.length, replied: results.filter((item) => item.status === 'replied').length, results };
 }
 
-async function calculateCommercialSelection(client, { serviceSlug, planId, templateId, addonCodes = [], domain }) {
+async function calculateCommercialSelection(client, { serviceSlug, planId, templateId, addonCodes = [], domain, billingCycle = 'monthly' }) {
   const normalizedServiceSlug = String(serviceSlug || '').trim();
   if (!normalizedServiceSlug) throw httpError(400, 'Serviço obrigatório.', 'SERVICE_REQUIRED');
+  const normalizedBillingCycle = String(billingCycle || 'monthly').toLowerCase() === 'annual' ? 'annual' : 'monthly';
+  if (normalizedBillingCycle === 'annual' && normalizedServiceSlug !== 'nextia-bio') {
+    throw httpError(400, 'O ciclo anual está disponível apenas para o Nextia Bio.', 'BILLING_CYCLE_NOT_AVAILABLE');
+  }
   const sRes = await client.query(
     `SELECT slug, name, category, price_cents, recurring FROM public.commercial_services WHERE slug = $1 AND active = TRUE`,
     [normalizedServiceSlug]
@@ -1409,7 +1428,7 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
   let plan = null;
   if (planId) {
     const pRes = await client.query(
-      `SELECT id, name, monthly_amount_cents AS monthly, activation_amount_cents AS activation FROM public.commercial_plans WHERE id = $1 AND active = TRUE`,
+      `SELECT id, name, monthly_amount_cents AS monthly, activation_amount_cents AS activation, annual_monthly_amount_cents FROM public.commercial_plans WHERE id = $1 AND active = TRUE`,
       [String(planId).toLowerCase()]
     );
     plan = pRes.rows[0];
@@ -1458,13 +1477,27 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
     billingCycle: 'one_time'
   });
 
+  const recurring = recurringTerms({
+    billingCycle: normalizedBillingCycle,
+    monthlyCents: baseMonthly,
+    annualMonthly: plan ? annualMonthlyCents(plan) : 0,
+  });
   if (baseMonthly > 0 && (service.recurring || plan || template)) {
-    monthlyItems.push({
-      code: plan ? `plan-${plan.id}` : 'plan-base',
-      name: `${serviceTitle}${templateTitle}${planTitle} — Mensalidade`,
-      amountCents: baseMonthly,
-      billingCycle: 'monthly'
-    });
+    if (recurring.billingCycle === 'annual') {
+      monthlyItems.push({
+        code: plan ? `plan-${plan.id}-annual` : 'plan-base-annual',
+        name: `${serviceTitle}${templateTitle}${planTitle} — Plano anual (12 × ${formatBrlCents(recurring.monthlyEquivalentCents)})`,
+        amountCents: recurring.periodAmountCents,
+        billingCycle: 'annual'
+      });
+    } else {
+      monthlyItems.push({
+        code: plan ? `plan-${plan.id}` : 'plan-base',
+        name: `${serviceTitle}${templateTitle}${planTitle} — Mensalidade`,
+        amountCents: baseMonthly,
+        billingCycle: 'monthly'
+      });
+    }
   }
 
   if (domain && domain.name && String(domain.name).trim()) {
@@ -1532,7 +1565,19 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
   }
 
   const oneTimeTotalCents = oneTimeItems.reduce((sum, item) => sum + item.amountCents, 0);
-  const monthlyTotalCents = monthlyItems.reduce((sum, item) => sum + item.amountCents, 0);
+  const monthlyAddonsCents = monthlyItems
+    .filter((item) => item.billingCycle === 'monthly' && !item.code.startsWith('plan-'))
+    .reduce((sum, item) => sum + item.amountCents, 0);
+  // monthlyTotalCents é o equivalente mensal (exibição/MRR); o valor cobrado
+  // por período vai em recurring.periodAmountCents (anual = 12 × equivalente).
+  const monthlyTotalCents = (recurring.periodAmountCents > 0 ? recurring.monthlyEquivalentCents : 0) + monthlyAddonsCents;
+  const recurringFinal = {
+    ...recurring,
+    monthlyEquivalentCents: monthlyTotalCents,
+    periodAmountCents: recurring.periodAmountCents > 0
+      ? recurring.periodAmountCents + monthlyAddonsCents * recurring.periodMonths
+      : 0,
+  };
 
   return {
     service,
@@ -1541,8 +1586,515 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
     oneTimeItems,
     monthlyItems,
     oneTimeTotalCents,
-    monthlyTotalCents
+    monthlyTotalCents,
+    billingCycle: recurringFinal.billingCycle,
+    recurring: recurringFinal
   };
+}
+
+function formatBrlCents(cents) {
+  return (Number(cents || 0) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+// Processa um pagamento de pedido comercial (webhook ou reconciliação).
+// Idempotente: pedido já pago retorna already_processed sem efeitos novos.
+async function processOrderPayment(client, { providerData, resourceId, eventType, externalReference }) {
+const orderId = externalReference.slice(6);
+const approved = eventType === 'payment' ? providerData.status === 'approved' : providerData.status === 'authorized';
+
+await client.query('BEGIN');
+try {
+  const orderResult = await client.query('SELECT * FROM public.commercial_orders WHERE id = $1 FOR UPDATE', [orderId]);
+  const order = orderResult.rows[0];
+  if (!order) {
+    await client.query('COMMIT');
+    return { status: 'ignored', reason: 'order_not_found' };
+  }
+  if (!shouldProcessOrderPayment(order.status)) {
+    await client.query('COMMIT');
+    return { status: 'already_processed', engagementId: order.engagement_id || null };
+  }
+  if (eventType === 'payment') {
+    const amountCents = Math.round(Number(providerData.transaction_amount) * 100);
+    if (providerData.currency_id !== (order.currency || 'BRL') || amountCents !== Number(order.total_cents ?? order.amount_cents)) {
+      throw httpError(409, 'Valor ou moeda divergente no pedido comercial.', 'PAYMENT_AMOUNT_MISMATCH');
+    }
+  }
+
+  await client.query(
+    `UPDATE public.commercial_orders SET status = $2, provider_payment_id = $3,
+       paid_at = CASE WHEN $2 IN ('paid','active') THEN COALESCE(paid_at, NOW()) ELSE paid_at END, updated_at = NOW()
+     WHERE id = $1`,
+    [orderId, approved ? 'paid' : 'payment_pending', resourceId],
+  );
+
+  const invoiceResult = await client.query('SELECT id FROM public.invoices WHERE order_id = $1 ORDER BY created_at LIMIT 1', [orderId]);
+  const invoiceId = invoiceResult.rows[0]?.id || null;
+  let paymentTransactionId = null;
+  if (invoiceId) {
+    await client.query(
+      `UPDATE public.invoices SET status = $2, paid_at = CASE WHEN $2 = 'paid' THEN COALESCE(paid_at, NOW()) ELSE paid_at END, updated_at = NOW()
+       WHERE id = $1`,
+      [invoiceId, approved ? 'paid' : 'pending'],
+    );
+    const paymentTransactionResult = await client.query(
+      `INSERT INTO public.payment_transactions
+        (invoice_id,user_id,provider,provider_transaction_id,amount_cents,currency,status,payment_method,metadata)
+       VALUES ($1,$2,'mercadopago',$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (provider,provider_transaction_id) DO UPDATE SET status = EXCLUDED.status, updated_at = NOW()
+       RETURNING id`,
+      [invoiceId, order.user_id, resourceId, Number(order.total_cents ?? order.amount_cents), order.currency || 'BRL', approved ? 'approved' : 'pending', providerData.payment_method_id || null, JSON.stringify({ providerStatus: providerData.status })],
+    );
+    paymentTransactionId = paymentTransactionResult.rows[0]?.id || null;
+  }
+
+  let engagementId = order.engagement_id;
+  if (approved) {
+    const snapshot = order.store_snapshot || {};
+    const serviceResult = await client.query('SELECT slug,name,category FROM public.commercial_services WHERE slug = $1', [order.item_id]);
+    const service = serviceResult.rows[0] || { slug: order.item_id, name: snapshot.serviceName || order.item_name, category: 'digital' };
+    const policyResult = await client.query(
+      `SELECT * FROM public.service_workflow_policies WHERE service_slug = $1 ORDER BY version DESC LIMIT 1`,
+      [service.slug],
+    );
+    const policy = policyResult.rows[0];
+    if (!policy) throw httpError(409, `Workflow não configurado para ${service.slug}.`, 'WORKFLOW_NOT_CONFIGURED');
+
+    const engagementResult = await client.query(
+      `INSERT INTO public.service_engagements
+        (public_code,user_id,service_slug,service_name_snapshot,service_category,segment_slug,segment_name_snapshot,
+         template_id,template_slug_snapshot,template_name_snapshot,plan_id,plan_name_snapshot,workflow_key,workflow_version,
+         execution_mode,status,source_kind,source_order_id,activation_amount_cents,monthly_amount_cents,currency,activated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'awaiting_onboarding','order',$16,$17,$18,$19,NOW())
+       ON CONFLICT (source_order_id) WHERE source_order_id IS NOT NULL
+       DO UPDATE SET status = 'awaiting_onboarding', activated_at = COALESCE(service_engagements.activated_at,NOW()), updated_at = NOW()
+       RETURNING id`,
+      [
+        `ENG-${randomUUID().slice(0, 8).toUpperCase()}`,
+        order.user_id,
+        service.slug,
+        snapshot.serviceName || service.name,
+        service.category,
+        snapshot.variantSlug || null,
+        snapshot.variantName || null,
+        snapshot.templateId || null,
+        snapshot.templateSlug || null,
+        snapshot.templateName || null,
+        snapshot.planId || null,
+        snapshot.planName || null,
+        policy.workflow_key,
+        policy.version,
+        policy.execution_mode,
+        order.id,
+        Number(order.total_cents ?? order.amount_cents),
+        Number(snapshot.monthlyTotalCents || 0),
+        order.currency || 'BRL',
+      ],
+    );
+    engagementId = engagementResult.rows[0].id;
+    await client.query('UPDATE public.commercial_orders SET engagement_id = $2 WHERE id = $1', [orderId, engagementId]);
+    if (invoiceId) await client.query('UPDATE public.invoices SET engagement_id = $2 WHERE id = $1', [invoiceId, engagementId]);
+
+    if (snapshot.domain?.name) {
+      const fqdn = normalizeDomainName(snapshot.domain.name);
+      const domainMode = snapshot.domain.mode === 'register' ? 'register' : snapshot.domain.mode === 'transfer' ? 'transfer' : 'connect';
+      await client.query(
+        `INSERT INTO public.service_domains(engagement_id,fqdn,mode,registration_fee_cents,status)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (engagement_id) DO UPDATE SET fqdn=EXCLUDED.fqdn,mode=EXCLUDED.mode,registration_fee_cents=EXCLUDED.registration_fee_cents,updated_at=NOW()`,
+        [engagementId, fqdn, domainMode, domainMode === 'register' ? 5000 : 0, domainMode === 'register' ? 'payment_pending' : 'awaiting_dns'],
+      );
+    }
+
+    if (policy.requires_project) {
+      const projectResult = await client.query(
+        `INSERT INTO public.projects
+          (user_id,engagement_id,name,template,segment,status,plan,monthly_fee,activation_fee,estimated_delivery,
+           requests_remaining,requests_total,source_order_id,service_slug,workflow_key,workflow_version,store_model_id,store_details)
+         VALUES ($1,$2,$3,$4,$5,'aguardando-briefing',$6,$7,$8,NOW()+INTERVAL '14 days',5,5,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT (source_order_id) WHERE source_order_id IS NOT NULL DO UPDATE SET engagement_id = EXCLUDED.engagement_id
+         RETURNING id`,
+        [
+          order.user_id,
+          engagementId,
+          `${snapshot.serviceName || service.name}${snapshot.templateName ? ` — ${snapshot.templateName}` : ''}`,
+          snapshot.templateSlug || '',
+          snapshot.variantName || snapshot.templateName || service.name,
+          snapshot.planName || 'Personalizado',
+          Number(snapshot.monthlyTotalCents || 0) / 100,
+          Number(order.total_cents ?? order.amount_cents) / 100,
+          order.id,
+          service.slug,
+          policy.workflow_key,
+          policy.version,
+          service.slug === 'lojas-virtuais' ? snapshot.templateId || null : null,
+          JSON.stringify(snapshot),
+        ],
+      );
+      if (projectResult.rows[0]) {
+        const milestones = WORKFLOW_MILESTONES[policy.workflow_key] || [];
+        for (const [title, description, position, days] of milestones) {
+          await client.query(
+            `INSERT INTO public.milestones(project_id,title,description,position,estimated_at)
+             VALUES ($1,$2,$3,$4,NOW()+($5 || ' days')::interval)`,
+            [projectResult.rows[0].id, title, description, position, days],
+          );
+        }
+      }
+    }
+
+    if (order.crm_proposal_id) {
+      const proposalResult = await client.query(
+        `SELECT p.id, p.opportunity_id, o.stage_id, o.pipeline_id, o.lead_id
+         FROM public.crm_proposals p JOIN public.crm_opportunities o ON o.id=p.opportunity_id
+         WHERE p.id=$1 FOR UPDATE OF p, o`,
+        [order.crm_proposal_id],
+      );
+      const proposal = proposalResult.rows[0];
+      if (proposal) {
+        const wonStage = await client.query(
+          `SELECT id FROM public.crm_pipeline_stages
+           WHERE pipeline_id=$1 AND is_won=TRUE AND is_active=TRUE ORDER BY position LIMIT 1`,
+          [proposal.pipeline_id],
+        );
+        const wonStageId = wonStage.rows[0]?.id;
+        await client.query(
+          `UPDATE public.crm_proposals SET status='accepted', accepted_at=COALESCE(accepted_at,NOW()), updated_at=NOW() WHERE id=$1`,
+          [proposal.id],
+        );
+        await client.query(
+          `INSERT INTO public.crm_proposal_history(proposal_id,action,metadata)
+           VALUES ($1,'payment_confirmed',$2)`,
+          [proposal.id, JSON.stringify({ orderId, providerPaymentId: resourceId })],
+        );
+        if (wonStageId && proposal.stage_id !== wonStageId) {
+          await client.query(
+            `UPDATE public.crm_opportunities SET stage_id=$2,status='won',probability=100,won_at=COALESCE(won_at,NOW()),
+               lost_at=NULL,lost_reason_id=NULL,lost_notes=NULL,stage_entered_at=NOW(),version=version+1,updated_at=NOW() WHERE id=$1`,
+            [proposal.opportunity_id, wonStageId],
+          );
+          await client.query(
+            `INSERT INTO public.crm_opportunity_stage_history(opportunity_id,from_stage_id,to_stage_id,metadata)
+             VALUES ($1,$2,$3,$4)`,
+            [proposal.opportunity_id, proposal.stage_id, wonStageId, JSON.stringify({ source: 'payment', orderId })],
+          );
+        }
+        if (proposal.lead_id) {
+          await client.query(
+            `UPDATE public.crm_leads SET status='won',converted_at=COALESCE(converted_at,NOW()),updated_at=NOW() WHERE id=$1`,
+            [proposal.lead_id],
+          );
+        }
+      }
+    }
+
+    await client.query(
+      `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
+       VALUES ('engagement',$1,'engagement.activated',$2,$3)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [engagementId, JSON.stringify({ engagementId, orderId, serviceSlug: service.slug }), `engagement-activated:${engagementId}`],
+    );
+    if (paymentTransactionId) {
+      await client.query(
+        `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
+         VALUES ('payment_transaction',$1,'payment.confirmed',$2,$3)
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [paymentTransactionId, JSON.stringify({ transactionId: paymentTransactionId, invoiceId, orderId, engagementId, serviceSlug: service.slug }), `payment.confirmed:${paymentTransactionId}`],
+      );
+    }
+    if (order.crm_proposal_id) {
+      await client.query(
+        `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
+         VALUES ('crm_proposal',$1,'deal.won',$2,$3)
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [order.crm_proposal_id, JSON.stringify({ orderId, transactionId: paymentTransactionId, source: 'payment' }), `deal.won:proposal:${order.crm_proposal_id}`],
+      );
+    }
+    await client.query(
+      `INSERT INTO public.notifications(user_id,title,message,type)
+       VALUES ($1,'Serviço contratado',$2,'project')`,
+      [order.user_id, `${snapshot.serviceName || service.name} foi confirmado. Complete o onboarding no painel.`],
+    );
+    if (snapshot.acquisitionFunnel?.sessionId) {
+      const activatedSite = await client.query(
+        `UPDATE public.site_instances si SET lifecycle_status='active',selected_plan_id=$2,engagement_id=$3,
+           demo_expires_at=NULL,published_at=COALESCE(published_at,NOW()),suspended_at=NULL,updated_at=NOW()
+         FROM public.acquisition_preview_projects p
+         WHERE si.acquisition_preview_id=p.id AND p.session_id=$1
+         RETURNING si.id`,
+        [snapshot.acquisitionFunnel.sessionId, snapshot.planId || null, engagementId],
+      );
+      const activatedSiteId = activatedSite.rows[0]?.id || null;
+      if (activatedSiteId) {
+        await client.query(
+          `UPDATE public.site_modules SET enabled=FALSE,source='plan',updated_at=NOW()
+           WHERE site_id=$1 AND source IN ('plan','demo')`,
+          [activatedSiteId],
+        );
+        await client.query(
+          `INSERT INTO public.site_modules(site_id,module_code,enabled,source)
+           SELECT $1,module_code,TRUE,'plan' FROM public.plan_module_entitlements
+           WHERE plan_id=$2 AND enabled=TRUE
+           ON CONFLICT(site_id,module_code) DO UPDATE SET enabled=TRUE,source='plan',updated_at=NOW()`,
+          [activatedSiteId, snapshot.planId || null],
+        );
+        await client.query(
+          `UPDATE public.site_addons SET status='active',updated_at=NOW() WHERE site_id=$1`,
+          [activatedSiteId],
+        );
+        await client.query(
+          `UPDATE public.acquisition_preview_projects SET demo_status='published',engagement_id=$2,updated_at=NOW()
+           WHERE session_id=$1`,
+          [snapshot.acquisitionFunnel.sessionId, engagementId],
+        );
+        await client.query(
+          `INSERT INTO public.audit_log(actor_user_id,action,entity_type,entity_id,metadata)
+           VALUES($1,'site.activated','site_instance',$2,$3)`,
+          [order.user_id, activatedSiteId, JSON.stringify({ orderId, engagementId, planId: snapshot.planId || null })],
+        );
+      }
+      await client.query(
+        `INSERT INTO public.acquisition_provisioning_jobs(session_id,order_id,status,attempts,result,completed_at)
+         VALUES($1,$2,'completed',1,$3,NOW())
+         ON CONFLICT(session_id) DO UPDATE SET status='completed',attempts=acquisition_provisioning_jobs.attempts+1,
+           result=EXCLUDED.result,last_error=NULL,completed_at=COALESCE(acquisition_provisioning_jobs.completed_at,NOW()),updated_at=NOW()`,
+        [snapshot.acquisitionFunnel.sessionId, order.id, JSON.stringify({ engagementId, providerPaymentId: resourceId, siteId: activatedSiteId })],
+      );
+      await client.query(
+        `UPDATE public.acquisition_funnel_sessions SET status='converted',current_step='complete',last_activity_at=NOW(),updated_at=NOW()
+         WHERE id=$1 AND order_id=$2`,
+        [snapshot.acquisitionFunnel.sessionId, order.id],
+      );
+      await client.query(
+        `INSERT INTO public.acquisition_funnel_events(session_id,campaign_id,variant_id,event_name,event_key,properties)
+         SELECT id,campaign_id,variant_id,'purchase_completed','payment:'||$2,jsonb_build_object('orderId',$3::text,'amountCents',$4::int)
+         FROM public.acquisition_funnel_sessions WHERE id=$1
+         ON CONFLICT(session_id,event_key) WHERE event_key IS NOT NULL DO NOTHING`,
+        [snapshot.acquisitionFunnel.sessionId, resourceId, order.id, Number(order.total_cents ?? order.amount_cents)],
+      );
+    }
+  }
+
+  await client.query('COMMIT');
+  return { status: approved ? 'confirmed' : 'pending', engagementId, approved, order };
+} catch (err) {
+  await client.query('ROLLBACK');
+  throw err;
+}
+}
+
+// Cria a assinatura recorrente (preapproval) do contrato ligado ao pedido,
+// depois que a ativação foi paga. Idempotente pela chave do MP e pelo status.
+async function ensureOrderSubscription(client, { orderId, baseUrl }) {
+  const config = mercadoPagoConfig();
+  if (!config.configured) return { skipped: 'mp_not_configured' };
+  await ensureCustomerSuccessSchema(client);
+  const contractResult = await client.query(
+    `SELECT c.*, p.email AS customer_email FROM public.commercial_plan_contracts c
+     JOIN public.profiles p ON p.id = c.user_id
+     WHERE c.order_id = $1 AND c.status = 'activation_pending' AND c.subscription_id IS NULL
+     ORDER BY c.created_at DESC LIMIT 1`,
+    [orderId],
+  );
+  const contract = contractResult.rows[0];
+  if (!contract) return { skipped: 'no_pending_contract' };
+  const terms = recurringTerms({
+    billingCycle: contract.billing_cycle === 'annual' ? 'annual' : 'monthly',
+    monthlyCents: contract.billing_cycle === 'annual'
+      ? Math.round(Number(contract.monthly_amount_cents) / 12)
+      : Number(contract.monthly_amount_cents),
+    annualMonthly: contract.billing_cycle === 'annual' ? Math.round(Number(contract.monthly_amount_cents) / 12) : 0,
+  });
+  const response = await fetchWithTimeout('https://api.mercadopago.com/preapproval', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${config.accessToken}`, 'Content-Type': 'application/json', 'X-Idempotency-Key': `nextia-subscription-${contract.id}` },
+    body: JSON.stringify(buildPreapprovalPayload({
+      reason: `${contract.plan_name}${terms.billingCycle === 'annual' ? ' — plano anual' : ''}`,
+      externalReference: `contract:${contract.id}:subscription`,
+      payerEmail: contract.customer_email,
+      backUrl: `${baseUrl}/painel/pedidos`,
+      notificationUrl: `${baseUrl}/api/commerce/webhook`,
+      terms: { ...terms, periodAmountCents: Number(contract.monthly_amount_cents) },
+    })),
+  });
+  const subscription = await response.json().catch(() => ({}));
+  const checkoutUrl = pickCheckoutUrl(subscription, config.sandbox);
+  if (!response.ok || !checkoutUrl) {
+    console.error('[MP Subscription] Falha ao criar assinatura do contrato', contract.id, response.status, subscription?.message || '');
+    return { failed: true, contractId: contract.id };
+  }
+  await client.query('BEGIN');
+  try {
+    await client.query(
+      `UPDATE public.commercial_plan_contracts SET status = 'subscription_pending', subscription_id = $2,
+         subscription_checkout_url = $3, version = version + 1, updated_at = NOW()
+       WHERE id = $1 AND status = 'activation_pending'`,
+      [contract.id, String(subscription.id), checkoutUrl],
+    );
+    await client.query(
+      `INSERT INTO public.subscription_events(subscription_id,event_type,from_status,to_status,provider_resource_id,metadata)
+       VALUES($1,'subscription.created','activation_pending','subscription_pending',$2,$3)`,
+      [contract.id, String(subscription.id), JSON.stringify({ billingCycle: terms.billingCycle, periodAmountCents: Number(contract.monthly_amount_cents), source: 'order' })],
+    );
+    await client.query(
+      `INSERT INTO public.notifications(user_id,title,message,type)
+       VALUES ($1,'Autorize sua assinatura',$2,'payment')`,
+      [contract.user_id, `A ativação foi confirmada. Autorize a cobrança ${terms.billingCycle === 'annual' ? 'anual' : 'mensal'} do ${contract.plan_name} em Meus pedidos para manter o serviço ativo.`],
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  }
+  return { created: true, contractId: contract.id, checkoutUrl };
+}
+
+// Reconciliação: confere no Mercado Pago pedidos/contratos/cobranças parados
+// (webhook perdido, falha transitória) e aplica o mesmo processamento do
+// webhook. Nunca confirma sem pagamento aprovado de valor exato.
+async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes = 5 } = {}) {
+  const config = mercadoPagoConfig();
+  const summary = { ordersChecked: 0, ordersConfirmed: 0, ordersAlerted: 0, subscriptionsCreated: 0, subscriptionsSynced: 0, legacyConfirmed: 0, errors: [] };
+  if (!config.configured) return { ...summary, skipped: 'mp_not_configured' };
+  const baseUrl = process.env.APP_URL?.replace(/\/$/, '') || 'https://nextia.dev.br';
+  const headers = { Authorization: `Bearer ${config.accessToken}` };
+
+  const pendingOrders = await client.query(
+    `SELECT id, status, total_cents, amount_cents, currency FROM public.commercial_orders
+     WHERE status = 'payment_pending' AND provider_reference IS NOT NULL
+       AND created_at < NOW() - ($1 || ' minutes')::interval
+     ORDER BY created_at ASC LIMIT $2`,
+    [String(olderThanMinutes), limit],
+  );
+  for (const order of pendingOrders.rows) {
+    summary.ordersChecked += 1;
+    try {
+      const search = await fetchWithTimeout(
+        `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.id}`)}&sort=date_created&criteria=desc&limit=5`,
+        { headers },
+      );
+      if (!search.ok) { summary.errors.push(`order ${order.id}: MP HTTP ${search.status}`); continue; }
+      const data = await search.json();
+      const payments = Array.isArray(data.results) ? data.results : [];
+      const decision = reconciliationDecision({
+        orderStatus: order.status,
+        payments,
+        totalCents: Number(order.total_cents ?? order.amount_cents),
+        currency: order.currency || 'BRL',
+      });
+      if (decision.action === 'confirm') {
+        const eventId = `reconcile:${decision.payment.id}`;
+        const eventInsert = await client.query(
+          `INSERT INTO public.provider_webhook_events(provider,event_id,event_type,resource_id,payload_hash,payload,status,attempts)
+           VALUES ('mercado_pago',$1,'payment',$2,$3,$4,'processing',1)
+           ON CONFLICT (provider, event_id) DO NOTHING RETURNING id`,
+          [eventId, String(decision.payment.id), createHash('sha256').update(JSON.stringify(decision.payment)).digest('hex'), JSON.stringify(decision.payment)],
+        );
+        if (!eventInsert.rows[0]) continue;
+        try {
+          const outcome = await processOrderPayment(client, {
+            providerData: decision.payment,
+            resourceId: String(decision.payment.id),
+            eventType: 'payment',
+            externalReference: `order:${order.id}`,
+          });
+          await client.query(`UPDATE public.provider_webhook_events SET status='processed',processed_at=NOW() WHERE id=$1`, [eventInsert.rows[0].id]);
+          if (outcome.approved) {
+            summary.ordersConfirmed += 1;
+            const sub = await ensureOrderSubscription(client, { orderId: order.id, baseUrl });
+            if (sub.created) summary.subscriptionsCreated += 1;
+          }
+        } catch (error) {
+          await client.query(`UPDATE public.provider_webhook_events SET status='failed',error_message=$2 WHERE id=$1`, [eventInsert.rows[0].id, String(error.message || error).slice(0, 1000)]).catch(() => undefined);
+          summary.errors.push(`order ${order.id}: ${error.message || error}`);
+        }
+      } else if (decision.action === 'alert') {
+        summary.ordersAlerted += 1;
+        console.error('[MP Reconcile] Pagamento aprovado com valor divergente', order.id, decision.payment?.id);
+      }
+    } catch (error) {
+      summary.errors.push(`order ${order.id}: ${error.message || error}`);
+    }
+  }
+
+  // Contratos de pedidos pagos ainda sem assinatura (falha na criação).
+  const pendingContracts = await client.query(
+    `SELECT c.order_id FROM public.commercial_plan_contracts c
+     JOIN public.commercial_orders o ON o.id = c.order_id
+     WHERE c.status = 'activation_pending' AND c.subscription_id IS NULL AND o.status IN ('paid','active')
+     ORDER BY c.created_at ASC LIMIT $1`,
+    [limit],
+  ).catch(() => ({ rows: [] }));
+  for (const row of pendingContracts.rows) {
+    try {
+      const sub = await ensureOrderSubscription(client, { orderId: row.order_id, baseUrl });
+      if (sub.created) summary.subscriptionsCreated += 1;
+    } catch (error) {
+      summary.errors.push(`contract order ${row.order_id}: ${error.message || error}`);
+    }
+  }
+
+  // Assinaturas aguardando autorização: sincroniza o status real no MP.
+  const pendingSubscriptions = await client.query(
+    `SELECT id, subscription_id FROM public.commercial_plan_contracts
+     WHERE status = 'subscription_pending' AND subscription_id IS NOT NULL
+     ORDER BY updated_at ASC LIMIT $1`,
+    [limit],
+  ).catch(() => ({ rows: [] }));
+  for (const contract of pendingSubscriptions.rows) {
+    try {
+      const lookup = await fetchWithTimeout(`https://api.mercadopago.com/preapproval/${encodeURIComponent(contract.subscription_id)}`, { headers });
+      if (!lookup.ok) continue;
+      const providerData = await lookup.json();
+      if (providerData.status === 'authorized') {
+        await client.query('BEGIN');
+        try {
+          await syncProviderSubscription(client, {
+            contractId: contract.id,
+            resourceId: String(contract.subscription_id),
+            providerEventId: `reconcile:sub:${contract.subscription_id}:${providerData.date_modified || ''}`,
+            providerData,
+          });
+          await client.query('COMMIT');
+          summary.subscriptionsSynced += 1;
+        } catch (error) {
+          await client.query('ROLLBACK');
+          summary.errors.push(`subscription ${contract.id}: ${error.message || error}`);
+        }
+      }
+    } catch (error) {
+      summary.errors.push(`subscription ${contract.id}: ${error.message || error}`);
+    }
+  }
+
+  // Cobranças avulsas (faturas de projeto) paradas sem webhook.
+  const pendingLegacy = await client.query(
+    `SELECT id, amount FROM public.payments
+     WHERE status <> 'pago' AND provider_preference_id IS NOT NULL
+       AND created_at < NOW() - ($1 || ' minutes')::interval
+     ORDER BY created_at ASC LIMIT $2`,
+    [String(olderThanMinutes), limit],
+  ).catch(() => ({ rows: [] }));
+  for (const payment of pendingLegacy.rows) {
+    try {
+      const search = await fetchWithTimeout(
+        `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(payment.id)}&sort=date_created&criteria=desc&limit=5`,
+        { headers },
+      );
+      if (!search.ok) continue;
+      const data = await search.json();
+      const approved = (Array.isArray(data.results) ? data.results : []).find(
+        (item) => item.status === 'approved' && item.currency_id === 'BRL' && Math.abs(Number(item.transaction_amount) - Number(payment.amount)) <= 0.001,
+      );
+      if (!approved) continue;
+      const outcome = await confirmLegacyPayment(client, { providerPayment: approved, resourceId: String(approved.id), ensurePartnerSchema });
+      if (outcome.status === 'success') summary.legacyConfirmed += 1;
+    } catch (error) {
+      summary.errors.push(`legacy payment ${payment.id}: ${error.message || error}`);
+    }
+  }
+
+  return summary;
 }
 
 async function handleCatalogApi(req, res, url) {
@@ -1806,6 +2358,7 @@ async function handleCatalogApi(req, res, url) {
           templateId: body.templateId || draft?.model_id,
           addonCodes: draft ? [] : body.addonCodes || [],
           domain,
+          billingCycle: body.billingCycle,
         });
         let acquisitionFunnel = null;
         if (body.demoProjectKey || body.funnelSessionKey || body.funnelAccessToken) {
@@ -1932,6 +2485,8 @@ async function handleCatalogApi(req, res, url) {
               domain,
               oneTimeTotalCents: selection.oneTimeTotalCents,
               monthlyTotalCents: selection.monthlyTotalCents,
+              billingCycle: selection.billingCycle,
+              recurring: selection.recurring,
               acquisitionFunnel,
             }),
           ],
@@ -1951,6 +2506,8 @@ async function handleCatalogApi(req, res, url) {
           monthlyItems: selection.monthlyItems,
           oneTimeTotalCents: selection.oneTimeTotalCents,
           monthlyTotalCents: selection.monthlyTotalCents,
+          billingCycle: selection.billingCycle,
+          recurring: selection.recurring,
         });
       } catch (err) {
         if (err.statusCode) {
@@ -1977,7 +2534,7 @@ async function handleCatalogApi(req, res, url) {
 
     if ((url.pathname === '/api/catalog/plans' || url.pathname === '/api/admin/catalog/plans') && req.method === 'GET') {
       const result = await client.query(
-        `SELECT id, name, monthly_amount_cents, activation_amount_cents, active, sort_order, updated_at
+        `SELECT id, name, monthly_amount_cents, activation_amount_cents, annual_monthly_amount_cents, active, sort_order, updated_at
          FROM public.commercial_plans ${isAdminRoute ? '' : 'WHERE active = TRUE'} ORDER BY sort_order, name`,
       );
       return json(res, 200, { plans: result.rows });
@@ -2002,7 +2559,7 @@ async function handleCatalogApi(req, res, url) {
 
     if ((url.pathname === '/api/catalog/plans' || url.pathname === '/api/admin/catalog/plans') && req.method === 'GET') {
       const result = await client.query(
-        `SELECT id, name, monthly_amount_cents, activation_amount_cents, active, sort_order, updated_at
+        `SELECT id, name, monthly_amount_cents, activation_amount_cents, annual_monthly_amount_cents, active, sort_order, updated_at
          FROM public.commercial_plans ${isAdminRoute ? '' : 'WHERE active = TRUE'} ORDER BY sort_order, name`,
       );
       return json(res, 200, { plans: result.rows });
@@ -2087,8 +2644,9 @@ async function handleCatalogApi(req, res, url) {
         return json(res, 400, { error: 'Chave de idempotência inválida.', code: 'IDEMPOTENCY_KEY_REQUIRED' });
       }
 
-      const accessToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
-      if (!accessToken) return json(res, 503, { error: 'Mercado Pago não configurado.' });
+      const mpConfig = mercadoPagoConfig();
+      const accessToken = mpConfig.accessToken;
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
 
       const existingOrder = await client.query(
         `SELECT id, checkout_url, status, pricing_quote_id FROM public.commercial_orders
@@ -2143,6 +2701,8 @@ async function handleCatalogApi(req, res, url) {
           monthlyItems: Array.isArray(quoteRecord.monthly_items) ? quoteRecord.monthly_items : [],
           oneTimeTotalCents: Number(quoteRecord.one_time_total_cents),
           monthlyTotalCents: Number(quoteRecord.monthly_total_cents),
+          billingCycle: normalizedSelection.billingCycle === 'annual' ? 'annual' : 'monthly',
+          recurring: normalizedSelection.recurring || null,
         };
         finalAmountCents = selection.oneTimeTotalCents > 0 ? selection.oneTimeTotalCents : selection.monthlyTotalCents;
         if (!Number.isInteger(finalAmountCents) || finalAmountCents <= 0) {
@@ -2254,6 +2814,33 @@ async function handleCatalogApi(req, res, url) {
             `INSERT INTO public.invoice_items(invoice_id,item_code,description,amount_cents,billing_cycle)
              VALUES ($1,$2,$3,$4,$5)`,
             [invoiceId, item.code, item.name, item.amountCents, item.billingCycle],
+          );
+        }
+
+        // Contrato recorrente do pedido: a ativação é cobrada agora; a
+        // assinatura (preapproval) é criada quando o webhook confirmar.
+        const recurringTermsForOrder = selection.recurring && Number(selection.recurring.periodAmountCents) > 0
+          ? selection.recurring
+          : (selection.monthlyTotalCents > 0
+            ? recurringTerms({ billingCycle: selection.billingCycle, monthlyCents: selection.monthlyTotalCents })
+            : null);
+        if (selection.plan?.id && recurringTermsForOrder) {
+          await ensureCustomerSuccessSchema(client);
+          await client.query(
+            `INSERT INTO public.commercial_plan_contracts
+              (user_id, plan_id, plan_name, monthly_amount_cents, activation_amount_cents,
+               status, service_slug, order_id, billing_cycle, currency)
+             VALUES ($1,$2,$3,$4,$5,'activation_pending',$6,$7,$8,'BRL')`,
+            [
+              sessionProfile.id,
+              selection.plan.id,
+              selection.plan.name || selection.plan.id,
+              recurringTermsForOrder.periodAmountCents,
+              selection.oneTimeTotalCents > 0 ? selection.oneTimeTotalCents : recurringTermsForOrder.periodAmountCents,
+              selection.service.slug,
+              orderId,
+              recurringTermsForOrder.billingCycle,
+            ],
           );
         }
 
@@ -2377,8 +2964,8 @@ async function handleCatalogApi(req, res, url) {
           });
 
           const providerData = await providerResponse.json();
-          if (providerResponse.ok && providerData.init_point) {
-            checkoutUrl = providerData.init_point;
+          if (providerResponse.ok && pickCheckoutUrl(providerData, mpConfig.sandbox)) {
+            checkoutUrl = pickCheckoutUrl(providerData, mpConfig.sandbox);
             await client.query(
               `UPDATE public.commercial_orders SET status = 'payment_pending', provider_reference = $2,
                  checkout_url = $3, updated_at = NOW() WHERE id = $1`,
@@ -2399,7 +2986,8 @@ async function handleCatalogApi(req, res, url) {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para consultar seus planos.' });
       const result = await client.query(
         `SELECT id, plan_id, plan_name, monthly_amount_cents, activation_amount_cents, status,
-                activation_checkout_url, subscription_checkout_url, created_at, updated_at, activated_at
+                activation_checkout_url, subscription_checkout_url, created_at, updated_at, activated_at,
+                billing_cycle, order_id, next_billing_at
          FROM public.commercial_plan_contracts WHERE user_id = $1 ORDER BY created_at DESC`,
         [sessionProfile.id],
       );
@@ -2422,8 +3010,9 @@ async function handleCatalogApi(req, res, url) {
       );
       const plan = planResult.rows[0];
       if (!plan) return json(res, 400, { error: 'Plano inválido.' });
-      const accessToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
-      if (!accessToken) return json(res, 503, { error: 'Mercado Pago não configurado.' });
+      const mpConfig = mercadoPagoConfig();
+      const accessToken = mpConfig.accessToken;
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
       const contractId = randomUUID();
       const protocol = String(req.headers['x-forwarded-proto'] || (process.env.NODE_ENV === 'production' ? 'https' : 'http')).split(',')[0].trim();
       const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
@@ -2445,16 +3034,25 @@ async function handleCatalogApi(req, res, url) {
         }),
       });
       const providerData = await providerResponse.json();
-      if (!providerResponse.ok || !providerData.init_point) {
+      if (!providerResponse.ok || !pickCheckoutUrl(providerData, mpConfig.sandbox)) {
         await client.query(`UPDATE public.commercial_plan_contracts SET status = 'failed', updated_at = NOW() WHERE id = $1`, [contractId]);
         return json(res, 502, { error: 'Não foi possível iniciar o pagamento da ativação.' });
       }
       await client.query(
         `UPDATE public.commercial_plan_contracts SET activation_preference_id = $2,
            activation_checkout_url = $3, updated_at = NOW() WHERE id = $1`,
-        [contractId, String(providerData.id), providerData.init_point],
+        [contractId, String(providerData.id), pickCheckoutUrl(providerData, mpConfig.sandbox)],
       );
-      return json(res, 201, { contractId, checkoutUrl: providerData.init_point });
+      return json(res, 201, { contractId, checkoutUrl: pickCheckoutUrl(providerData, mpConfig.sandbox) });
+    }
+
+    if (url.pathname === '/api/admin/commerce/reconcile' && req.method === 'POST') {
+      const body = await readJson(req).catch(() => ({}));
+      const summary = await reconcilePendingPayments(client, {
+        limit: Math.min(Math.max(Number(body.limit) || 20, 1), 100),
+        olderThanMinutes: Math.max(Number(body.olderThanMinutes) || 0, 0),
+      });
+      return json(res, 200, { reconciliation: summary, sandbox: mercadoPagoConfig().sandbox });
     }
 
     if (url.pathname === '/api/admin/commerce/orders' && req.method === 'GET') {
@@ -2490,8 +3088,9 @@ async function handleCatalogApi(req, res, url) {
     }
 
     if (url.pathname === '/api/commerce/webhook' && req.method === 'POST') {
-      const accessToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
-      if (!accessToken) return json(res, 503, { error: 'Mercado Pago não configurado.' });
+      const mpConfig = mercadoPagoConfig();
+      const accessToken = mpConfig.accessToken;
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
       const body = await readJson(req);
       const resourceId = String(body.data?.id || url.searchParams.get('data.id') || '');
       const eventType = String(body.type || url.searchParams.get('type') || '');
@@ -2585,7 +3184,7 @@ async function handleCatalogApi(req, res, url) {
           body: JSON.stringify({ reason: contract.plan_name, external_reference: `contract:${contractId}:subscription`, payer_email: contract.customer_email, back_url: `${baseUrl}/checkout?status=subscription&contract=${contractId}`, notification_url: `${baseUrl}/api/commerce/webhook`, auto_recurring: { frequency: 1, frequency_type: 'months', transaction_amount: contract.monthly_amount_cents / 100, currency_id: 'BRL' } }),
         });
         const subscription = await subscriptionResponse.json();
-        if (!subscriptionResponse.ok || !subscription.init_point) {
+        if (!subscriptionResponse.ok || !pickCheckoutUrl(subscription, mpConfig.sandbox)) {
           await client.query(`UPDATE public.provider_webhook_events SET status='failed',error_message='Falha ao criar assinatura após ativação' WHERE id=$1`, [webhookEventId]);
           throw new Error('Falha ao criar assinatura após ativação.');
         }
@@ -2594,7 +3193,7 @@ async function handleCatalogApi(req, res, url) {
           await client.query(
             `UPDATE public.commercial_plan_contracts SET status = 'subscription_pending', activation_payment_id = $2,
                subscription_id = $3, subscription_checkout_url = $4, version=version+1,updated_at = NOW() WHERE id = $1`,
-            [contractId, resourceId, String(subscription.id), subscription.init_point],
+            [contractId, resourceId, String(subscription.id), pickCheckoutUrl(subscription, mpConfig.sandbox)],
           );
           await client.query(
             `INSERT INTO public.subscription_events(subscription_id,event_type,from_status,to_status,provider_event_id,provider_resource_id,metadata)
@@ -2676,287 +3275,21 @@ async function handleCatalogApi(req, res, url) {
         await client.query(`UPDATE public.provider_webhook_events SET status = 'ignored', processed_at = NOW() WHERE id = $1`, [webhookEventId]);
         return json(res, 200, { status: 'ignored' });
       }
-      const orderId = externalReference.slice(6);
-      const approved = eventType === 'payment' ? providerData.status === 'approved' : providerData.status === 'authorized';
-
-      await client.query('BEGIN');
       try {
-        const orderResult = await client.query('SELECT * FROM public.commercial_orders WHERE id = $1 FOR UPDATE', [orderId]);
-        const order = orderResult.rows[0];
-        if (!order) {
-          await client.query(`UPDATE public.provider_webhook_events SET status = 'ignored', error_message = 'Pedido não encontrado', processed_at = NOW() WHERE id = $1`, [webhookEventId]);
-          await client.query('COMMIT');
-          return json(res, 200, { status: 'ignored' });
-        }
-        if (eventType === 'payment') {
-          const amountCents = Math.round(Number(providerData.transaction_amount) * 100);
-          if (providerData.currency_id !== (order.currency || 'BRL') || amountCents !== Number(order.total_cents ?? order.amount_cents)) {
-            throw httpError(409, 'Valor ou moeda divergente no pedido comercial.', 'PAYMENT_AMOUNT_MISMATCH');
-          }
-        }
-
+        const outcome = await processOrderPayment(client, { providerData, resourceId, eventType, externalReference });
         await client.query(
-          `UPDATE public.commercial_orders SET status = $2, provider_payment_id = $3,
-             paid_at = CASE WHEN $2 IN ('paid','active') THEN COALESCE(paid_at, NOW()) ELSE paid_at END, updated_at = NOW()
-           WHERE id = $1`,
-          [orderId, approved ? 'paid' : 'payment_pending', resourceId],
+          `UPDATE public.provider_webhook_events SET status = $2, processed_at = NOW(), error_message = $3 WHERE id = $1`,
+          [webhookEventId, outcome.status === 'ignored' ? 'ignored' : 'processed', outcome.reason === 'order_not_found' ? 'Pedido não encontrado' : null],
         );
-
-        const invoiceResult = await client.query('SELECT id FROM public.invoices WHERE order_id = $1 ORDER BY created_at LIMIT 1', [orderId]);
-        const invoiceId = invoiceResult.rows[0]?.id || null;
-        let paymentTransactionId = null;
-        if (invoiceId) {
-          await client.query(
-            `UPDATE public.invoices SET status = $2, paid_at = CASE WHEN $2 = 'paid' THEN COALESCE(paid_at, NOW()) ELSE paid_at END, updated_at = NOW()
-             WHERE id = $1`,
-            [invoiceId, approved ? 'paid' : 'pending'],
-          );
-          const paymentTransactionResult = await client.query(
-            `INSERT INTO public.payment_transactions
-              (invoice_id,user_id,provider,provider_transaction_id,amount_cents,currency,status,payment_method,metadata)
-             VALUES ($1,$2,'mercadopago',$3,$4,$5,$6,$7,$8)
-             ON CONFLICT (provider,provider_transaction_id) DO UPDATE SET status = EXCLUDED.status, updated_at = NOW()
-             RETURNING id`,
-            [invoiceId, order.user_id, resourceId, Number(order.total_cents ?? order.amount_cents), order.currency || 'BRL', approved ? 'approved' : 'pending', providerData.payment_method_id || null, JSON.stringify({ providerStatus: providerData.status })],
-          );
-          paymentTransactionId = paymentTransactionResult.rows[0]?.id || null;
+        if (outcome.approved) {
+          const protocol = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+          const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+          const baseUrl = process.env.APP_URL?.replace(/\/$/, '') || `${protocol}://${host}`;
+          await ensureOrderSubscription(client, { orderId: externalReference.slice(6), baseUrl })
+            .catch((subError) => console.error('[MP Subscription] ensureOrderSubscription falhou (reconciliação tentará de novo):', subError.message || subError));
         }
-
-        let engagementId = order.engagement_id;
-        if (approved) {
-          const snapshot = order.store_snapshot || {};
-          const serviceResult = await client.query('SELECT slug,name,category FROM public.commercial_services WHERE slug = $1', [order.item_id]);
-          const service = serviceResult.rows[0] || { slug: order.item_id, name: snapshot.serviceName || order.item_name, category: 'digital' };
-          const policyResult = await client.query(
-            `SELECT * FROM public.service_workflow_policies WHERE service_slug = $1 ORDER BY version DESC LIMIT 1`,
-            [service.slug],
-          );
-          const policy = policyResult.rows[0];
-          if (!policy) throw httpError(409, `Workflow não configurado para ${service.slug}.`, 'WORKFLOW_NOT_CONFIGURED');
-
-          const engagementResult = await client.query(
-            `INSERT INTO public.service_engagements
-              (public_code,user_id,service_slug,service_name_snapshot,service_category,segment_slug,segment_name_snapshot,
-               template_id,template_slug_snapshot,template_name_snapshot,plan_id,plan_name_snapshot,workflow_key,workflow_version,
-               execution_mode,status,source_kind,source_order_id,activation_amount_cents,monthly_amount_cents,currency,activated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'awaiting_onboarding','order',$16,$17,$18,$19,NOW())
-             ON CONFLICT (source_order_id) WHERE source_order_id IS NOT NULL
-             DO UPDATE SET status = 'awaiting_onboarding', activated_at = COALESCE(service_engagements.activated_at,NOW()), updated_at = NOW()
-             RETURNING id`,
-            [
-              `ENG-${randomUUID().slice(0, 8).toUpperCase()}`,
-              order.user_id,
-              service.slug,
-              snapshot.serviceName || service.name,
-              service.category,
-              snapshot.variantSlug || null,
-              snapshot.variantName || null,
-              snapshot.templateId || null,
-              snapshot.templateSlug || null,
-              snapshot.templateName || null,
-              snapshot.planId || null,
-              snapshot.planName || null,
-              policy.workflow_key,
-              policy.version,
-              policy.execution_mode,
-              order.id,
-              Number(order.total_cents ?? order.amount_cents),
-              Number(snapshot.monthlyTotalCents || 0),
-              order.currency || 'BRL',
-            ],
-          );
-          engagementId = engagementResult.rows[0].id;
-          await client.query('UPDATE public.commercial_orders SET engagement_id = $2 WHERE id = $1', [orderId, engagementId]);
-          if (invoiceId) await client.query('UPDATE public.invoices SET engagement_id = $2 WHERE id = $1', [invoiceId, engagementId]);
-
-          if (snapshot.domain?.name) {
-            const fqdn = normalizeDomainName(snapshot.domain.name);
-            const domainMode = snapshot.domain.mode === 'register' ? 'register' : snapshot.domain.mode === 'transfer' ? 'transfer' : 'connect';
-            await client.query(
-              `INSERT INTO public.service_domains(engagement_id,fqdn,mode,registration_fee_cents,status)
-               VALUES ($1,$2,$3,$4,$5)
-               ON CONFLICT (engagement_id) DO UPDATE SET fqdn=EXCLUDED.fqdn,mode=EXCLUDED.mode,registration_fee_cents=EXCLUDED.registration_fee_cents,updated_at=NOW()`,
-              [engagementId, fqdn, domainMode, domainMode === 'register' ? 5000 : 0, domainMode === 'register' ? 'payment_pending' : 'awaiting_dns'],
-            );
-          }
-
-          if (policy.requires_project) {
-            const projectResult = await client.query(
-              `INSERT INTO public.projects
-                (user_id,engagement_id,name,template,segment,status,plan,monthly_fee,activation_fee,estimated_delivery,
-                 requests_remaining,requests_total,source_order_id,service_slug,workflow_key,workflow_version,store_model_id,store_details)
-               VALUES ($1,$2,$3,$4,$5,'aguardando-briefing',$6,$7,$8,NOW()+INTERVAL '14 days',5,5,$9,$10,$11,$12,$13,$14)
-               ON CONFLICT (source_order_id) WHERE source_order_id IS NOT NULL DO UPDATE SET engagement_id = EXCLUDED.engagement_id
-               RETURNING id`,
-              [
-                order.user_id,
-                engagementId,
-                `${snapshot.serviceName || service.name}${snapshot.templateName ? ` — ${snapshot.templateName}` : ''}`,
-                snapshot.templateSlug || '',
-                snapshot.variantName || snapshot.templateName || service.name,
-                snapshot.planName || 'Personalizado',
-                Number(snapshot.monthlyTotalCents || 0) / 100,
-                Number(order.total_cents ?? order.amount_cents) / 100,
-                order.id,
-                service.slug,
-                policy.workflow_key,
-                policy.version,
-                service.slug === 'lojas-virtuais' ? snapshot.templateId || null : null,
-                JSON.stringify(snapshot),
-              ],
-            );
-            if (projectResult.rows[0]) {
-              const milestones = WORKFLOW_MILESTONES[policy.workflow_key] || [];
-              for (const [title, description, position, days] of milestones) {
-                await client.query(
-                  `INSERT INTO public.milestones(project_id,title,description,position,estimated_at)
-                   VALUES ($1,$2,$3,$4,NOW()+($5 || ' days')::interval)`,
-                  [projectResult.rows[0].id, title, description, position, days],
-                );
-              }
-            }
-          }
-
-          if (order.crm_proposal_id) {
-            const proposalResult = await client.query(
-              `SELECT p.id, p.opportunity_id, o.stage_id, o.pipeline_id, o.lead_id
-               FROM public.crm_proposals p JOIN public.crm_opportunities o ON o.id=p.opportunity_id
-               WHERE p.id=$1 FOR UPDATE OF p, o`,
-              [order.crm_proposal_id],
-            );
-            const proposal = proposalResult.rows[0];
-            if (proposal) {
-              const wonStage = await client.query(
-                `SELECT id FROM public.crm_pipeline_stages
-                 WHERE pipeline_id=$1 AND is_won=TRUE AND is_active=TRUE ORDER BY position LIMIT 1`,
-                [proposal.pipeline_id],
-              );
-              const wonStageId = wonStage.rows[0]?.id;
-              await client.query(
-                `UPDATE public.crm_proposals SET status='accepted', accepted_at=COALESCE(accepted_at,NOW()), updated_at=NOW() WHERE id=$1`,
-                [proposal.id],
-              );
-              await client.query(
-                `INSERT INTO public.crm_proposal_history(proposal_id,action,metadata)
-                 VALUES ($1,'payment_confirmed',$2)`,
-                [proposal.id, JSON.stringify({ orderId, providerPaymentId: resourceId })],
-              );
-              if (wonStageId && proposal.stage_id !== wonStageId) {
-                await client.query(
-                  `UPDATE public.crm_opportunities SET stage_id=$2,status='won',probability=100,won_at=COALESCE(won_at,NOW()),
-                     lost_at=NULL,lost_reason_id=NULL,lost_notes=NULL,stage_entered_at=NOW(),version=version+1,updated_at=NOW() WHERE id=$1`,
-                  [proposal.opportunity_id, wonStageId],
-                );
-                await client.query(
-                  `INSERT INTO public.crm_opportunity_stage_history(opportunity_id,from_stage_id,to_stage_id,metadata)
-                   VALUES ($1,$2,$3,$4)`,
-                  [proposal.opportunity_id, proposal.stage_id, wonStageId, JSON.stringify({ source: 'payment', orderId })],
-                );
-              }
-              if (proposal.lead_id) {
-                await client.query(
-                  `UPDATE public.crm_leads SET status='won',converted_at=COALESCE(converted_at,NOW()),updated_at=NOW() WHERE id=$1`,
-                  [proposal.lead_id],
-                );
-              }
-            }
-          }
-
-          await client.query(
-            `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
-             VALUES ('engagement',$1,'engagement.activated',$2,$3)
-             ON CONFLICT (idempotency_key) DO NOTHING`,
-            [engagementId, JSON.stringify({ engagementId, orderId, serviceSlug: service.slug }), `engagement-activated:${engagementId}`],
-          );
-          if (paymentTransactionId) {
-            await client.query(
-              `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
-               VALUES ('payment_transaction',$1,'payment.confirmed',$2,$3)
-               ON CONFLICT (idempotency_key) DO NOTHING`,
-              [paymentTransactionId, JSON.stringify({ transactionId: paymentTransactionId, invoiceId, orderId, engagementId, serviceSlug: service.slug }), `payment.confirmed:${paymentTransactionId}`],
-            );
-          }
-          if (order.crm_proposal_id) {
-            await client.query(
-              `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
-               VALUES ('crm_proposal',$1,'deal.won',$2,$3)
-               ON CONFLICT (idempotency_key) DO NOTHING`,
-              [order.crm_proposal_id, JSON.stringify({ orderId, transactionId: paymentTransactionId, source: 'payment' }), `deal.won:proposal:${order.crm_proposal_id}`],
-            );
-          }
-          await client.query(
-            `INSERT INTO public.notifications(user_id,title,message,type)
-             VALUES ($1,'Serviço contratado',$2,'project')`,
-            [order.user_id, `${snapshot.serviceName || service.name} foi confirmado. Complete o onboarding no painel.`],
-          );
-          if (snapshot.acquisitionFunnel?.sessionId) {
-            const activatedSite = await client.query(
-              `UPDATE public.site_instances si SET lifecycle_status='active',selected_plan_id=$2,engagement_id=$3,
-                 demo_expires_at=NULL,published_at=COALESCE(published_at,NOW()),suspended_at=NULL,updated_at=NOW()
-               FROM public.acquisition_preview_projects p
-               WHERE si.acquisition_preview_id=p.id AND p.session_id=$1
-               RETURNING si.id`,
-              [snapshot.acquisitionFunnel.sessionId, snapshot.planId || null, engagementId],
-            );
-            const activatedSiteId = activatedSite.rows[0]?.id || null;
-            if (activatedSiteId) {
-              await client.query(
-                `UPDATE public.site_modules SET enabled=FALSE,source='plan',updated_at=NOW()
-                 WHERE site_id=$1 AND source IN ('plan','demo')`,
-                [activatedSiteId],
-              );
-              await client.query(
-                `INSERT INTO public.site_modules(site_id,module_code,enabled,source)
-                 SELECT $1,module_code,TRUE,'plan' FROM public.plan_module_entitlements
-                 WHERE plan_id=$2 AND enabled=TRUE
-                 ON CONFLICT(site_id,module_code) DO UPDATE SET enabled=TRUE,source='plan',updated_at=NOW()`,
-                [activatedSiteId, snapshot.planId || null],
-              );
-              await client.query(
-                `UPDATE public.site_addons SET status='active',updated_at=NOW() WHERE site_id=$1`,
-                [activatedSiteId],
-              );
-              await client.query(
-                `UPDATE public.acquisition_preview_projects SET demo_status='published',engagement_id=$2,updated_at=NOW()
-                 WHERE session_id=$1`,
-                [snapshot.acquisitionFunnel.sessionId, engagementId],
-              );
-              await client.query(
-                `INSERT INTO public.audit_log(actor_user_id,action,entity_type,entity_id,metadata)
-                 VALUES($1,'site.activated','site_instance',$2,$3)`,
-                [order.user_id, activatedSiteId, JSON.stringify({ orderId, engagementId, planId: snapshot.planId || null })],
-              );
-            }
-            await client.query(
-              `INSERT INTO public.acquisition_provisioning_jobs(session_id,order_id,status,attempts,result,completed_at)
-               VALUES($1,$2,'completed',1,$3,NOW())
-               ON CONFLICT(session_id) DO UPDATE SET status='completed',attempts=acquisition_provisioning_jobs.attempts+1,
-                 result=EXCLUDED.result,last_error=NULL,completed_at=COALESCE(acquisition_provisioning_jobs.completed_at,NOW()),updated_at=NOW()`,
-              [snapshot.acquisitionFunnel.sessionId, order.id, JSON.stringify({ engagementId, providerPaymentId: resourceId, siteId: activatedSiteId })],
-            );
-            await client.query(
-              `UPDATE public.acquisition_funnel_sessions SET status='converted',current_step='complete',last_activity_at=NOW(),updated_at=NOW()
-               WHERE id=$1 AND order_id=$2`,
-              [snapshot.acquisitionFunnel.sessionId, order.id],
-            );
-            await client.query(
-              `INSERT INTO public.acquisition_funnel_events(session_id,campaign_id,variant_id,event_name,event_key,properties)
-               SELECT id,campaign_id,variant_id,'purchase_completed','payment:'||$2,jsonb_build_object('orderId',$3::text,'amountCents',$4::int)
-               FROM public.acquisition_funnel_sessions WHERE id=$1
-               ON CONFLICT(session_id,event_key) WHERE event_key IS NOT NULL DO NOTHING`,
-              [snapshot.acquisitionFunnel.sessionId, resourceId, order.id, Number(order.total_cents ?? order.amount_cents)],
-            );
-          }
-        }
-
-        await client.query(
-          `UPDATE public.provider_webhook_events SET status = 'processed', processed_at = NOW(), error_message = NULL WHERE id = $1`,
-          [webhookEventId],
-        );
-        await client.query('COMMIT');
-        return json(res, 200, { status: approved ? 'confirmed' : 'pending', engagementId });
+        return json(res, 200, { status: outcome.status === 'already_processed' ? 'already_processed' : outcome.status, engagementId: outcome.engagementId || null });
       } catch (err) {
-        await client.query('ROLLBACK');
         await client.query(
           `UPDATE public.provider_webhook_events SET status = 'failed', error_message = $2 WHERE id = $1`,
           [webhookEventId, String(err.message || err).slice(0, 1000)],
@@ -6531,6 +6864,25 @@ createServer(async (req, res) => {
       process.once('SIGTERM', stopWorker);
       process.once('SIGINT', stopWorker);
       console.log('[Automation] Worker PostgreSQL iniciado.');
+    }
+    const reconcileMinutes = Number(process.env.MERCADO_PAGO_RECONCILE_MINUTES ?? 15);
+    if (reconcileMinutes > 0 && mercadoPagoConfig().configured) {
+      const reconcileTimer = setInterval(async () => {
+        const client = dbClient();
+        try {
+          await client.connect();
+          const summary = await reconcilePendingPayments(client, { limit: 20, olderThanMinutes: 5 });
+          if (summary.ordersConfirmed || summary.subscriptionsCreated || summary.subscriptionsSynced || summary.legacyConfirmed || summary.errors.length) {
+            console.log('[MP Reconcile]', summary);
+          }
+        } catch (err) {
+          console.error('[MP Reconcile Warning]', err.message || err);
+        } finally {
+          await client.end().catch(() => undefined);
+        }
+      }, reconcileMinutes * 60 * 1000);
+      reconcileTimer.unref();
+      console.log(`[MP Reconcile] Reconciliação automática a cada ${reconcileMinutes} min${mercadoPagoConfig().sandbox ? ' (sandbox)' : ''}.`);
     }
     (async () => {
       try {

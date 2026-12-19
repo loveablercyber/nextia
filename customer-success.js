@@ -34,8 +34,10 @@ export function normalizeCancellationReason(reason, note) {
 
 export function calculateMrrCents(subscriptions) {
   return subscriptions
-    .filter((item) => item.status === 'active' && item.billing_cycle === 'monthly' && item.currency === 'BRL')
-    .reduce((total, item) => total + Math.max(0, Number(item.monthly_amount_cents) || 0), 0);
+    .filter((item) => item.status === 'active' && item.currency === 'BRL')
+    .reduce((total, item) => total + (item.billing_cycle === 'annual'
+      ? Math.round(Math.max(0, Number(item.monthly_amount_cents) || 0) / 12)
+      : Math.max(0, Number(item.monthly_amount_cents) || 0)), 0);
 }
 
 export function deriveCustomerState({ activeSubscriptions = 0, activeServices = 0, historicalServices = 0 }) {
@@ -206,7 +208,7 @@ async function clientOverview(client, customerId, page, limit) {
 
 async function adminOverview(client, page, limit) {
   const offset = (page - 1) * limit;
-  const summary = await client.query(`SELECT COUNT(*) FILTER(WHERE status='active')::int active,COUNT(*) FILTER(WHERE status='past_due')::int past_due,COUNT(*) FILTER(WHERE status='cancelled')::int cancelled,COALESCE(SUM(monthly_amount_cents) FILTER(WHERE status='active' AND billing_cycle='monthly' AND currency='BRL'),0)::bigint mrr_cents FROM public.commercial_plan_contracts`);
+  const summary = await client.query(`SELECT COUNT(*) FILTER(WHERE status='active')::int active,COUNT(*) FILTER(WHERE status='past_due')::int past_due,COUNT(*) FILTER(WHERE status='cancelled')::int cancelled,COALESCE(SUM(CASE WHEN billing_cycle='annual' THEN ROUND(monthly_amount_cents/12.0) ELSE monthly_amount_cents END) FILTER(WHERE status='active' AND currency='BRL'),0)::bigint mrr_cents FROM public.commercial_plan_contracts`);
   const contracts = await client.query(`SELECT c.*,p.name customer_name,p.email customer_email FROM public.commercial_plan_contracts c JOIN public.profiles p ON p.id=c.user_id ORDER BY c.updated_at DESC LIMIT $1 OFFSET $2`, [limit, offset]);
   const risks = await client.query(`SELECT r.*,p.name customer_name,p.email customer_email,c.plan_name FROM public.retention_signals r JOIN public.profiles p ON p.id=r.customer_id LEFT JOIN public.commercial_plan_contracts c ON c.id=r.subscription_id WHERE r.status IN ('open','acknowledged') ORDER BY CASE r.severity WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,r.detected_at DESC LIMIT $1`, [limit]);
   const suggestions = await client.query(`SELECT s.*,p.name customer_name,p.email customer_email,cs.name current_service_name,ss.name suggested_service_name FROM public.expansion_suggestions s JOIN public.profiles p ON p.id=s.customer_id LEFT JOIN public.commercial_services cs ON cs.slug=s.current_service_slug JOIN public.commercial_services ss ON ss.slug=s.suggested_service_slug ORDER BY s.created_at DESC LIMIT $1`, [limit]);

@@ -3,6 +3,7 @@ import { createSlidingWindowLimiter, fetchWithTimeout, requestIp } from './opera
 import { ensureCrmSchema } from './crm-api.js';
 import { hasPermission } from './permissions.js';
 import { forwardSupportTicketToWhatsApp } from './whatsapp-management-api.js';
+import { mercadoPagoConfig, pickCheckoutUrl } from './mp-payments.js';
 import {
   ensureProjectOperationsSchema,
   fileChecksum,
@@ -551,6 +552,89 @@ async function notifyPublicFormTicket(req, client, dependencies, ticket) {
   return { trackingLink, autoReplyStatus: autoReply.status };
 }
 
+// Confirma uma cobrança avulsa (fatura de projeto) a partir do pagamento já
+// consultado no Mercado Pago. Usado pelo webhook e pela reconciliação.
+export async function confirmLegacyPayment(client, { providerPayment, resourceId, ensurePartnerSchema }) {
+  const paymentId = String(providerPayment.external_reference || '');
+await ensurePartnerSchema(client);
+
+await client.query('BEGIN');
+try {
+  const paymentResult = await client.query(
+    `SELECT pay.*, p.user_id, p.plan, pr.name AS client_name
+     FROM public.payments pay
+     JOIN public.projects p ON p.id = pay.project_id
+     JOIN public.profiles pr ON pr.id = p.user_id
+     WHERE pay.id = $1 FOR UPDATE`,
+    [paymentId],
+  );
+  const payment = paymentResult.rows[0];
+  if (!payment) {
+    await client.query('ROLLBACK');
+    return { status: 'not_found' };
+  }
+  const receivedAmount = Number(providerPayment.transaction_amount);
+  if (providerPayment.currency_id !== 'BRL' || Math.abs(receivedAmount - Number(payment.amount)) > 0.001) {
+    throw new Error(`Pagamento divergente: moeda=${providerPayment.currency_id}, valor=${receivedAmount}`);
+  }
+  if (payment.status === 'pago') {
+    await client.query('COMMIT');
+    return { status: 'already_paid', paymentId };
+  }
+
+  await client.query(
+    `UPDATE public.payments
+     SET status = 'pago', paid_at = NOW(), provider_payment_id = $2
+     WHERE id = $1`,
+    [paymentId, String(resourceId)],
+  );
+  const commissionResult = await client.query(
+    `INSERT INTO public.partner_commissions
+       (partner_id, referral_id, payment_id, client_name, plan, monthly_fee,
+        commission_value, status, period)
+     SELECT referral.partner_id, referral.id, $1, $2, $3, $4,
+            ROUND(($4::numeric * referral.commission_rate), 2), 'confirmado', TO_CHAR(NOW(), 'YYYY-MM')
+     FROM public.partner_referrals referral
+     WHERE referral.referred_user_id = $5
+     ON CONFLICT (payment_id) DO NOTHING
+     RETURNING referral_id`,
+    [payment.id, payment.client_name, payment.plan, Number(payment.amount), payment.user_id],
+  );
+  if (commissionResult.rows[0]) {
+    await client.query(
+      `UPDATE public.partner_referrals
+       SET status = 'ativo', plan = $2, monthly_fee = $3,
+           commission_generated = commission_generated + ROUND(($3::numeric * commission_rate), 2),
+           start_date = COALESCE(start_date, NOW()), last_payment_date = NOW()
+       WHERE id = $1`,
+      [commissionResult.rows[0].referral_id, payment.plan, Number(payment.amount)],
+    );
+  }
+  await client.query(
+    `INSERT INTO public.notifications(user_id, title, message, type)
+     VALUES ($1, 'Pagamento confirmado', $2, 'payment')`,
+    [payment.user_id, `A fatura "${payment.description}" foi processada com sucesso.`],
+  );
+  await client.query(
+    `INSERT INTO public.notifications(user_id, title, message, type)
+     SELECT id, 'Pagamento recebido', $1, 'payment' FROM public.profiles WHERE role = 'admin'`,
+    [`${payment.client_name || 'Cliente'} pagou a fatura "${payment.description}".`],
+  );
+  await client.query(
+    `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
+     VALUES ('payment',$1,'payment.confirmed',$2,$3)
+     ON CONFLICT (idempotency_key) DO NOTHING`,
+    [payment.id, JSON.stringify({ paymentId: payment.id, userId: payment.user_id, providerPaymentId: String(resourceId) }), `payment.confirmed:${payment.id}`],
+  );
+  await client.query('COMMIT');
+  console.log(`[PAYMENTS] Payment ${paymentId} confirmed by Mercado Pago transaction ${resourceId}`);
+  return { status: 'success', paymentId };
+} catch (error) {
+  await client.query('ROLLBACK');
+  throw error;
+}
+}
+
 export async function handleAppApi(req, res, url, dependencies) {
   const { dbClient, ensurePartnerSchema, ensureSupportSchema, getSessionProfile, json, readJson, verifyMercadoPagoSignature, requireVerifiedEmail } = dependencies;
   const client = dbClient();
@@ -713,8 +797,9 @@ export async function handleAppApi(req, res, url, dependencies) {
         return json(res, 401, { error: 'Assinatura inválida.' });
       }
 
-      const accessToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
-      if (!accessToken) return json(res, 503, { error: 'Mercado Pago não configurado.' });
+      const mpConfig = mercadoPagoConfig();
+      const accessToken = mpConfig.accessToken;
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
       const paymentResponse = await fetchWithTimeout(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
@@ -729,83 +814,10 @@ export async function handleAppApi(req, res, url, dependencies) {
         return json(res, 200, { status: 'not_approved', providerStatus: providerPayment.status || 'unknown' });
       }
 
-      await ensurePartnerSchema(client);
-
-      await client.query('BEGIN');
-      try {
-        const paymentResult = await client.query(
-          `SELECT pay.*, p.user_id, p.plan, pr.name AS client_name
-           FROM public.payments pay
-           JOIN public.projects p ON p.id = pay.project_id
-           JOIN public.profiles pr ON pr.id = p.user_id
-           WHERE pay.id = $1 FOR UPDATE`,
-          [paymentId],
-        );
-        const payment = paymentResult.rows[0];
-        if (!payment) {
-          await client.query('ROLLBACK');
-          return json(res, 404, { error: 'Cobrança não encontrada.' });
-        }
-        const receivedAmount = Number(providerPayment.transaction_amount);
-        if (providerPayment.currency_id !== 'BRL' || Math.abs(receivedAmount - Number(payment.amount)) > 0.001) {
-          throw new Error(`Pagamento divergente: moeda=${providerPayment.currency_id}, valor=${receivedAmount}`);
-        }
-        if (payment.status === 'pago') {
-          await client.query('COMMIT');
-          return json(res, 200, { status: 'already_paid' });
-        }
-
-        await client.query(
-          `UPDATE public.payments
-           SET status = 'pago', paid_at = NOW(), provider_payment_id = $2
-           WHERE id = $1`,
-          [paymentId, String(resourceId)],
-        );
-        const commissionResult = await client.query(
-          `INSERT INTO public.partner_commissions
-             (partner_id, referral_id, payment_id, client_name, plan, monthly_fee,
-              commission_value, status, period)
-           SELECT referral.partner_id, referral.id, $1, $2, $3, $4,
-                  ROUND(($4::numeric * referral.commission_rate), 2), 'confirmado', TO_CHAR(NOW(), 'YYYY-MM')
-           FROM public.partner_referrals referral
-           WHERE referral.referred_user_id = $5
-           ON CONFLICT (payment_id) DO NOTHING
-           RETURNING referral_id`,
-          [payment.id, payment.client_name, payment.plan, Number(payment.amount), payment.user_id],
-        );
-        if (commissionResult.rows[0]) {
-          await client.query(
-            `UPDATE public.partner_referrals
-             SET status = 'ativo', plan = $2, monthly_fee = $3,
-                 commission_generated = commission_generated + ROUND(($3::numeric * commission_rate), 2),
-                 start_date = COALESCE(start_date, NOW()), last_payment_date = NOW()
-             WHERE id = $1`,
-            [commissionResult.rows[0].referral_id, payment.plan, Number(payment.amount)],
-          );
-        }
-        await client.query(
-          `INSERT INTO public.notifications(user_id, title, message, type)
-           VALUES ($1, 'Pagamento confirmado', $2, 'payment')`,
-          [payment.user_id, `A fatura "${payment.description}" foi processada com sucesso.`],
-        );
-        await client.query(
-          `INSERT INTO public.notifications(user_id, title, message, type)
-           SELECT id, 'Pagamento recebido', $1, 'payment' FROM public.profiles WHERE role = 'admin'`,
-          [`${payment.client_name || 'Cliente'} pagou a fatura "${payment.description}".`],
-        );
-        await client.query(
-          `INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload,idempotency_key)
-           VALUES ('payment',$1,'payment.confirmed',$2,$3)
-           ON CONFLICT (idempotency_key) DO NOTHING`,
-          [payment.id, JSON.stringify({ paymentId: payment.id, userId: payment.user_id, providerPaymentId: String(resourceId) }), `payment.confirmed:${payment.id}`],
-        );
-        await client.query('COMMIT');
-        console.log(`[PAYMENTS] Payment ${paymentId} confirmed by Mercado Pago transaction ${resourceId}`);
-        return json(res, 200, { status: 'success', paymentId });
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      }
+      const outcome = await confirmLegacyPayment(client, { providerPayment, resourceId: String(resourceId), ensurePartnerSchema });
+      if (outcome.status === 'not_found') return json(res, 404, { error: 'Cobrança não encontrada.' });
+      if (outcome.status === 'already_paid') return json(res, 200, { status: 'already_paid' });
+      return json(res, 200, { status: 'success', paymentId: outcome.paymentId });
     }
 
     const session = await getSessionProfile(req, client);
@@ -952,8 +964,9 @@ export async function handleAppApi(req, res, url, dependencies) {
       if (!payment) return json(res, 404, { error: 'Fatura não encontrada.' });
       if (payment.status === 'pago') return json(res, 409, { error: 'Esta fatura já foi paga.' });
 
-      const accessToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
-      if (!accessToken) return json(res, 503, { error: 'Mercado Pago não configurado.' });
+      const mpConfig = mercadoPagoConfig();
+      const accessToken = mpConfig.accessToken;
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
       const protocol = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
       const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
       if (!host) return json(res, 500, { error: 'Host da aplicação não identificado.' });
@@ -985,7 +998,7 @@ export async function handleAppApi(req, res, url, dependencies) {
         }),
       });
       const preference = await preferenceResponse.json();
-      if (!preferenceResponse.ok || !preference.init_point) {
+      if (!preferenceResponse.ok || !pickCheckoutUrl(preference, mpConfig.sandbox)) {
         console.error('[PAYMENTS] Preference creation failed', preferenceResponse.status, preference);
         return json(res, 502, { error: 'Não foi possível iniciar o checkout.' });
       }
@@ -993,7 +1006,7 @@ export async function handleAppApi(req, res, url, dependencies) {
         'UPDATE public.payments SET provider_preference_id = $2 WHERE id = $1',
         [payment.id, preference.id || null],
       );
-      return json(res, 200, { initPoint: preference.init_point });
+      return json(res, 200, { initPoint: pickCheckoutUrl(preference, mpConfig.sandbox) });
     }
 
     if (url.pathname === '/api/app/project/briefing' && req.method === 'POST') {
