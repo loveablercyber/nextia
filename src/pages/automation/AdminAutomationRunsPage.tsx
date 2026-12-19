@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RotateCcw } from 'lucide-react';
+import { RotateCcw, Trash2 } from 'lucide-react';
 import { automationApi, formatDate } from './api';
 
 type Run = { id:string; automation_name:string; event_type:string; status:string; attempt:number; created_at:string; error_message?:string };
@@ -45,6 +45,7 @@ export default function AdminAutomationRunsPage() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [dead, setDead] = useState<Dead[]>([]);
   const [error, setError] = useState('');
+  const [busyEventId, setBusyEventId] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -62,14 +63,34 @@ export default function AdminAutomationRunsPage() {
   useEffect(() => { void load(); }, [load]);
 
   const retry = async (path: string) => {
-    await automationApi(path, { method: 'POST' });
-    await load();
+    try {
+      setError('');
+      await automationApi(path, { method: 'POST' });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao reprocessar.');
+    }
+  };
+
+  const discard = async (event: Dead) => {
+    if (!confirm(`Descartar o evento "${event.event_type}" sem reprocessar? Ele sai da dead-letter e não será executado.`)) return;
+    try {
+      setError('');
+      setBusyEventId(event.id);
+      await automationApi(`/api/admin/automation-dead-letter/${event.id}/discard`, { method: 'POST' });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha ao descartar o evento.');
+    } finally {
+      setBusyEventId('');
+    }
   };
 
   const retryButton = (path: string, label: string) => (
     <button
       type="button"
       aria-label={label}
+      title={label}
       onClick={() => void retry(path)}
       className="rounded-lg border border-slate-300 p-2 text-slate-700 transition hover:bg-slate-100"
     >
@@ -77,11 +98,28 @@ export default function AdminAutomationRunsPage() {
     </button>
   );
 
+  const deadActions = (event: Dead) => (
+    <div className="flex items-center gap-2">
+      {retryButton(`/api/admin/automation-dead-letter/${event.id}/retry`, 'Reprocessar evento')}
+      <button
+        type="button"
+        aria-label="Descartar evento"
+        title="Descartar evento sem reprocessar"
+        disabled={busyEventId === event.id}
+        onClick={() => void discard(event)}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 px-2.5 py-2 text-xs font-bold text-red-700 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <Trash2 className="h-4 w-4" />
+        Descartar
+      </button>
+    </div>
+  );
+
   return (
     <div className="space-y-6 text-slate-950">
       <header>
         <h2 className="text-2xl font-black">Execuções e dead-letter</h2>
-        <p className="text-slate-600">Histórico operacional, erros correlacionados e reprocessamento manual.</p>
+        <p className="text-slate-600">Histórico operacional, erros correlacionados, reprocessamento manual e descarte de eventos mortos.</p>
       </header>
       {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">{error}</p>}
       <Table
@@ -94,7 +132,7 @@ export default function AdminAutomationRunsPage() {
         title={`Dead-letter (${dead.length})`}
         columns={['Evento', 'Tentativas', 'Data', 'Último erro']}
         rows={dead.map((event) => [event.event_type, `${event.attempts} tentativas`, formatDate(event.dead_lettered_at), event.last_error || ''])}
-        actions={dead.map((event) => retryButton(`/api/admin/automation-dead-letter/${event.id}/retry`, 'Reprocessar evento'))}
+        actions={dead.map((event) => deadActions(event))}
       />
     </div>
   );

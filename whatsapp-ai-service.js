@@ -26,9 +26,25 @@ async function contextForMessage(client,messageId){
   return result.rows[0]||null;
 }
 
+// Orçamento de caracteres por seção do contexto. Sem tetos, a base de
+// conhecimento (100 artigos), o conteúdo do site (30 × 6.000) e os catálogos
+// somavam centenas de milhares de caracteres e o provider de IA respondia
+// 413. Os tetos abaixo mantêm o essencial (prioridade primeiro) e o
+// AIService ainda aplica um limite total com nova tentativa reduzida.
+function budgetRows(rows,maxChars,mapRow){
+  const kept=[];let used=0;
+  for(const row of rows||[]){
+    const mapped=mapRow(row);const size=JSON.stringify(mapped).length;
+    if(kept.length&&used+size>maxChars)break;
+    kept.push(mapped);used+=size;
+  }
+  return kept;
+}
+
 async function buildContext(client,row){
+  const historyLimit=Math.max(1,Math.min(20,Number(row.context_limit)||12));
   const [history,knowledge,services,plans,bioPlans,addons,templates,siteContent,lead,support]=await Promise.all([
-    client.query(`SELECT direction,sender_type,body,created_at FROM public.whatsapp_messages WHERE conversation_id=$1 AND body IS NOT NULL ORDER BY created_at DESC LIMIT $2`,[row.conversation_id,Math.max(1,Number(row.context_limit)||12)]),
+    client.query(`SELECT direction,sender_type,LEFT(body,1000) body,created_at FROM public.whatsapp_messages WHERE conversation_id=$1 AND body IS NOT NULL ORDER BY created_at DESC LIMIT $2`,[row.conversation_id,historyLimit]),
     client.query(`SELECT title,category,question_variations,short_answer,full_answer,recommended_followups,related_service_slugs,requires_human_handoff
       FROM public.whatsapp_knowledge_articles WHERE status='active' AND (instance_id=$1 OR (instance_id IS NULL AND organization_id IS NOT DISTINCT FROM $2)) ORDER BY priority,title LIMIT 100`,[row.instance_id,row.organization_id]),
     client.query(`SELECT slug,name,category,price_cents,price_label,recurring,('/'||slug) AS path FROM public.commercial_services WHERE active=TRUE ORDER BY sort_order,name LIMIT 100`),
@@ -36,15 +52,29 @@ async function buildContext(client,row){
     client.query(`SELECT id,name,amount_cents AS annual_monthly_price_cents,activation_amount_cents,'/nextia-bio' AS path FROM public.commercial_bio_plans WHERE active=TRUE ORDER BY sort_order,id`),
     client.query(`SELECT code,name,description,amount_cents,billing_cycle,service_slug FROM public.commercial_addons WHERE active=TRUE ORDER BY service_slug,code`),
     client.query(`SELECT id,slug,service_slug,name,category,description,price_cents AS monthly_price_cents,activation_fee_cents,('/modelos/'||slug) AS path FROM public.commercial_store_templates WHERE active=TRUE ORDER BY sort_order,name LIMIT 100`),
-    row.site_content_enabled!==false?client.query(`SELECT title,slug,excerpt,LEFT(content_markdown,6000) content_markdown,related_service_slug,cta_label,cta_path
-      FROM public.content_entries WHERE status='published' ORDER BY published_at DESC LIMIT 30`):Promise.resolve({rows:[]}),
-    row.crm_lead_id&&row.crm_context_enabled!==false?client.query(`SELECT public_code,name,company_name,segment_slug,service_slug,product_slug,plan_slug,status,score,notes FROM public.crm_leads WHERE id=$1`,[row.crm_lead_id]):Promise.resolve({rows:[]}),
+    row.site_content_enabled!==false?client.query(`SELECT title,slug,excerpt,LEFT(content_markdown,1500) content_markdown,related_service_slug,cta_label,cta_path
+      FROM public.content_entries WHERE status='published' ORDER BY published_at DESC LIMIT 10`):Promise.resolve({rows:[]}),
+    row.crm_lead_id&&row.crm_context_enabled!==false?client.query(`SELECT public_code,name,company_name,segment_slug,service_slug,product_slug,plan_slug,status,score,LEFT(notes,500) notes FROM public.crm_leads WHERE id=$1`,[row.crm_lead_id]):Promise.resolve({rows:[]}),
     supportContext(client,row),
   ]);
+  const recentHistory=history.rows.reverse().map(item=>({...item,body:text(item.body,800)}));
+  const boundedKnowledge=budgetRows(knowledge.rows,14000,article=>({
+    title:text(article.title,200),category:text(article.category,80),
+    question_variations:Array.isArray(article.question_variations)?article.question_variations.slice(0,5).map(item=>text(item,200)):article.question_variations,
+    short_answer:text(article.short_answer,300),full_answer:text(article.full_answer,800),
+    recommended_followups:Array.isArray(article.recommended_followups)?article.recommended_followups.slice(0,3).map(item=>text(item,200)):article.recommended_followups,
+    related_service_slugs:article.related_service_slugs,requires_human_handoff:article.requires_human_handoff,
+  })).slice(0,25);
+  const boundedSiteContent=budgetRows(siteContent.rows,6000,entry=>({
+    title:text(entry.title,200),slug:entry.slug,excerpt:text(entry.excerpt,300),content_markdown:text(entry.content_markdown,1200),
+    related_service_slug:entry.related_service_slug,cta_label:text(entry.cta_label,100),cta_path:entry.cta_path,
+  }));
+  const boundedTemplates=budgetRows(templates.rows,6000,template=>({...template,description:text(template.description,200)})).slice(0,40);
+  const boundedAddons=budgetRows(addons.rows,4000,addon=>({...addon,description:text(addon.description,200)})).slice(0,60);
   return sanitizeForLog({
-    channel:'whatsapp',assistant:{name:row.assistant_name,business:row.business_name,personality:row.personality_mode,instructions:row.system_prompt},
-    contact:{name:row.contact_name,company:row.company_name,segment:row.segment_slug},currentMessage:row.body,
-    recentHistory:history.rows.reverse(),knowledge:knowledge.rows,serviceCatalog:services.rows,planCatalog:plans.rows,bioPlanCatalog:bioPlans.rows,serviceAddons:addons.rows,storeTemplates:templates.rows,siteContent:siteContent.rows,crm:lead.rows[0]||null,supportTickets:support,
+    channel:'whatsapp',assistant:{name:row.assistant_name,business:row.business_name,personality:row.personality_mode,instructions:text(row.system_prompt,3000)},
+    contact:{name:row.contact_name,company:row.company_name,segment:row.segment_slug},currentMessage:text(row.body,2000),
+    recentHistory,knowledge:boundedKnowledge,serviceCatalog:services.rows.slice(0,60),planCatalog:plans.rows,bioPlanCatalog:bioPlans.rows,serviceAddons:boundedAddons,storeTemplates:boundedTemplates,siteContent:boundedSiteContent,crm:lead.rows[0]||null,supportTickets:support,
     pricingNote:'Todos os valores monetários estão em centavos (ex.: 5900 = R$ 59,00). Apresente os preços em reais usando vírgula decimal. planCatalog contém os valores do ciclo mensal; bioPlanCatalog contém os valores do ciclo anual do Nextia Bio (annual_monthly_price_cents). Para detalhes, preços e contratação do Nextia Bio, indique o link https://nextia.dev.br/nextia-bio.',
     rules:{doNotInvent:true,oneQuestionAtATime:true,handoffAvailable:row.human_transfer_enabled!==false},
   });
