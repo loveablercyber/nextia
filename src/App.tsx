@@ -16,6 +16,21 @@ import ProtectedRoute from './components/auth/ProtectedRoute';
 import DashboardLayout from './components/dashboard/DashboardLayout';
 import AdminLayout from './components/admin/AdminLayout';
 // Route pages are loaded on demand so public visitors do not download private/admin code.
+// If a chunk fails to load (e.g. right after a deploy swaps hashed assets), reload once instead of leaving a blank page.
+function lazyWithRetry<T extends React.ComponentType<any>>(load: () => Promise<{ default: T }>) {
+  return lazy(async () => {
+    try {
+      return await load();
+    } catch (error) {
+      const key = 'nextia.chunk-reload';
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1');
+        window.location.reload();
+      }
+      throw error;
+    }
+  });
+}
 const TemplatesPage = lazy(() => import('./pages/TemplatesPage'));
 const TemplateDetailPage = lazy(() => import('./pages/TemplateDetailPage'));
 const PortfolioPage = lazy(() => import('./pages/PortfolioPage'));
@@ -33,7 +48,7 @@ const QuotePage = lazy(() => import('./pages/QuotePage'));
 const ContentHubPage = lazy(() => import('./pages/ContentHubPage'));
 const ContentDetailPage = lazy(() => import('./pages/ContentDetailPage'));
 const CheckoutPage = lazy(() => import('./pages/CheckoutPage'));
-const AcquisitionFunnelPage = lazy(() => import('./features/acquisition/AcquisitionFunnelPage'));
+const AcquisitionFunnelPage = lazyWithRetry(() => import('./features/acquisition/AcquisitionFunnelPage'));
 const PublicDemoPage = lazy(() => import('./features/acquisition/PublicDemoPage'));
 const LojaVirtualPage = lazy(() => import('./pages/LojaVirtualPage'));
 const NextiaBioPage = lazy(() => import('./pages/NextiaBioPage'));
@@ -739,7 +754,7 @@ export default function App() {
           <BrowserRouter>
             <ServiceEngagementProvider>
               <ScrollToTop />
-              <Suspense fallback={<div className="flex min-h-screen items-center justify-center text-slate-500">Carregando...</div>}>
+              <Suspense fallback={<div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#f5f8fc] text-slate-600"><span className="h-10 w-10 animate-spin rounded-full border-4 border-blue-200 border-t-[#1677ff]" aria-hidden="true" /><span className="text-base font-bold">Carregando a Nextia…</span></div>}>
                 <AppRoutes />
               </Suspense>
               <VisualAgentMount />

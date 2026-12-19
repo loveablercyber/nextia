@@ -1,19 +1,24 @@
 import { Link } from 'react-router-dom';
 import { CheckCircle2, ChevronRight, Users, TrendingUp, DollarSign, Star, HelpCircle } from 'lucide-react';
+import { useCommercialPlans } from '../../hooks/useCommercialPlans';
+
+const money = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 
 export default function PartnerLandingPage() {
+  const catalogPlans = useCommercialPlans();
+  const commissionRows = catalogPlans.filter((plan) => plan.id !== 'custom');
   return (
     <div className="min-h-screen bg-[#0A0A0F] text-white selection:bg-[#D4A853]/30">
       {/* Header */}
       <header className="fixed top-0 left-0 right-0 z-50 bg-[#0A0A0F]/80 backdrop-blur-md border-b border-white/5">
-        <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-gradient-to-br from-[#D4A853] to-[#A37E35] rounded-lg flex items-center justify-center">
+        <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="w-8 h-8 shrink-0 bg-gradient-to-br from-[#D4A853] to-[#A37E35] rounded-lg flex items-center justify-center">
               <span className="font-bold text-white">N</span>
             </div>
-            <span className="font-bold text-xl tracking-wide">Nextia<span className="text-[#D4A853]">Partner</span></span>
+            <span className="whitespace-nowrap font-bold text-lg tracking-wide sm:text-xl">Nextia <span className="text-[#D4A853]">Partner</span></span>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex shrink-0 items-center gap-4">
             <Link to="/login" className="text-gray-300 hover:text-white font-medium transition-colors">
               Entrar
             </Link>
@@ -104,21 +109,13 @@ export default function PartnerLandingPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                <tr className="hover:bg-white/5 transition-colors">
-                  <td className="p-6 font-medium">Plano Start</td>
-                  <td className="p-6 text-center text-gray-400">R$ 59,90</td>
-                  <td className="p-6 text-right font-bold text-[#D4A853]">R$ 14,97</td>
-                </tr>
-                <tr className="hover:bg-white/5 transition-colors">
-                  <td className="p-6 font-medium">Plano Pro</td>
-                  <td className="p-6 text-center text-gray-400">R$ 99,90</td>
-                  <td className="p-6 text-right font-bold text-[#D4A853]">R$ 24,97</td>
-                </tr>
-                <tr className="hover:bg-white/5 transition-colors">
-                  <td className="p-6 font-medium">Plano Business</td>
-                  <td className="p-6 text-center text-gray-400">R$ 199,90</td>
-                  <td className="p-6 text-right font-bold text-[#D4A853]">R$ 49,97</td>
-                </tr>
+                {commissionRows.map((plan) => (
+                  <tr key={plan.id} className="hover:bg-white/5 transition-colors">
+                    <td className="p-6 font-medium">{plan.name}</td>
+                    <td className="p-6 text-center text-gray-400">{money.format(plan.price)}</td>
+                    <td className="p-6 text-right font-bold text-[#D4A853]">{money.format(plan.price * 0.25)}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

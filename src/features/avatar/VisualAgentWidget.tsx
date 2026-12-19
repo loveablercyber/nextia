@@ -1,5 +1,5 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent, PointerEvent as ReactPointerEvent } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { Bot, ChevronDown, EyeOff, MessageCircle, Send, ThumbsDown, ThumbsUp, Volume2, VolumeX, X } from 'lucide-react';
 import { avatarEventBus } from './eventBus';
 import { getAvatarModel, isAuthorizedModelId } from './registry';
@@ -7,6 +7,14 @@ import { avatarStateController } from './stateController';
 import type { AvatarModelId, AvatarState } from './types';
 
 const Live2DCanvas = lazy(() => import('./Live2DCanvas').then((module) => ({ default: module.Live2DCanvas })));
+
+// Keeps a Live2D/WebGL failure inside the widget instead of taking down the whole page.
+class Live2DBoundary extends Component<{ onError: () => void; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { this.props.onError(); }
+  render() { return this.state.failed ? null : this.props.children; }
+}
 
 interface PublicConfig {
   enabled: boolean; live2dEnabled: boolean; aiEnabled: boolean; voiceEnabled: boolean;
@@ -126,7 +134,7 @@ export default function VisualAgentWidget() {
         {isMobile && !open && <button type="button" onClick={() => { setOpen(true); void track('avatar.opened'); }} className="grid h-14 w-14 place-items-center rounded-full bg-[#6535D9] text-white shadow-xl" aria-label={`Abrir conversa com ${settings.config.agentName}`}><MessageCircle className="h-6 w-6"/></button>}
         {!isMobile && !open && !minimized && <button type="button" onClick={() => setOpen(true)} className="relative max-w-56 rounded-2xl border border-violet-100 bg-white px-4 py-2 text-left text-xs font-bold leading-5 text-slate-700 shadow-lg after:absolute after:-bottom-2 after:right-7 after:h-4 after:w-4 after:rotate-45 after:border-b after:border-r after:border-violet-100 after:bg-white" aria-label="Abrir conversa com o assistente">Olá! Como posso ajudar?</button>}
         {!isMobile && !minimized && settings.live2dEnabled && <div data-avatar-state={state} onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag} style={{ height: avatarHeight, width: Math.round(avatarHeight * .794), touchAction: viewport === 'desktop' && settings.config.draggable ? 'none' : 'auto' }} className={`relative overflow-hidden rounded-[28px] bg-transparent ${viewport === 'desktop' && settings.config.draggable ? 'cursor-grab active:cursor-grabbing' : ''}`}>
-          {fallback === 0 ? <Suspense fallback={null}><Live2DCanvas key={modelId} modelId={modelId} state={state} followCursor={settings.config.followCursor} onReady={handleLive2DReady} onFailure={handleLive2DFailure}/></Suspense> : fallback === 1 ? <><img src={model.fallbackImageUrl} alt={`Fallback do ${model.label}`} className="h-full w-full object-contain" onError={() => setFallback(2)}/><span className="absolute inset-x-2 bottom-2 rounded-lg bg-slate-950/80 px-2 py-1 text-center text-[10px] font-bold text-white">Modo alternativo — Live2D indisponível</span></> : <button type="button" onClick={() => setOpen(true)} className="absolute bottom-0 right-0 grid h-14 w-14 place-items-center rounded-full bg-[#6535D9] text-white shadow-xl" aria-label="Abrir assistente"><Bot/></button>}
+          {fallback === 0 ? <Live2DBoundary onError={handleLive2DFailure}><Suspense fallback={null}><Live2DCanvas key={modelId} modelId={modelId} state={state} followCursor={settings.config.followCursor} onReady={handleLive2DReady} onFailure={handleLive2DFailure}/></Suspense></Live2DBoundary> : fallback === 1 ? <><img src={model.fallbackImageUrl} alt={`Fallback do ${model.label}`} className="h-full w-full object-contain" onError={() => setFallback(2)}/><span className="absolute inset-x-2 bottom-2 rounded-lg bg-slate-950/80 px-2 py-1 text-center text-[10px] font-bold text-white">Modo alternativo — Live2D indisponível</span></> : <button type="button" onClick={() => setOpen(true)} className="absolute bottom-0 right-0 grid h-14 w-14 place-items-center rounded-full bg-[#6535D9] text-white shadow-xl" aria-label="Abrir assistente"><Bot/></button>}
         </div>}
 
         {!isMobile && <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-xl">

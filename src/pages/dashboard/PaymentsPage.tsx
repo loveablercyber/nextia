@@ -23,7 +23,9 @@ export default function PaymentsPage() {
   });
 
   const monthlyFee = project?.monthlyFee ?? 0;
-  const planName = project?.plan || 'Pro';
+  const rawPlanName = project?.plan?.trim();
+  const hasActivePlan = Boolean(rawPlanName) && monthlyFee > 0;
+  const planLabel = hasActivePlan ? `Nextia ${rawPlanName!.replace(/^nextia\s*/i, '')}` : 'Sem plano ativo';
   const paymentsList = project?.payments || [];
 
   const handlePay = async (id: string) => {
@@ -122,7 +124,7 @@ export default function PaymentsPage() {
           </div>
           <div>
             <span className="text-gray-400 text-xs block mb-0.5">Plano atual</span>
-            <span className="text-sm font-bold text-gray-800">Nextia {planName}</span>
+            <span className="text-sm font-bold text-gray-800">{planLabel}</span>
           </div>
         </div>
       </div>

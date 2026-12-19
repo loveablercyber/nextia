@@ -2,8 +2,10 @@ import { useState, useCallback } from 'react';
 import { type QuoteFormData, initialFormData, calculateQuote } from '../data/quoteCalculator';
 import { getAttribution } from '../lib/leadAttribution';
 
+export interface FixedPlanPrice { name: string; price: number; activationFee: number }
+
 // State store for the wizard backed by the local PostgreSQL API.
-export function useQuoteStore(prefill: Partial<QuoteFormData> = {}, initialStep = 1) {
+export function useQuoteStore(prefill: Partial<QuoteFormData> = {}, initialStep = 1, fixedPlan: FixedPlanPrice | null = null) {
   const [formData, setFormData] = useState<QuoteFormData>(() => ({ ...initialFormData, ...prefill }));
   const [currentStep, setCurrentStep] = useState(initialStep);
   const [submitted, setSubmitted] = useState(false);
@@ -42,7 +44,8 @@ export function useQuoteStore(prefill: Partial<QuoteFormData> = {}, initialStep 
   const handleSubmit = useCallback(async () => {
     setSubmitting(true);
     try {
-      const quoteResult = calculateQuote(formData);
+      const calculated = calculateQuote(formData);
+      const quoteResult = fixedPlan ? { ...calculated, activationMin: fixedPlan.activationFee, activationMax: fixedPlan.activationFee, monthlyMin: fixedPlan.price, monthlyMax: fixedPlan.price, recommendedPlan: fixedPlan.name } : calculated;
       
       const response = await fetch('/api/quotes', {
         method: 'POST',
@@ -64,7 +67,7 @@ export function useQuoteStore(prefill: Partial<QuoteFormData> = {}, initialStep 
           estimated_max: quoteResult.activationMax,
           recommended_plan: quoteResult.recommendedPlan,
           city: formData.city,
-          notes: formData.notes,
+          notes: fixedPlan ? `${formData.notes ? `${formData.notes} · ` : ''}Plano fechado selecionado: ${fixedPlan.name} — ativação R$ ${fixedPlan.activationFee} + R$ ${fixedPlan.price}/mês (preço do catálogo, sem estimativa da calculadora).` : formData.notes,
           // Atribuicao de origem (UTMs, referrer, first/last touch)
           ...getAttribution(),
         }),
@@ -75,7 +78,7 @@ export function useQuoteStore(prefill: Partial<QuoteFormData> = {}, initialStep 
     } finally {
       setSubmitting(false);
     }
-  }, [formData]);
+  }, [formData, fixedPlan]);
 
   const reset = useCallback(() => {
     setFormData(initialFormData);
@@ -83,7 +86,7 @@ export function useQuoteStore(prefill: Partial<QuoteFormData> = {}, initialStep 
     setSubmitted(false);
   }, []);
 
-  const progress = currentStep <= totalSteps ? ((currentStep - 1) / totalSteps) * 100 : 100;
+  const progress = currentStep <= totalSteps ? (currentStep / totalSteps) * 100 : 100;
 
   const canProceed = useCallback((step: number): boolean => {
     switch (step) {

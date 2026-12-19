@@ -11,6 +11,15 @@ interface AuthContextValue extends AuthState {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function normalizeUser(raw: any): User | null {
+  if (!raw) return null;
+  return {
+    ...raw,
+    createdAt: raw.createdAt || raw.created_at || '',
+    lastLogin: raw.lastLogin || raw.last_login || raw.last_login_at || raw.lastLoginAt || undefined,
+  } as User;
+}
+
 async function parseAuthResponse(response: Response) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -32,7 +41,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const data = await parseAuthResponse(
           await fetch('/api/auth/me', { credentials: 'include' }),
         );
-        setState({ user: data.user || null, loading: false, error: null });
+        setState({ user: normalizeUser(data.user), loading: false, error: null });
       } catch {
         setState({ user: null, loading: false, error: null });
       }
@@ -54,7 +63,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }),
       );
 
-      const user = data.user as User;
+      const user = normalizeUser(data.user) as User;
       setState({ user, loading: false, error: null });
       return { error: null, user };
     } catch (err: any) {
@@ -77,7 +86,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }),
       );
 
-      const user = data.user as User;
+      const user = normalizeUser(data.user) as User;
       if (user) {
         setState({ user, loading: false, error: null });
       } else {
@@ -107,7 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
 
       const resData = await parseAuthResponse(response);
-      const updatedUser = resData.user as User;
+      const updatedUser = normalizeUser(resData.user) as User;
 
       setState((current) => ({
         ...current,

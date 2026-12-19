@@ -30,6 +30,7 @@ export default function QuoteSummary({ formData, result, onSubmit, onReset, subm
   const urgencyLabel = urgencyOptions.find(u => u.id === formData.urgency)?.label ?? '';
 
   const formatMoney = (val: number) => val.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const formatRange = (min: number, max: number) => min === max ? formatMoney(min) : `${formatMoney(min)} - ${formatMoney(max)}`;
   
   const waMessage = `🎯 *ORÇAMENTO NEXTIA*
 
@@ -49,8 +50,8 @@ Orçamento: ${formData.budgetRange || 'Não informado'}
 ${result.selectedFeatureLabels.length > 0 ? result.selectedFeatureLabels.map(f => `• ${f}`).join('\n') : '• Padrão do plano'}
 
 💰 *VALORES ESTIMADOS*
-Ativação: ${formatMoney(result.activationMin)} - ${formatMoney(result.activationMax)}
-Mensalidade: ${formatMoney(result.monthlyMin)} - ${formatMoney(result.monthlyMax)}
+Ativação: ${formatRange(result.activationMin, result.activationMax)}
+Mensalidade: ${formatRange(result.monthlyMin, result.monthlyMax)}
 Plano Recomendado: ${result.recommendedPlan}
 Prazo: ${result.daysMin} - ${result.daysMax} dias úteis`;
 
@@ -147,16 +148,17 @@ Prazo: ${result.daysMin} - ${result.daysMax} dias úteis`;
   }
 
   const planColor = planColors[result.recommendedPlan] ?? '#5B4FE9';
+  const fixedPrice = !result.isCustom && result.activationMin === result.activationMax && result.monthlyMin === result.monthlyMax;
 
   return (
     <div className="max-w-3xl mx-auto">
       <div className="text-center mb-8">
-        <Badge variant="success" size="md" className="mb-3">Estimativa calculada</Badge>
+        <Badge variant="success" size="md" className="mb-3">{fixedPrice ? 'Plano selecionado' : 'Estimativa calculada'}</Badge>
         <h2 className="text-2xl sm:text-3xl font-black text-gray-900 mb-2">
-          Sua estimativa de investimento
+          {fixedPrice ? `Investimento do ${result.recommendedPlan}` : 'Sua estimativa de investimento'}
         </h2>
         <p className="text-gray-500 text-sm">
-          Valores estimados com base nas suas respostas · Proposta detalhada será enviada por nossa equipe
+          {fixedPrice ? 'Preço fechado do plano escolhido · Nossa equipe confirma os próximos passos com você' : 'Valores estimados com base nas suas respostas · Proposta detalhada será enviada por nossa equipe'}
         </p>
       </div>
 
@@ -168,9 +170,9 @@ Prazo: ${result.daysMin} - ${result.daysMax} dias úteis`;
           <div className="text-3xl font-black">
             R$ {result.activationMin.toLocaleString('pt-BR')}
           </div>
-          <div className="text-white/70 text-xs mt-1">
+          {!fixedPrice && <div className="text-white/70 text-xs mt-1">
             até R$ {result.activationMax.toLocaleString('pt-BR')}
-          </div>
+          </div>}
           <div className="text-white/60 text-xs mt-2">Pagamento único</div>
         </div>
 
@@ -180,9 +182,9 @@ Prazo: ${result.daysMin} - ${result.daysMax} dias úteis`;
           <div className="text-3xl font-black text-gray-900">
             R$ {result.monthlyMin.toLocaleString('pt-BR')}
           </div>
-          <div className="text-gray-400 text-xs mt-1">
+          {!fixedPrice && <div className="text-gray-400 text-xs mt-1">
             até R$ {result.monthlyMax.toLocaleString('pt-BR')}/mês
-          </div>
+          </div>}
           <div className="text-gray-400 text-xs mt-2">Recorrente</div>
         </div>
 

@@ -9,6 +9,7 @@ import Step5_Timeline from './Step5_Timeline';
 import Step6_Contact from './Step6_Contact';
 import QuoteSummary from './QuoteSummary';
 import { useQuoteStore } from '../../hooks/useQuoteStore';
+import { useCommercialPlans } from '../../hooks/useCommercialPlans';
 import { calculateQuote, type QuoteFormData } from '../../data/quoteCalculator';
 import type { ProjectType, SegmentType, UrgencyType, BudgetRange } from '../../data/quoteConfig';
 import { useLocation, useSearchParams } from 'react-router-dom';
@@ -45,6 +46,9 @@ export default function QuoteWizard() {
     ...(selectedPlan && planPrefills[selectedPlan] ? planPrefills[selectedPlan] : {}),
     ...(user ? { name: user.name || '', email: user.email || '', whatsapp: user.phone || '', company: user.company || '' } : {}),
   };
+  const catalogPlans = useCommercialPlans();
+  const closedPlan = selectedPlan && selectedPlan !== 'custom' ? catalogPlans.find((plan) => plan.id === selectedPlan) : undefined;
+  const fixedPlan = closedPlan ? { name: closedPlan.name, price: closedPlan.price, activationFee: closedPlan.activationFee } : null;
   const {
     formData,
     currentStep,
@@ -59,10 +63,11 @@ export default function QuoteWizard() {
     handleSubmit,
     reset,
     canProceed,
-  } = useQuoteStore(prefill, selectedPlan || selectedService ? 2 : 1);
+  } = useQuoteStore(prefill, selectedPlan || selectedService ? 2 : 1, fixedPlan);
 
   const isSummary = currentStep > totalSteps;
-  const result = calculateQuote(formData);
+  const calculated = calculateQuote(formData);
+  const result = fixedPlan ? { ...calculated, activationMin: fixedPlan.activationFee, activationMax: fixedPlan.activationFee, monthlyMin: fixedPlan.price, monthlyMax: fixedPlan.price, recommendedPlan: fixedPlan.name, isCustom: false } : calculated;
 
   return (
     <div className={embeddedInClientPanel ? '' : 'min-h-screen bg-gradient-to-b from-[#FAFAFA] to-white'}>
@@ -77,7 +82,7 @@ export default function QuoteWizard() {
             <h1 className="text-3xl sm:text-4xl font-black text-gray-900">
               Monte seu orçamento em minutos
             </h1>
-            <p className="text-gray-500 mt-2">Responda algumas perguntas e receba uma estimativa personalizada</p>
+            <p className="text-gray-500 mt-2">{fixedPlan ? `${fixedPlan.name}: R$ ${fixedPlan.activationFee} de ativação + R$ ${fixedPlan.price}/mês — preço fechado do plano, sem estimativa. Responda só para montarmos sua proposta.` : 'Responda algumas perguntas e receba uma estimativa personalizada'}</p>
           </div>
         )}
 
