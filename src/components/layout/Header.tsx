@@ -39,7 +39,7 @@ export default function Header() {
           </div>)}
           <Link to="/solucoes" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Soluções</Link>
           <Link to="/planos" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Planos</Link>
-          <Link to="/crie-seu-site" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Prévia gratuita</Link>
+          <Link to="/crie-seu-site" className="flex min-h-11 items-center whitespace-nowrap rounded-full border border-emerald-300 bg-[#ECFBF3] px-3 text-base font-extrabold text-[#0B7A43] transition hover:bg-[#D9F7E6]">Teste grátis 7 dias</Link>
           <Link to="/parceiros" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Parceiros</Link>
           <Link to="/contato" className="flex min-h-11 items-center whitespace-nowrap px-2 text-base font-semibold">Contato</Link>
         </nav>
@@ -63,7 +63,7 @@ export default function Header() {
           </div>)}
           <Link to="/solucoes" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Soluções por Segmento</Link>
           <Link to="/planos" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Planos</Link>
-          <Link to="/crie-seu-site" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Prévia gratuita</Link>
+          <Link to="/crie-seu-site" onClick={() => setMobileOpen(false)} className="flex min-h-12 items-center gap-2 border-t border-slate-100 px-3 text-lg font-extrabold text-[#0B7A43]">Teste grátis 7 dias<span className="rounded-full bg-[#ECFBF3] px-2 py-0.5 text-xs font-black uppercase tracking-wide text-[#0B7A43]">Grátis</span></Link>
           <Link to="/parceiros" className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Parceiros</Link>
           <Link to="/contato" className="flex min-h-12 items-center border-t border-slate-100 px-3 text-lg font-bold">Contato</Link>
         </nav>

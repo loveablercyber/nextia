@@ -94,7 +94,7 @@ export default function Footer() {
               </li>
               <li>
                 <Link to="/crie-seu-site" className="hover:text-white transition-colors">
-                  Prévia gratuita do seu site
+                  Teste grátis por 7 dias
                 </Link>
               </li>
               <li>
