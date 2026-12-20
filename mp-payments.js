@@ -45,6 +45,16 @@ export function mercadoPagoConfig(env = process.env) {
   return { sandbox: false, accessToken: prodToken, webhookSecrets, configured: true, configError: null };
 }
 
+// Base da API do Mercado Pago. O override MERCADO_PAGO_API_BASE_URL só vale em
+// sandbox (testes com mock local); em produção a base é sempre a oficial.
+export function mpApiBaseUrl(env = process.env) {
+  const official = 'https://api.mercadopago.com';
+  const sandbox = truthy(env.MERCADO_PAGO_SANDBOX) || isTestToken(String(env.MERCADO_PAGO_ACCESS_TOKEN || '').trim());
+  if (!sandbox) return official;
+  const override = String(env.MERCADO_PAGO_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  return override || official;
+}
+
 function secureTextEqual(left, right) {
   const leftBuffer = Buffer.from(String(left || ''));
   const rightBuffer = Buffer.from(String(right || ''));

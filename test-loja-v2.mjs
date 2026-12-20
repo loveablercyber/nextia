@@ -930,7 +930,7 @@ check('processOrderPayment: branch de add-on avulso e ativação/cancelamento de
 });
 
 check('recálculo de contrato sincroniza preapproval do MP sem bloquear', () => {
-  assert.ok(serverSrc.includes('https://api.mercadopago.com/preapproval/${encodeURIComponent(contract.subscription_id)}'));
+  assert.ok(serverSrc.includes('${mpApiBaseUrl()}/preapproval/${encodeURIComponent(contract.subscription_id)}'));
   assert.ok(serverSrc.includes("method: 'PUT'"));
   assert.ok(serverSrc.includes("'sem_assinatura'"));
   assert.ok(serverSrc.includes("'falhou'"));

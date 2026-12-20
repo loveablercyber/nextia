@@ -3,7 +3,7 @@ import { createSlidingWindowLimiter, fetchWithTimeout, requestIp } from './opera
 import { ensureCrmSchema } from './crm-api.js';
 import { hasPermission } from './permissions.js';
 import { forwardSupportTicketToWhatsApp } from './whatsapp-management-api.js';
-import { mercadoPagoConfig, pickCheckoutUrl } from './mp-payments.js';
+import { mercadoPagoConfig, pickCheckoutUrl, mpApiBaseUrl } from './mp-payments.js';
 import {
   ensureProjectOperationsSchema,
   fileChecksum,
@@ -800,7 +800,7 @@ export async function handleAppApi(req, res, url, dependencies) {
       const mpConfig = mercadoPagoConfig();
       const accessToken = mpConfig.accessToken;
       if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
-      const paymentResponse = await fetchWithTimeout(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`, {
+      const paymentResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(resourceId)}`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!paymentResponse.ok) {
@@ -971,7 +971,7 @@ export async function handleAppApi(req, res, url, dependencies) {
       const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
       if (!host) return json(res, 500, { error: 'Host da aplicação não identificado.' });
       const baseUrl = `${protocol}://${host}`;
-      const preferenceResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+      const preferenceResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,

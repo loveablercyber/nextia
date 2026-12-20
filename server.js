@@ -42,6 +42,7 @@ import {
   recurringTerms,
   shouldProcessOrderPayment,
   verifyMpSignature,
+  mpApiBaseUrl,
 } from './mp-payments.js';
 import { confirmLegacyPayment } from './app-api.js';
 
@@ -3125,7 +3126,7 @@ async function syncContractSubscriptionAmount(contract, monthlyCents) {
   if (!mpConfig.configured) return 'sem_assinatura';
   try {
     const response = await fetchWithTimeout(
-      `https://api.mercadopago.com/preapproval/${encodeURIComponent(contract.subscription_id)}`,
+      `${mpApiBaseUrl()}/preapproval/${encodeURIComponent(contract.subscription_id)}`,
       {
         method: 'PUT',
         headers: { Authorization: `Bearer ${mpConfig.accessToken}`, 'Content-Type': 'application/json' },
@@ -4257,7 +4258,7 @@ async function ensureOrderSubscription(client, { orderId, baseUrl }) {
       : Number(contract.monthly_amount_cents),
     annualMonthly: contract.billing_cycle === 'annual' ? Math.round(Number(contract.monthly_amount_cents) / 12) : 0,
   });
-  const response = await fetchWithTimeout('https://api.mercadopago.com/preapproval', {
+  const response = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${config.accessToken}`, 'Content-Type': 'application/json', 'X-Idempotency-Key': `nextia-subscription-${contract.id}` },
     body: JSON.stringify(buildPreapprovalPayload({
@@ -4319,7 +4320,7 @@ async function ensureOwnServiceSubscription(client, { commercialOrderId, baseUrl
   const subscription = subResult.rows[0];
   if (!subscription) return { skipped: 'no_pending_subscription' };
   const terms = recurringTerms({ billingCycle: 'monthly', monthlyCents: Number(subscription.monthly_cents) });
-  const response = await fetchWithTimeout('https://api.mercadopago.com/preapproval', {
+  const response = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${config.accessToken}`, 'Content-Type': 'application/json', 'X-Idempotency-Key': `nextia-own-service-subscription-${subscription.id}` },
     body: JSON.stringify(buildPreapprovalPayload({
@@ -4433,7 +4434,7 @@ async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes =
     summary.ordersChecked += 1;
     try {
       const search = await fetchWithTimeout(
-        `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.id}`)}&sort=date_created&criteria=desc&limit=5`,
+        `${mpApiBaseUrl()}/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.id}`)}&sort=date_created&criteria=desc&limit=5`,
         { headers },
       );
       if (!search.ok) { summary.errors.push(`order ${order.id}: MP HTTP ${search.status}`); continue; }
@@ -4506,7 +4507,7 @@ async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes =
   ).catch(() => ({ rows: [] }));
   for (const contract of pendingSubscriptions.rows) {
     try {
-      const lookup = await fetchWithTimeout(`https://api.mercadopago.com/preapproval/${encodeURIComponent(contract.subscription_id)}`, { headers });
+      const lookup = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval/${encodeURIComponent(contract.subscription_id)}`, { headers });
       if (!lookup.ok) continue;
       const providerData = await lookup.json();
       if (providerData.status === 'authorized') {
@@ -4541,7 +4542,7 @@ async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes =
   for (const payment of pendingLegacy.rows) {
     try {
       const search = await fetchWithTimeout(
-        `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(payment.id)}&sort=date_created&criteria=desc&limit=5`,
+        `${mpApiBaseUrl()}/v1/payments/search?external_reference=${encodeURIComponent(payment.id)}&sort=date_created&criteria=desc&limit=5`,
         { headers },
       );
       if (!search.ok) continue;
@@ -5468,7 +5469,7 @@ async function handleCatalogApi(req, res, url) {
             notification_url: `${baseUrl}/api/commerce/webhook`,
           };
 
-          const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+          const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${accessToken}`,
@@ -5538,7 +5539,7 @@ async function handleCatalogApi(req, res, url) {
          VALUES ($1,$2,$3,$4,$5,$6)`,
         [contractId, sessionProfile.id, planId, plan.name, plan.monthly, plan.activation],
       );
-      const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+      const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
         method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json', 'X-Idempotency-Key': `nextia-contract-${contractId}` },
         body: JSON.stringify({
           items: [{ id: planId, title: `Ativação - ${plan.name}`, quantity: 1, unit_price: plan.activation / 100, currency_id: 'BRL' }],
@@ -5888,7 +5889,7 @@ async function handleCatalogApi(req, res, url) {
       let preferenceId = null;
       try {
         const returnUrl = `${baseUrl}/painel/meus-servicos?pedido=${supplierOrderId}`;
-        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+        const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${mpConfig.accessToken}`,
@@ -6105,7 +6106,7 @@ async function handleCatalogApi(req, res, url) {
       let preferenceId = null;
       try {
         const returnUrl = `${baseUrl}/painel/meus-servicos?servico=${ownOrderId}`;
-        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+        const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${mpConfig.accessToken}`,
@@ -6337,7 +6338,7 @@ async function handleCatalogApi(req, res, url) {
       const mpConfig = mercadoPagoConfig();
       const mpStatus = action === 'cancel' ? 'cancelled' : action === 'pause' ? 'paused' : 'authorized';
       if (subscription.mp_subscription_id && mpConfig.configured) {
-        const response = await fetchWithTimeout(`https://api.mercadopago.com/preapproval/${encodeURIComponent(subscription.mp_subscription_id)}`, {
+        const response = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval/${encodeURIComponent(subscription.mp_subscription_id)}`, {
           method: 'PUT',
           headers: { Authorization: `Bearer ${mpConfig.accessToken}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ status: mpStatus }),
@@ -6561,7 +6562,7 @@ async function handleCatalogApi(req, res, url) {
       let preferenceId = null;
       try {
         const returnUrl = `${baseUrl}/painel/meus-servicos?addon=${encodeURIComponent(addon.code)}`;
-        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+        const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${mpConfig.accessToken}`,
@@ -8079,7 +8080,7 @@ async function handleCatalogApi(req, res, url) {
       try {
         const baseUrl = appBaseUrl(req);
         const returnUrl = `${baseUrl}/painel/meu-site`;
-        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+        const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${mpConfig.accessToken}`,
@@ -8537,8 +8538,8 @@ async function handleCatalogApi(req, res, url) {
       if (!eventInsert.rows[0]) return json(res, 200, { status: 'already_processed' });
       const webhookEventId = eventInsert.rows[0].id;
       const lookupUrl = eventType === 'payment'
-        ? `https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`
-        : `https://api.mercadopago.com/preapproval/${encodeURIComponent(resourceId)}`;
+        ? `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(resourceId)}`
+        : `${mpApiBaseUrl()}/preapproval/${encodeURIComponent(resourceId)}`;
       const providerResponse = await fetchWithTimeout(lookupUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
       if (!providerResponse.ok) {
         await client.query(
@@ -8559,7 +8560,7 @@ async function handleCatalogApi(req, res, url) {
           }
           let nextBillingAt = null;
           if (contractLookup.rows[0].subscription_id) {
-            const subscriptionLookup = await fetchWithTimeout(`https://api.mercadopago.com/preapproval/${encodeURIComponent(contractLookup.rows[0].subscription_id)}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+            const subscriptionLookup = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval/${encodeURIComponent(contractLookup.rows[0].subscription_id)}`, { headers: { Authorization: `Bearer ${accessToken}` } });
             if (subscriptionLookup.ok) nextBillingAt = (await subscriptionLookup.json()).next_payment_date || null;
           }
           await client.query('BEGIN');
@@ -8602,7 +8603,7 @@ async function handleCatalogApi(req, res, url) {
         const protocol = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
         const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
         const baseUrl = process.env.APP_URL?.replace(/\/$/, '') || `${protocol}://${host}`;
-        const subscriptionResponse = await fetchWithTimeout('https://api.mercadopago.com/preapproval', {
+        const subscriptionResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval`, {
           method: 'POST', headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json', 'X-Idempotency-Key': `nextia-subscription-${contractId}` },
           body: JSON.stringify({ reason: contract.plan_name, external_reference: `contract:${contractId}:subscription`, payer_email: contract.customer_email, back_url: `${baseUrl}/checkout?status=subscription&contract=${contractId}`, notification_url: `${baseUrl}/api/commerce/webhook`, auto_recurring: { frequency: 1, frequency_type: 'months', transaction_amount: contract.monthly_amount_cents / 100, currency_id: 'BRL' } }),
         });

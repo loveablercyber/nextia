@@ -53,6 +53,7 @@
 // buildPaymentEntries, buildReversalEntries, validateWithdrawal,
 // validateStoreOrderTransition) são exportadas e testadas em
 // test-carteira.mjs; importar este módulo não tem efeitos colaterais.
+import { mpApiBaseUrl } from './mp-payments.js';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -942,7 +943,7 @@ async function attemptMpRefund(deps, commercialOrder) {
   if (!config?.configured) return { refunded: false, refundManual: true, reason: 'mp_nao_configurado' };
   try {
     const response = await deps.fetchWithTimeout(
-      `https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}/refunds`,
+      `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(paymentId)}/refunds`,
       {
         method: 'POST',
         headers: {
@@ -1571,7 +1572,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       let preferenceId = null;
       try {
         const returnUrl = `${baseUrl}/loja-virtual/pedidos?pedido=${virtualOrderId}`;
-        const providerResponse = await deps.fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+        const providerResponse = await deps.fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${mpConfig.accessToken}`,
@@ -2914,7 +2915,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       for (const order of paidRecent) {
         try {
           const search = await deps.fetchWithTimeout(
-            `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.commercial_order_id}`)}&sort=date_created&criteria=desc&limit=5`,
+            `${mpApiBaseUrl()}/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.commercial_order_id}`)}&sort=date_created&criteria=desc&limit=5`,
             { headers: { Authorization: `Bearer ${mpConfig.accessToken}` } },
           );
           if (!search.ok) continue;
@@ -2943,7 +2944,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       for (const order of pending) {
         try {
           const search = await deps.fetchWithTimeout(
-            `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.commercial_order_id}`)}&sort=date_created&criteria=desc&limit=5`,
+            `${mpApiBaseUrl()}/v1/payments/search?external_reference=${encodeURIComponent(`order:${order.commercial_order_id}`)}&sort=date_created&criteria=desc&limit=5`,
             { headers: { Authorization: `Bearer ${mpConfig.accessToken}` } },
           );
           if (!search.ok) {
