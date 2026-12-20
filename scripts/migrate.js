@@ -61,6 +61,51 @@ async function runMigrations() {
       );
     `);
 
+    // Bootstrap de banco novo: as migrações 0000+ pressupõem o schema base
+    // (profiles/projects/...), criado historicamente pelos SQLs de database/.
+    // Em banco vazio, aplica a base idempotente antes das migrações.
+    const baseCheck = await client.query(
+      "SELECT to_regclass('public.profiles') AS profiles, to_regclass('public.projects') AS projects",
+    );
+    if (!baseCheck.rows[0].profiles || !baseCheck.rows[0].projects) {
+      console.log('[Migrate] Banco sem schema base detectado. Aplicando bootstrap (local-auth, projects, local-support, commercial-catalog)...');
+      const databaseDir = path.resolve(__dirname, '../database');
+      for (const sqlFile of ['local-auth.sql']) {
+        await client.query(fs.readFileSync(path.join(databaseDir, sqlFile), 'utf8'));
+      }
+      await client.query(`
+        CREATE EXTENSION IF NOT EXISTS pgcrypto;
+        CREATE TABLE IF NOT EXISTS public.projects (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          template TEXT,
+          segment TEXT NOT NULL DEFAULT 'Geral',
+          status TEXT NOT NULL DEFAULT 'aguardando-briefing',
+          plan TEXT NOT NULL DEFAULT 'Pro',
+          site_url TEXT,
+          preview_url TEXT,
+          domain TEXT,
+          monthly_fee NUMERIC NOT NULL DEFAULT 0,
+          activation_fee NUMERIC NOT NULL DEFAULT 0,
+          started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          estimated_delivery TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          published_at TIMESTAMPTZ,
+          progress_percent INTEGER NOT NULL DEFAULT 0,
+          requests_remaining INTEGER NOT NULL DEFAULT 5,
+          requests_total INTEGER NOT NULL DEFAULT 5,
+          briefing JSONB,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS projects_user_id_idx ON public.projects(user_id);
+      `);
+      for (const sqlFile of ['local-support.sql', 'commercial-catalog.sql']) {
+        await client.query(fs.readFileSync(path.join(databaseDir, sqlFile), 'utf8'));
+      }
+      console.log('[Migrate] Bootstrap do schema base concluído.');
+    }
+
     // Fetch existing executed migrations
     const res = await client.query('SELECT version, checksum FROM public.schema_migrations ORDER BY version ASC');
     const executedMap = new Map();
