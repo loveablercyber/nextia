@@ -15,6 +15,8 @@ const migration0044 = fs.readFileSync(new URL('./database/migrations/0044_precos
 const migration0047 = fs.readFileSync(new URL('./database/migrations/0047_templatemonster_catalogo_real.sql', import.meta.url), 'utf8');
 const migration0049 = fs.readFileSync(new URL('./database/migrations/0049_dominios_whois_manual_montink_off.sql', import.meta.url), 'utf8');
 const migration0051 = fs.readFileSync(new URL('./database/migrations/0051_link_pedido_fornecedor.sql', import.meta.url), 'utf8');
+const migration0052 = fs.readFileSync(new URL('./database/migrations/0052_link_produto_fornecedor.sql', import.meta.url), 'utf8');
+const migration0053 = fs.readFileSync(new URL('./database/migrations/0053_servicos_proprios_fiverr.sql', import.meta.url), 'utf8');
 
 function extract(src, startMarker, endMarker) {
   const start = src.indexOf(startMarker);
@@ -39,6 +41,13 @@ const v2 = new Function(`
     validateSiteTemplateFields, validateTemplateForSegment, resolveSiteSource,
     normalizeSiteContentView, validateSiteContent, mergeSiteContent, aggregateReportSeries,
     STORE_EVENT_TYPES, STORE_ART_MIME_TYPES,
+    OWN_SERVICE_CATEGORIES, OWN_SERVICE_STATUSES, OWN_SERVICE_CYCLE_STATUSES,
+    ownServiceNetCents, ownServiceMarginCheck, validateOwnServiceFields,
+    sanitizeOwnServiceBriefing, ownServiceBriefingSummary, ownServiceOrderTotal,
+    validateOwnServiceTransition, validateOwnServiceCycleTransition,
+    validateOwnServiceDeliveryPayload, serializeOwnService, serializeOwnServiceOrder,
+    serializeOwnServiceCycle, serializeOwnServiceSubscription, ownServiceTimeline,
+    nextOwnServiceCycleWindow,
   };
 `)();
 const {
@@ -52,6 +61,13 @@ const {
   validateSiteTemplateFields, validateTemplateForSegment, resolveSiteSource,
   normalizeSiteContentView, validateSiteContent, mergeSiteContent, aggregateReportSeries,
   STORE_EVENT_TYPES, STORE_ART_MIME_TYPES,
+  OWN_SERVICE_CATEGORIES, OWN_SERVICE_STATUSES, OWN_SERVICE_CYCLE_STATUSES,
+  ownServiceNetCents, ownServiceMarginCheck, validateOwnServiceFields,
+  sanitizeOwnServiceBriefing, ownServiceBriefingSummary, ownServiceOrderTotal,
+  validateOwnServiceTransition, validateOwnServiceCycleTransition,
+  validateOwnServiceDeliveryPayload, serializeOwnService, serializeOwnServiceOrder,
+  serializeOwnServiceCycle, serializeOwnServiceSubscription, ownServiceTimeline,
+  nextOwnServiceCycleWindow,
 } = v2;
 
 const v1Block = extract(
@@ -1831,9 +1847,11 @@ check('serializeSupplierOrder: link e linha do tempo só no Admin; cliente nunca
     supplier: 'AtualCard', product_source: 'atualcard', orders_area_url: null,
     purchase_status: 'comprado', purchase_ref: 'AC-98765', purchase_at: '2026-12-20T11:00:00.000Z',
     supplier_order_url: 'https://www.atualcard.com.br/meus-pedidos/98765',
+    product_source_url: 'https://www.atualcard.com.br/cartoes-de-visita/74/75/cartoes-de-visita-couche-250g-4x1-laminacao-fosca-8-8x5-08-cm-500-20773',
   };
   const adminOrder = serializeSupplierOrder(row, { admin: true });
   assert.equal(adminOrder.supplierOrderUrl, 'https://www.atualcard.com.br/meus-pedidos/98765');
+  assert.equal(adminOrder.productSourceUrl, 'https://www.atualcard.com.br/cartoes-de-visita/74/75/cartoes-de-visita-couche-250g-4x1-laminacao-fosca-8-8x5-08-cm-500-20773', 'Admin recebe o link direto do produto no fornecedor');
   assert.equal(adminOrder.supplierOrderLink, 'https://www.atualcard.com.br/meus-pedidos/98765');
   assert.equal(adminOrder.supplierOrderLinkIsShortcut, false);
   const labels = adminOrder.timeline.map((entry) => entry.label);
@@ -1852,7 +1870,7 @@ check('serializeSupplierOrder: link e linha do tempo só no Admin; cliente nunca
 
   // Cliente final: nenhum campo de fornecedor, link ou linha do tempo interna.
   const clientOrder = serializeSupplierOrder(row);
-  for (const field of ['supplier', 'supplierOrderUrl', 'supplierOrdersAreaUrl', 'supplierOrderLink', 'timeline', 'purchaseRef', 'purchaseAt']) {
+  for (const field of ['supplier', 'supplierOrderUrl', 'productSourceUrl', 'supplierOrdersAreaUrl', 'supplierOrderLink', 'timeline', 'purchaseRef', 'purchaseAt']) {
     assert.equal(field in clientOrder, false, `cliente não pode ver ${field}`);
   }
   assert.ok(!JSON.stringify(clientOrder).includes('atualcard.com.br'), 'payload do cliente não pode conter o link do fornecedor');
@@ -1891,6 +1909,337 @@ check('migração 0051: coluna do link + área de pedidos dos fornecedores, regi
   const adminPremiumSrc = fs.readFileSync(new URL('./src/pages/admin/AdminPremiumModelsPage.tsx', import.meta.url), 'utf8');
   assert.ok(adminPremiumSrc.includes('Link do pedido na conta TemplateMonster do cliente'), 'campo do link na tela premium');
   assert.ok(adminPremiumSrc.includes('supplierOrderUrl: draft.url.trim()'), 'licença envia o link');
+});
+
+check('migração 0052: link do produto no fornecedor semeado (AtualCard/Uma Penca), só no Admin', () => {
+  // Semeadura guardada por IS NULL (edição do Admin preservada).
+  for (const slug of ['cartoes-visita-100', 'panfletos-500', 'panfleto-sulfite', 'banner-lona', 'adesivos-personalizados', 'uniforme-salao', 'caneca-personalizada', 'ecobag-personalizada']) {
+    assert.ok(migration0052.includes(`'${slug}'`), `slug semeado: ${slug}`);
+  }
+  assert.ok(migration0052.includes('AND source_url IS NULL'), 'guarda IS NULL preserva edição do Admin');
+  assert.ok(migration0052.includes('https://umapenca.com/painel/produtos/507092'), 'link direto do uniforme na Uma Penca');
+  assert.ok(migration0052.includes('https://www.atualcard.com.br/lona-grande-formato/37/4990'), 'link da lona na AtualCard');
+  assert.ok(serverSrc.includes("'0052_link_produto_fornecedor.sql'"), '0052 registrada no boot');
+  // Consultas do Admin trazem o link do produto; a serialização pública não.
+  assert.ok(serverSrc.includes('pp.source_url AS product_source_url'), 'consulta do Admin traz product_source_url');
+  assert.ok(serverSrc.includes('order.productSourceUrl = row.product_source_url || null'), 'serialização Admin expõe productSourceUrl');
+  // Vitrine pública: sourceUrl só com includeCost (Admin).
+  const publicProduct = serializeStoreProduct({
+    id: 'x', slug: 'cartoes-visita-100', name: 'Cartões', category: 'grafica', description: '',
+    sale_price_cents: 8990, photo_url: '', delivery_days: 5, production_days: 1, supplier: 'AtualCard',
+    kind: 'produto', recurring: false, badge: null, sort_order: 10, pricing_mode: 'matrix',
+    base_quantity: 500, source_url: 'https://www.atualcard.com.br/cartoes-de-visita/74/75/x',
+  });
+  assert.equal('sourceUrl' in publicProduct, false, 'vitrine pública não pode expor sourceUrl');
+  assert.ok(!JSON.stringify(publicProduct).includes('atualcard.com.br'), 'payload público sem link do fornecedor');
+  // Botões nas três telas do Admin.
+  const adminPremiumSrc = fs.readFileSync(new URL('./src/pages/admin/AdminPremiumModelsPage.tsx', import.meta.url), 'utf8');
+  assert.ok(adminPremiumSrc.includes('Abrir modelo no fornecedor'), 'botão do modelo no Admin premium');
+  assert.ok(adminPremiumSrc.includes('order.productSourceUrl'), 'pedido premium usa productSourceUrl');
+  const adminOrdersSrc = fs.readFileSync(new URL('./src/pages/admin/AdminSupplierOrdersPage.tsx', import.meta.url), 'utf8');
+  assert.ok(adminOrdersSrc.includes('Abrir produto no fornecedor'), 'botão do produto nos pedidos');
+  const adminProductsSrc = fs.readFileSync(new URL('./src/pages/admin/AdminStoreProductsPage.tsx', import.meta.url), 'utf8');
+  assert.ok(adminProductsSrc.includes('Link do produto no fornecedor (interno'), 'campo do link no Admin de produtos');
+  assert.ok(adminProductsSrc.includes('sourceUrl: form.sourceUrl.trim() || null'), 'formulário envia sourceUrl');
+});
+
+// ===========================================================================
+// Serviços próprios estilo Fiverr (migração 0053) — 22 serviços completos.
+// ===========================================================================
+
+// Extrai os serviços semeados da migração (slug, billing, preços, custos)
+// para provar margem e totais com os valores reais aprovados pelo Antonio.
+function parseOwnServiceSeeds(sql) {
+  const seeds = [];
+  const rowPattern = /\('([a-z0-9-]+)', '[^']*', '([a-z-]+)',\s*'[^']*',\s*'[^']*',\s*'[^']*', '[^']*', '[^']*', '(one_time|recurring)',\s*(\d+), (\d+), (\d+), (\d+), (\d+), '([a-z-]+)'/g;
+  let match;
+  while ((match = rowPattern.exec(sql)) !== null) {
+    seeds.push({
+      slug: match[1],
+      category: match[2],
+      billingType: match[3],
+      priceCents: Number(match[4]),
+      monthlyCents: Number(match[5]),
+      timeCostCents: Number(match[6]),
+      monthlyTimeCostCents: Number(match[7]),
+      deliveryDays: Number(match[8]),
+      previewKind: match[9],
+    });
+  }
+  return seeds;
+}
+
+const ownServiceSeeds = parseOwnServiceSeeds(migration0053);
+
+check('serviços próprios: migração 0053 semeia os 22 serviços aprovados com preços certos', () => {
+  assert.equal(ownServiceSeeds.length, 22, `esperava 22 serviços, achou ${ownServiceSeeds.length}`);
+  const bySlug = new Map(ownServiceSeeds.map((seed) => [seed.slug, seed]));
+  const expected = {
+    'posts-instagram': { monthlyCents: 14900, billingType: 'recurring' },
+    'gestao-redes-sociais': { monthlyCents: 29900, billingType: 'recurring' },
+    'edicao-reels': { monthlyCents: 19900, billingType: 'recurring' },
+    'capas-destaques-instagram': { priceCents: 7990, billingType: 'one_time' },
+    'miniaturas-youtube': { priceCents: 9990, billingType: 'one_time' },
+    'catalogo-whatsapp': { priceCents: 14990, billingType: 'one_time' },
+    'bot-atendimento-whatsapp': { monthlyCents: 4900, billingType: 'recurring' },
+    'textos-promocao-whatsapp': { priceCents: 7990, billingType: 'one_time' },
+    'tabela-precos': { priceCents: 9990, billingType: 'one_time' },
+    'cardapio-digital': { priceCents: 14990, monthlyCents: 1990, billingType: 'recurring' },
+    'identidade-visual': { priceCents: 29990, billingType: 'one_time' },
+    'arte-anuncio': { priceCents: 12990, billingType: 'one_time' },
+    'cartao-avaliacao-google': { priceCents: 5990, billingType: 'one_time' },
+    'seo-local': { priceCents: 19990, billingType: 'one_time' },
+    'respostas-avaliacoes': { monthlyCents: 7990, billingType: 'recurring' },
+    'pagina-campanha': { priceCents: 24990, billingType: 'one_time' },
+    'loja-instagram-whatsapp': { priceCents: 19990, billingType: 'one_time' },
+    'otimizacao-velocidade': { priceCents: 14990, billingType: 'one_time' },
+    'atendente-ia-site': { priceCents: 9990, monthlyCents: 3990, billingType: 'recurring' },
+    'lembretes-whatsapp': { monthlyCents: 2990, billingType: 'recurring' },
+    'anuncio-video-curto': { monthlyCents: 39900, billingType: 'recurring' },
+    'organizacao-financeira': { priceCents: 19990, monthlyCents: 7990, billingType: 'recurring' },
+  };
+  for (const [slug, want] of Object.entries(expected)) {
+    const seed = bySlug.get(slug);
+    assert.ok(seed, `serviço semeado: ${slug}`);
+    assert.equal(seed.billingType, want.billingType, `${slug}: tipo de cobrança`);
+    if (want.priceCents !== undefined) assert.equal(seed.priceCents, want.priceCents, `${slug}: preço`);
+    if (want.monthlyCents !== undefined) assert.equal(seed.monthlyCents, want.monthlyCents, `${slug}: mensalidade`);
+    assert.ok(OWN_SERVICE_CATEGORIES.includes(seed.category), `${slug}: categoria válida (${seed.category})`);
+    assert.ok(seed.deliveryDays > 0 && seed.deliveryDays <= 7, `${slug}: prazo plausível`);
+  }
+  // Modos avulsos dos serviços 21 e 22.
+  assert.ok(migration0053.includes("one_time_price_cents = 14990"), 'vídeo avulso R$ 149,90');
+  assert.ok(migration0053.includes("one_time_price_cents = 19990"), 'planilha só montagem R$ 199,90');
+  assert.ok(migration0053.includes("'addon-bot-whatsapp'"), 'bot ligado ao add-on existente');
+  assert.ok(migration0053.includes("CHECK (item_type IN ('service', 'plan', 'partner_product', 'domain', 'own_service'))"), 'constraint de item_type aceita own_service');
+  assert.ok(serverSrc.includes("'0053_servicos_proprios_fiverr.sql'"), '0053 registrada no boot');
+  // Categorias novas na vitrine.
+  for (const category of ['redes-sociais', 'whatsapp', 'design-marca', 'google-avaliacoes', 'ia-automacao', 'gestao-organizacao']) {
+    assert.ok(OWN_SERVICE_CATEGORIES.includes(category), `categoria ${category}`);
+  }
+});
+
+check('serviços próprios: Margin Guard aprova os 22 preços e bloqueia preço abaixo do custo de tempo', () => {
+  for (const seed of ownServiceSeeds) {
+    const oneTime = seed.slug === 'anuncio-video-curto' ? { oneTimePriceCents: 14990, oneTimeTimeCostCents: 5000 }
+      : seed.slug === 'organizacao-financeira' ? { oneTimePriceCents: 19990, oneTimeTimeCostCents: 8000 }
+        : {};
+    const margin = ownServiceMarginCheck({
+      priceCents: seed.priceCents,
+      monthlyCents: seed.monthlyCents,
+      timeCostCents: seed.timeCostCents,
+      monthlyTimeCostCents: seed.monthlyTimeCostCents,
+      minMarginPercent: 25,
+      mpFeePercent: 4.99,
+      ...oneTime,
+    });
+    assert.ok(margin.ok, `${seed.slug}: margem deveria aprovar (${margin.errors.join('; ')})`);
+    if (seed.billingType === 'recurring') assert.ok(margin.profitMonthlyCents > 0, `${seed.slug}: lucro mensal positivo`);
+    if (seed.billingType === 'one_time') assert.ok(margin.profitSetupCents > 0, `${seed.slug}: lucro positivo`);
+  }
+  // Prova conferida à mão: posts R$ 149/mês, custo de tempo R$ 60/mês.
+  const posts = ownServiceMarginCheck({ priceCents: 0, monthlyCents: 14900, timeCostCents: 0, monthlyTimeCostCents: 6000, minMarginPercent: 25, mpFeePercent: 4.99 });
+  assert.equal(posts.netMonthlyCents, 14156, 'líquido mensal dos posts (14900 × 0,9501)');
+  assert.equal(posts.profitMonthlyCents, 8156, 'lucro mensal dos posts');
+  // Abaixo do custo: bloqueia com preço mínimo calculado.
+  const blocked = ownServiceMarginCheck({ priceCents: 5000, monthlyCents: 0, timeCostCents: 6000, monthlyTimeCostCents: 0, minMarginPercent: 25, mpFeePercent: 4.99 });
+  assert.equal(blocked.ok, false, 'preço abaixo do custo de tempo é bloqueado');
+  assert.ok(blocked.minPriceCents > 5000, 'preço mínimo calculado');
+  assert.equal(ownServiceNetCents(10000, 4.99), 9501, 'líquido após taxa MP');
+  // Validação completa do Admin usa a mesma trava.
+  const invalid = validateOwnServiceFields({
+    slug: 'teste-barato', name: 'Teste', category: 'redes-sociais', billingType: 'one_time',
+    priceCents: 1000, monthlyCents: 0, timeCostCents: 9000, monthlyTimeCostCents: 0,
+    deliveryDays: 3, briefingSchema: [], minMarginPercent: 25, mpFeePercent: 4.99,
+  });
+  assert.ok(invalid && invalid.includes('margem mínima'), 'Admin bloqueia serviço sem margem');
+});
+
+check('serviços próprios: totais do primeiro pagamento (único, recorrente, avulso × mensal)', () => {
+  const oneTime = ownServiceOrderTotal({ billing_type: 'one_time', price_cents: 9990, monthly_cents: 0 });
+  assert.deepEqual(oneTime, { setupCents: 9990, monthlyCents: 0, totalCents: 9990, recurring: false, purchaseMode: 'padrao' });
+  const recurring = ownServiceOrderTotal({ billing_type: 'recurring', price_cents: 14990, monthly_cents: 1990 });
+  assert.equal(recurring.totalCents, 16980, 'cardápio: montagem + 1ª mensalidade');
+  assert.equal(recurring.recurring, true);
+  const video = { billing_type: 'recurring', price_cents: 0, monthly_cents: 39900, one_time_price_cents: 14990 };
+  const videoAvulso = ownServiceOrderTotal(video, 'avulso');
+  assert.deepEqual(videoAvulso, { setupCents: 14990, monthlyCents: 0, totalCents: 14990, recurring: false, purchaseMode: 'avulso' });
+  const videoMensal = ownServiceOrderTotal(video, 'mensal');
+  assert.deepEqual(videoMensal, { setupCents: 0, monthlyCents: 39900, totalCents: 39900, recurring: true, purchaseMode: 'mensal' });
+  const sheet = { billing_type: 'recurring', price_cents: 19990, monthly_cents: 7990, one_time_price_cents: 19990 };
+  assert.equal(ownServiceOrderTotal(sheet, 'avulso').totalCents, 19990, 'planilha só montagem');
+  assert.equal(ownServiceOrderTotal(sheet, 'mensal').totalCents, 27980, 'planilha montagem + atualização');
+  assert.equal(ownServiceOrderTotal(sheet, 'mensal').recurring, true);
+});
+
+check('serviços próprios: briefing estruturado valida obrigatórios e opções', () => {
+  const schema = [
+    { key: 'businessName', label: 'Nome do negócio', type: 'text', required: true },
+    { key: 'palette', label: 'Cores', type: 'select', required: true, options: ['Roxo e rosa', 'Verde natural'] },
+    { key: 'notes', label: 'Observações', type: 'textarea', required: false },
+  ];
+  const ok = sanitizeOwnServiceBriefing(schema, { businessName: '  Salão Bela  ', palette: 'Roxo e rosa', extra: 'ignorar' });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.briefing.businessName, 'Salão Bela', 'trim aplicado');
+  assert.equal('extra' in ok.briefing, false, 'chave fora do esquema é descartada');
+  const missing = sanitizeOwnServiceBriefing(schema, { palette: 'Roxo e rosa' });
+  assert.equal(missing.ok, false);
+  assert.ok(missing.errors[0].includes('Nome do negócio'), 'erro nomeia o campo obrigatório');
+  const badOption = sanitizeOwnServiceBriefing(schema, { businessName: 'X', palette: 'Arco-íris' });
+  assert.equal(badOption.ok, false, 'opção fora da lista é recusada');
+  const summary = ownServiceBriefingSummary({ briefing_schema: schema }, { businessName: 'Salão Bela', palette: 'Roxo e rosa' });
+  assert.ok(summary.includes('Nome do negócio: Salão Bela'), 'resumo do briefing para o Admin');
+  assert.ok(summary.includes('Cores: Roxo e rosa'));
+});
+
+check('serviços próprios: fluxo de produção completo (único com prévia + ajuste + entrega)', () => {
+  // Caminho feliz: briefing → produção → prévia → ajuste → produção → prévia → aprovada → entregue.
+  assert.equal(validateOwnServiceTransition('briefing_recebido', 'em_producao'), true);
+  assert.equal(validateOwnServiceTransition('em_producao', 'previa_pronta'), true);
+  assert.equal(validateOwnServiceTransition('previa_pronta', 'ajuste_solicitado'), true);
+  assert.equal(validateOwnServiceTransition('ajuste_solicitado', 'em_producao'), true);
+  assert.equal(validateOwnServiceTransition('previa_pronta', 'previa_aprovada'), true);
+  assert.equal(validateOwnServiceTransition('previa_aprovada', 'entregue'), true);
+  // Atalhos inválidos.
+  assert.equal(validateOwnServiceTransition('aguardando_pagamento', 'em_producao'), false, 'produção só após pagamento');
+  assert.equal(validateOwnServiceTransition('briefing_recebido', 'entregue'), false, 'não entrega sem prévia');
+  assert.equal(validateOwnServiceTransition('entregue', 'em_producao'), false, 'entregue é terminal');
+  assert.equal(validateOwnServiceTransition('cancelado', 'em_producao'), false, 'cancelado é terminal');
+  assert.equal(validateOwnServiceTransition('em_producao', 'cancelado'), true, 'cancelamento permitido em produção');
+  // Linha do tempo do cliente.
+  const timeline = ownServiceTimeline({ status: 'previa_pronta', payment_status: 'pago' });
+  assert.equal(timeline.length, 4);
+  assert.equal(timeline[2].current, true, 'prévia é a etapa atual');
+  assert.equal(timeline[3].reached, false, 'entrega ainda não alcançada');
+  const delivered = ownServiceTimeline({ status: 'entregue', payment_status: 'pago' });
+  assert.ok(delivered.every((step) => step.reached), 'entregue alcança todas as etapas');
+  // Ciclo mensal recorrente.
+  assert.equal(validateOwnServiceCycleTransition('aguardando_producao', 'em_producao'), true);
+  assert.equal(validateOwnServiceCycleTransition('em_producao', 'previa_pronta'), true);
+  assert.equal(validateOwnServiceCycleTransition('previa_pronta', 'entregue'), true, 'cliente aprova a prévia do mês e vira entrega');
+  assert.equal(validateOwnServiceCycleTransition('previa_pronta', 'ajuste_solicitado'), true);
+  assert.equal(validateOwnServiceCycleTransition('entregue', 'em_producao'), false);
+  const window = nextOwnServiceCycleWindow('2026-12-20T12:00:00Z');
+  assert.equal(window.start, '2026-12-20T12:00:00.000Z');
+  assert.equal(window.end, '2027-01-19T12:00:00.000Z', 'ciclo de 30 dias');
+});
+
+check('serviços próprios: entrega por arquivo/link validada (mime, tamanho, https)', () => {
+  const ok = validateOwnServiceDeliveryPayload({
+    message: 'Prévia pronta!',
+    links: [{ label: 'Planilha', url: 'https://docs.google.com/spreadsheets/d/abc' }],
+    files: [{ name: 'arte.png', mime: 'image/png', dataBase64: 'aGVsbG8=' }],
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.payload.files.length, 1);
+  assert.equal(validateOwnServiceDeliveryPayload({ files: [{ name: 'x.exe', mime: 'application/octet-stream', dataBase64: 'aA==' }] }).ok, false, 'mime fora da lista é recusado');
+  assert.equal(validateOwnServiceDeliveryPayload({ links: [{ label: 'x', url: 'http://inseguro.example' }] }).ok, false, 'link precisa ser https');
+  assert.equal(validateOwnServiceDeliveryPayload({}).ok, false, 'prévia vazia é recusada');
+  assert.equal(validateOwnServiceDeliveryPayload({}, { required: false }).ok, true, 'entrega final pode reusar a prévia');
+  assert.equal(validateOwnServiceDeliveryPayload({ files: [{ name: 'grande.mp4', mime: 'video/mp4', dataBase64: 'A'.repeat(11_534_337) }] }).ok, false, 'arquivo acima do limite é recusado');
+});
+
+check('serviços próprios: serialização pública não vaza custo de tempo; Admin vê margem', () => {
+  const row = {
+    id: 'svc-1', slug: 'posts-instagram', name: 'Pacote de posts', category: 'redes-sociais',
+    short_description: 'x', description: 'y', photo_url: '/loja/celular.jpg', icon: 'share-2', badge: null,
+    billing_type: 'recurring', price_cents: 0, monthly_cents: 14900, one_time_price_cents: 0, one_time_label: null,
+    time_cost_cents: 0, monthly_time_cost_cents: 6000, one_time_time_cost_cents: 0,
+    min_margin_percent: 25, mp_fee_percent: 4.99, delivery_days: 5, adjustments_included: 2,
+    preview_kind: 'posts-grid', benefits: [], monthly_includes: [], flow_steps: [], briefing_schema: [],
+    addon_code: null, active: true, sort_order: 201,
+  };
+  const publicView = serializeOwnService(row);
+  assert.equal('timeCostCents' in publicView, false, 'custo de tempo não vai para a vitrine');
+  assert.equal('profitMonthlyCents' in publicView, false, 'lucro não vai para a vitrine');
+  const adminView = serializeOwnService(row, { includeCost: true });
+  assert.equal(adminView.monthlyTimeCostCents, 6000);
+  assert.equal(adminView.profitMonthlyCents, 8156, 'Admin vê o lucro mensal');
+  assert.equal(adminView.marginOk, true);
+  const orderRow = {
+    id: 'ord-1', public_code: 'SRV-TESTE', own_service_id: 'svc-1', service_slug: 'posts-instagram',
+    service_name_snapshot: 'Pacote de posts', service_category: 'redes-sociais', photo_url: '/loja/celular.jpg',
+    billing_type: 'recurring', purchase_mode: 'mensal', price_cents: 0, monthly_cents: 14900, total_cents: 14900,
+    time_cost_cents: 6000, briefing: { businessName: 'Salão Bela' }, briefing_summary: 'Nome: Salão Bela',
+    status: 'previa_pronta', payment_status: 'pago', status_history: [], preview: { message: 'oi', links: [], files: [] },
+    delivery: null, adjustments_used: 0, adjustments_included: 2, adjustment_notes: [], rating: null,
+    rating_comment: null, admin_notes: 'interno', customer_profile_name: 'Maria', customer_email: 'maria@exemplo.com',
+    commercial_order_id: 'co-1', paid_at: null, delivered_at: null, created_at: '2026-12-20', updated_at: '2026-12-20',
+  };
+  const clientOrder = serializeOwnServiceOrder(orderRow);
+  assert.equal('adminNotes' in clientOrder, false, 'observação interna não vai ao cliente');
+  assert.equal('customerEmail' in clientOrder, false);
+  assert.equal(clientOrder.timeline[2].current, true, 'cliente vê a etapa da prévia');
+  const adminOrder = serializeOwnServiceOrder(orderRow, { admin: true });
+  assert.equal(adminOrder.adminNotes, 'interno');
+  assert.equal(adminOrder.timeCostCents, 6000);
+  const cycle = serializeOwnServiceCycle({ id: 'c1', order_id: 'ord-1', cycle_number: 2, period_start: '2027-01-01', period_end: '2027-01-31', status: 'previa_pronta', preview: null, delivery: null, adjustments_used: 1, adjustment_notes: [], payment_status: 'pago', delivered_at: null, created_at: '2027-01-01' });
+  assert.equal(cycle.cycleNumber, 2);
+  const sub = serializeOwnServiceSubscription({ id: 's1', order_id: 'ord-1', status: 'ativa', monthly_cents: 14900, checkout_url: null, current_period_start: null, current_period_end: null, cancel_at_period_end: false, created_at: '2026-12-20' });
+  assert.equal(sub.status, 'ativa');
+});
+
+check('serviços próprios: rotas cliente/Admin e pagamento registrados no servidor', () => {
+  const fragments = [
+    "url.pathname === '/api/store/own-services' && req.method === 'GET'",
+    "url.pathname === '/api/store/own-service-orders'",
+    "url.pathname === '/api/store/my-own-services' && req.method === 'GET'",
+    "(approve-preview|request-adjustment|rate)", "action === 'approve-preview'", "(cancel|pause|resume)",
+    "url.pathname === '/api/admin/store/own-services' && req.method === 'GET'",
+    "url.pathname === '/api/admin/store/own-services' && req.method === 'POST'",
+    "url.pathname === '/api/admin/store/own-service-orders' && req.method === 'GET'",
+    "order.item_type === 'own_service'",
+    'ensureOwnServiceSubscription(client, { commercialOrderId:',
+    "externalReference.startsWith('ownservice:')",
+    'syncOwnServiceSubscription',
+    'Prévia pronta para aprovar',
+    'Serviço entregue',
+    'validateOwnServiceDeliveryPayload(body.preview)',
+  ];
+  for (const fragment of fragments) {
+    assert.ok(serverSrc.includes(fragment), `fragmento ausente no servidor: ${fragment}`);
+  }
+  // Pagamento aprovado entra na fila; recorrente cria assinatura + ciclo 1.
+  assert.ok(serverSrc.includes("status = 'briefing_recebido'"), 'pagamento aprovado → briefing recebido');
+  assert.ok(serverSrc.includes("INSERT INTO public.own_service_cycles"), 'ciclo mensal criado');
+  assert.ok(serverSrc.includes("ownservice:"), 'referência externa da assinatura');
+});
+
+check('serviços próprios: vitrine, detalhe, pedido, painel e Admin no frontend', () => {
+  const catalogSrc = fs.readFileSync(new URL('./src/data/storeCatalog.ts', import.meta.url), 'utf8');
+  for (const fragment of ["'own-service'", "'Redes Sociais'", "'WhatsApp'", "'Design & Marca'", "'Google & Avaliações'", "'IA & Automação'", "'Gestão & Organização'"]) {
+    assert.ok(catalogSrc.includes(fragment), `catálogo: ${fragment}`);
+  }
+  const ownDataSrc = fs.readFileSync(new URL('./src/data/ownServices.ts', import.meta.url), 'utf8');
+  for (const slug of ownServiceSeeds.map((seed) => seed.slug)) {
+    assert.ok(ownDataSrc.includes(`slug: '${slug}'`), `fallback do frontend: ${slug}`);
+  }
+  const previewSrc = fs.readFileSync(new URL('./src/components/store/OwnServicePreview.tsx', import.meta.url), 'utf8');
+  for (const kind of ['posts-grid', 'price-table', 'menu', 'google-card', 'campaign-page', 'video-ad', 'finance-sheet']) {
+    assert.ok(previewSrc.includes(`case '${kind}'`), `prévia: ${kind}`);
+  }
+  const detailSrc = fs.readFileSync(new URL('./src/pages/store/OwnServiceDetail.tsx', import.meta.url), 'utf8');
+  assert.ok(detailSrc.includes('OwnServicePreview'), 'detalhe mostra a prévia ao vivo');
+  assert.ok(detailSrc.includes('pedir-servico'), 'detalhe leva ao pedido');
+  assert.ok(detailSrc.includes('Como você quer contratar?'), 'modos avulso × mensal');
+  const orderSrc = fs.readFileSync(new URL('./src/pages/store/OwnServiceOrderPage.tsx', import.meta.url), 'utf8');
+  assert.ok(orderSrc.includes('/api/store/own-service-orders'), 'pedido cria a ordem no servidor');
+  const panelSrc = fs.readFileSync(new URL('./src/components/store/OwnServicesPanel.tsx', import.meta.url), 'utf8');
+  for (const fragment of ['approve-preview', 'request-adjustment', 'Autorizar mensalidade', 'Enviar avaliação', 'Cancelar assinatura']) {
+    assert.ok(panelSrc.includes(fragment), `painel do cliente: ${fragment}`);
+  }
+  const adminServicesSrc = fs.readFileSync(new URL('./src/pages/admin/AdminOwnServicesPage.tsx', import.meta.url), 'utf8');
+  assert.ok(adminServicesSrc.includes('Custo de tempo'), 'Admin registra custo de tempo');
+  assert.ok(adminServicesSrc.includes('Abaixo da margem mínima'), 'Admin mostra o Margin Guard');
+  const adminOrdersSrc = fs.readFileSync(new URL('./src/pages/admin/AdminOwnServiceOrdersPage.tsx', import.meta.url), 'utf8');
+  for (const fragment of ['iniciar_producao', 'enviar_previa', 'entregar', 'Briefing do cliente']) {
+    assert.ok(adminOrdersSrc.includes(fragment), `fila de produção: ${fragment}`);
+  }
+  const appSrc = fs.readFileSync(new URL('./src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('/loja/:slug/pedir-servico'), 'rota do pedido de serviço');
+  assert.ok(appSrc.includes('/admin/loja/producao-servicos'), 'rota da fila de produção');
+  const homeSrc = fs.readFileSync(new URL('./src/pages/store/StoreHomePage.tsx', import.meta.url), 'utf8');
+  assert.ok(homeSrc.includes('fetchOwnServices'), 'home mescla os serviços próprios');
 });
 
 console.log(`\n${passed} testes passaram.`);

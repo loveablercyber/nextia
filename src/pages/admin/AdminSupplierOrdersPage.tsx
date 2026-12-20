@@ -97,6 +97,7 @@ interface SupplierOrder {
   purchaseAt?: string | null;
   purchaseNote?: string | null;
   supplierOrderUrl?: string | null;
+  productSourceUrl?: string | null;
   supplierOrdersAreaUrl?: string | null;
   supplierOrderLink?: string | null;
   supplierOrderLinkIsShortcut?: boolean;
@@ -714,6 +715,18 @@ export default function AdminSupplierOrdersPage() {
                       {order.supplierOrderLinkIsShortcut ? "Pedidos no fornecedor" : "Abrir pedido no fornecedor"}
                     </a>
                   )}
+                  {order.productSourceUrl && (
+                    <a
+                      href={order.productSourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border-2 border-violet-300 px-4 font-bold text-violet-800 hover:bg-violet-50"
+                      title="Abre a página deste produto no fornecedor para fazer a compra"
+                    >
+                      <ExternalLink className="h-4 w-4" />
+                      Abrir produto no fornecedor
+                    </a>
+                  )}
                   <button
                     onClick={() => setExpandedId(expanded ? null : order.id)}
                     className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border px-4 font-bold hover:bg-slate-50"
@@ -943,6 +956,17 @@ export default function AdminSupplierOrdersPage() {
                               e cole acima o link deste pedido para abrir direto daqui nas próximas vezes.
                             </p>
                           ) : null}
+                          {order.productSourceUrl && (
+                            <a
+                              href={order.productSourceUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-xl border-2 border-violet-300 px-4 font-bold text-violet-800 hover:bg-violet-50"
+                              title="Abre a página deste produto no fornecedor para fazer a compra"
+                            >
+                              <ExternalLink className="h-4 w-4" /> Abrir produto no fornecedor
+                            </a>
+                          )}
                           <div className="mt-3 flex flex-wrap gap-2">
                             <button type="button" disabled={purchaseSavingId === order.id} onClick={() => void savePurchase(order, "comprado")} className="inline-flex min-h-11 items-center rounded-xl bg-violet-700 px-4 font-bold text-white hover:bg-violet-800 disabled:opacity-60">
                               Registrar compra

@@ -140,6 +140,9 @@ const VisualAgentWidget = lazy(() => import('./features/avatar/VisualAgentWidget
 const StoreItemPage = lazy(() => import('./pages/store/StoreItemPage'));
 const TemplatePreviewPage = lazy(() => import('./pages/store/TemplatePreviewPage'));
 const ProductOrderPage = lazy(() => import('./pages/store/ProductOrderPage'));
+const OwnServiceOrderPage = lazy(() => import('./pages/store/OwnServiceOrderPage'));
+const AdminOwnServicesPage = lazy(() => import('./pages/admin/AdminOwnServicesPage'));
+const AdminOwnServiceOrdersPage = lazy(() => import('./pages/admin/AdminOwnServiceOrdersPage'));
 const HelpPage = lazy(() => import('./pages/store/HelpPage'));
 const MyServicesPage = lazy(() => import('./pages/dashboard/MyServicesPage'));
 const MySitePage = lazy(() => import('./pages/dashboard/MySitePage'));
@@ -301,6 +304,7 @@ function AppRoutes() {
       <Route path="/loja" element={<StoreHomePage />} />
       <Route path="/loja/modelos/:slug" element={<TemplatePreviewPage />} />
       <Route path="/loja/:slug/pedir" element={<ProductOrderPage />} />
+      <Route path="/loja/:slug/pedir-servico" element={<OwnServiceOrderPage />} />
       <Route path="/loja/:slug" element={<StoreItemPage />} />
       <Route path="/loja-virtual" element={<LojaVirtualHomePage />} />
       <Route path="/loja-virtual/pedidos" element={<CustomerAreaPage />} />
@@ -627,6 +631,14 @@ function AppRoutes() {
       <Route
         path="/admin/loja/pedidos-fornecedor"
         element={<AdminContainer title="Loja — Pedidos ao fornecedor"><AdminSupplierOrdersPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/servicos-proprios"
+        element={<AdminContainer title="Loja — Serviços próprios"><AdminOwnServicesPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/producao-servicos"
+        element={<AdminContainer title="Loja — Produção de serviços"><AdminOwnServiceOrdersPage /></AdminContainer>}
       />
       <Route
         path="/admin/loja/segmentos"

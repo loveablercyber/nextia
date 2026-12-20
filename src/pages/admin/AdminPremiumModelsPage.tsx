@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BadgeCheck,
   CheckCircle2,
+  ExternalLink,
   Loader2,
   Pencil,
   Plus,
@@ -88,6 +89,7 @@ interface SupplierOrder {
   licenseCostBrlCents?: number | null;
   licenseProjectName?: string | null;
   supplierOrderUrl?: string | null;
+  productSourceUrl?: string | null;
   supplierOrderLink?: string | null;
   supplierOrderLinkIsShortcut?: boolean;
   totalCents: number;
@@ -428,6 +430,17 @@ export default function AdminPremiumModelsPage() {
                         {order.licenseCostBrlCents ? <> · Custo real da licença: <strong>{formatBRL(order.licenseCostBrlCents)}</strong></> : null}
                       </p>
                       <p className="mt-1 text-base font-bold text-violet-800">Próximo passo: {nextStep}</p>
+                      {order.productSourceUrl && (
+                        <a
+                          href={order.productSourceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-xl bg-violet-700 px-4 font-bold text-white hover:bg-violet-800"
+                          title="Abre a página deste modelo no fornecedor para comprar a licença"
+                        >
+                          <ExternalLink className="h-4 w-4" /> Abrir modelo no fornecedor
+                        </a>
+                      )}
                     </div>
                     <span className={`rounded-full px-4 py-2 text-base font-black ${order.licenseStatus === "comprada" ? "bg-sky-100 text-sky-800" : order.licenseStatus === "entregue" ? "bg-emerald-100 text-emerald-800" : order.licenseStatus === "conta_criada" ? "bg-violet-100 text-violet-800" : "bg-amber-100 text-amber-800"}`}>
                       {order.licenseStatus === "comprada" ? "Licença comprada" : order.licenseStatus === "entregue" ? "Entregue" : order.licenseStatus === "conta_criada" ? "Conta criada — aguardando ativação" : "Criar conta do cliente"}
@@ -625,6 +638,17 @@ export default function AdminPremiumModelsPage() {
                   <button type="button" onClick={() => openEdit(model)} className="inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-violet-200 px-4 text-lg font-black text-violet-700 transition hover:bg-violet-50">
                     <Pencil className="h-5 w-5" aria-hidden="true" /> Editar
                   </button>
+                  {model.sourceUrl && (
+                    <a
+                      href={model.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex min-h-12 items-center gap-2 rounded-full bg-violet-700 px-4 text-lg font-black text-white transition hover:bg-violet-800"
+                      title="Abre a página deste modelo no fornecedor"
+                    >
+                      <ExternalLink className="h-5 w-5" aria-hidden="true" /> Abrir modelo no fornecedor
+                    </a>
+                  )}
                   <button type="button" onClick={() => void toggleActive(model)} className="inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-slate-300 px-4 text-lg font-black text-slate-700 transition hover:bg-slate-50">
                     {model.active ? <PowerOff className="h-5 w-5" aria-hidden="true" /> : <Power className="h-5 w-5" aria-hidden="true" />}
                     {model.active ? "Pausar" : "Ativar"}

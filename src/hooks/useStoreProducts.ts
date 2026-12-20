@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
+  FALLBACK_OWN_SERVICES,
+  OWN_SERVICE_CATEGORY_LABELS,
+  type OwnServiceData,
+} from '../data/ownServices';
+import { ownServicePriceLabel } from '../components/store/OwnServicePreview';
+import {
   API_CATEGORY_LABELS,
   FALLBACK_ADDONS,
   FALLBACK_PLANS_DETAIL,
@@ -59,6 +65,57 @@ export interface ApiStoreProduct {
 }
 
 export type StoreDataSource = 'api' | 'fallback';
+
+// ---------------------------------------------------------------------------
+// Serviços próprios estilo Fiverr — GET /api/store/own-services com fallback.
+// ---------------------------------------------------------------------------
+
+export function mapOwnServiceToStoreItem(service: OwnServiceData): StoreItem {
+  const price = ownServicePriceLabel(service);
+  return {
+    slug: service.slug,
+    name: service.name,
+    shortDescription: service.shortDescription,
+    description: service.description,
+    category: OWN_SERVICE_CATEGORY_LABELS[service.category] || service.category,
+    kind: 'servico',
+    photoUrl: service.photoUrl,
+    icon: (service.icon || 'package') as StoreItem['icon'],
+    priceLabel: price.main,
+    priceDetail: price.detail,
+    badge: service.badge || undefined,
+    benefits: service.benefits,
+    deliveryDays: service.deliveryDays,
+    recurring: service.billingType === 'recurring',
+    sortOrder: service.sortOrder,
+    serviceFlow: 'own-service',
+    ownService: service,
+  };
+}
+
+export async function fetchOwnServices(signal?: AbortSignal): Promise<{ services: StoreItem[]; source: StoreDataSource }> {
+  try {
+    const data = await fetchJson<{ services?: OwnServiceData[] }>('/api/store/own-services', signal);
+    if (Array.isArray(data.services) && data.services.length > 0) {
+      const services = data.services.map(mapOwnServiceToStoreItem).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+      return { services, source: 'api' };
+    }
+    throw new Error('Serviços próprios vazios');
+  } catch {
+    return { services: FALLBACK_OWN_SERVICES.map(mapOwnServiceToStoreItem), source: 'fallback' };
+  }
+}
+
+export async function fetchOwnService(slug: string, signal?: AbortSignal): Promise<{ service: OwnServiceData | null; source: StoreDataSource }> {
+  try {
+    const data = await fetchJson<{ service?: OwnServiceData }>(`/api/store/own-services/${encodeURIComponent(slug)}`, signal);
+    if (data.service) return { service: data.service, source: 'api' };
+    throw new Error('Serviço não encontrado');
+  } catch {
+    const fallback = FALLBACK_OWN_SERVICES.find((entry) => entry.slug === slug);
+    return { service: fallback || null, source: 'fallback' };
+  }
+}
 
 function iconForCategory(category: string): StoreItem['icon'] {
   if (category === 'grafica') return 'printer';

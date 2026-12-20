@@ -70,6 +70,8 @@ import {
   useStoreSegments,
 } from '../../hooks/useStoreProducts';
 import { useAuth } from '../../context/AuthContext';
+import OwnServiceDetail from './OwnServiceDetail';
+import { findFallbackOwnService } from '../../data/ownServices';
 
 /** Serviços de site: ganham modelos por segmento, add-ons e comparativo. */
 const SITE_SERVICE_SLUGS = ['salao-agendamento', 'site-start', 'site-pro', 'site-business'];
@@ -85,6 +87,23 @@ const ICONS = {
   shirt: Shirt,
   layout: LayoutTemplate,
   package: Package,
+  'share-2': Share2,
+  clapperboard: Package,
+  'layout-grid': LayoutTemplate,
+  youtube: Package,
+  'message-circle': Package,
+  bot: Package,
+  megaphone: Package,
+  list: Package,
+  'qr-code': Package,
+  palette: PenTool,
+  star: Package,
+  search: Package,
+  rocket: Package,
+  'shopping-bag': Package,
+  gauge: Package,
+  'bell-ring': Package,
+  calculator: Package,
 } as const;
 
 const FAVORITES_KEY = 'nextia.store.favorites';
@@ -328,6 +347,11 @@ export default function StoreItemPage() {
     );
   }
 
+
+  // Serviços próprios estilo Fiverr têm página própria (prévia + briefing).
+  if (!item && slug && findFallbackOwnService(slug)) {
+    return <OwnServiceDetail slug={slug} />;
+  }
 
   if (!item) {
     return (

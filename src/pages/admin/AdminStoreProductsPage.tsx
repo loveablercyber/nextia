@@ -12,6 +12,7 @@ import {
   Pencil,
   Plus,
   Power,
+  ExternalLink,
   PowerOff,
   Save,
   Search,
@@ -47,6 +48,7 @@ interface StoreProduct {
   supplierFeeFixedCents?: number | null;
   supplierFeeCents?: number | null;
   netProfitCents?: number | null;
+  sourceUrl?: string | null;
   saleRounding?: string | null;
   costMatrix?: Record<string, Record<string, number>> | null;
   matrixGroupKey?: string | null;
@@ -77,6 +79,7 @@ interface ProductForm {
   saleRounding: string;
   costMatrix: string;
   matrixGroupKey: string;
+  sourceUrl: string;
 }
 
 interface ProductOption {
@@ -296,6 +299,7 @@ const emptyForm: ProductForm = {
   saleRounding: "none",
   costMatrix: "",
   matrixGroupKey: "",
+  sourceUrl: "",
 };
 
 const emptyGroupForm: GroupForm = {
@@ -472,6 +476,7 @@ export default function AdminStoreProductsPage() {
       saleRounding: product.saleRounding || "none",
       costMatrix: product.costMatrix ? JSON.stringify(product.costMatrix, null, 2) : "",
       matrixGroupKey: product.matrixGroupKey || "",
+      sourceUrl: product.sourceUrl || "",
     });
     setSlugTouched(true);
     setFormErrors([]);
@@ -564,6 +569,7 @@ export default function AdminStoreProductsPage() {
         try { return JSON.parse(raw); } catch { return raw; }
       })(),
       matrixGroupKey: form.matrixGroupKey.trim() || null,
+      sourceUrl: form.sourceUrl.trim() || null,
     };
     try {
       const data = editingId
@@ -1128,6 +1134,17 @@ export default function AdminStoreProductsPage() {
                             >
                               <Pencil className="h-4 w-4" /> Editar
                             </button>
+                            {product.sourceUrl && (
+                              <a
+                                href={product.sourceUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-violet-700 px-3 text-xs font-bold text-white hover:bg-violet-800"
+                                title="Abre a página deste produto no fornecedor (link interno, o cliente não vê)"
+                              >
+                                <ExternalLink className="h-4 w-4" /> Abrir produto no fornecedor
+                              </a>
+                            )}
                             <button
                               onClick={() => setToggleConfirmId(product.id)}
                               className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-bold ${
@@ -1431,6 +1448,17 @@ export default function AdminStoreProductsPage() {
                   placeholder="Ex.: Gráfica Parceira"
                   className="mt-1 min-h-12 w-full rounded-xl border px-3 outline-none focus:border-[#1677FF]"
                 />
+              </label>
+              <label className="block sm:col-span-2">
+                <span className="text-sm font-bold text-slate-600">Link do produto no fornecedor (interno — o cliente não vê)</span>
+                <input
+                  value={form.sourceUrl}
+                  onChange={(e) => updateForm({ sourceUrl: e.target.value })}
+                  placeholder="https://… página deste produto no site do fornecedor"
+                  inputMode="url"
+                  className="mt-1 min-h-12 w-full rounded-xl border px-3 outline-none focus:border-[#1677FF]"
+                />
+                <span className="mt-1 block text-xs text-slate-500">Usado pelo botão "Abrir produto no fornecedor" para comprar sem procurar no catálogo do fornecedor.</span>
               </label>
               <label className="block">
                 <span className="text-sm font-bold text-slate-600">Prazo de entrega (dias)</span>

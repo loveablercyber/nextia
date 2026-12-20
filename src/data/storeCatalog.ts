@@ -25,7 +25,7 @@ export type StoreItemKind = 'servico' | 'produto';
  * - 'product-configurator': produtos físicos parceiros com configurador.
  * Modelos premium têm fluxo próprio (compra em dois modos) e não usam demo.
  */
-export type StoreServiceFlow = 'site-demo' | 'one-off-preview' | 'product-configurator';
+export type StoreServiceFlow = 'site-demo' | 'one-off-preview' | 'product-configurator' | 'own-service';
 
 export function storeItemFlow(item: StoreItem): StoreServiceFlow {
   if (item.serviceFlow) return item.serviceFlow;
@@ -42,7 +42,9 @@ export interface StoreItem {
   kind: StoreItemKind;
   photoUrl: string;
   /** Nome do ícone lucide usado no selo do card/detalhe. */
-  icon: 'calendar' | 'link' | 'globe' | 'map-pin' | 'pen-tool' | 'wrench' | 'printer' | 'shirt' | 'layout' | 'package';
+  icon: 'calendar' | 'link' | 'globe' | 'map-pin' | 'pen-tool' | 'wrench' | 'printer' | 'shirt' | 'layout' | 'package'
+    | 'share-2' | 'clapperboard' | 'layout-grid' | 'youtube' | 'message-circle' | 'bot' | 'megaphone'
+    | 'list' | 'qr-code' | 'palette' | 'star' | 'search' | 'rocket' | 'shopping-bag' | 'gauge' | 'bell-ring' | 'calculator';
   /** Texto de preço já formatado (serviços digitais). Produtos parceiros usam priceCents. */
   priceLabel?: string;
   /** Detalhe do preço (ex.: "+ R$ 197 de ativação"). */
@@ -87,17 +89,23 @@ export interface StoreItem {
   baseQuantity?: number;
   /** Grupos de opções do configurador (produtos parceiros). */
   optionGroups?: StoreOptionGroup[];
+  /** Serviço próprio estilo Fiverr (entregue pela equipe Nextia). */
+  ownService?: import('./ownServices').OwnServiceData;
 }
 
 export const STORE_CATEGORIES = [
   'Tudo',
   'Salão',
   'Sites',
+  'Redes Sociais',
+  'WhatsApp',
+  'Design & Marca',
+  'Google & Avaliações',
+  'IA & Automação',
+  'Gestão & Organização',
   'Gráfica',
   'Personalizados',
   'Modelos',
-  'Google',
-  'Marca',
   'Modelos Premium',
 ] as const;
 
@@ -105,6 +113,13 @@ export const API_CATEGORY_LABELS: Record<string, string> = {
   grafica: 'Gráfica',
   personalizados: 'Personalizados',
   modelos: 'Modelos Premium',
+  'redes-sociais': 'Redes Sociais',
+  whatsapp: 'WhatsApp',
+  'design-marca': 'Design & Marca',
+  'google-avaliacoes': 'Google & Avaliações',
+  'sites-vendas': 'Sites',
+  'ia-automacao': 'IA & Automação',
+  'gestao-organizacao': 'Gestão & Organização',
 };
 
 export const digitalServices: StoreItem[] = [
@@ -248,7 +263,7 @@ export const digitalServices: StoreItem[] = [
     shortDescription: 'Apareça no Google e no Maps quando procurarem você.',
     description:
       'Criamos e otimizamos o perfil da sua empresa no Google: endereço, horários, fotos, serviços e link direto para agendamento ou WhatsApp. É assim que quem procura "perto de mim" encontra o seu negócio — e não o concorrente.',
-    category: 'Google',
+    category: 'Google & Avaliações',
     kind: 'servico',
     photoUrl: '/loja/celular.jpg',
     icon: 'map-pin',
@@ -274,7 +289,7 @@ export const digitalServices: StoreItem[] = [
     shortDescription: 'Uma marca bonita para o seu negócio crescer.',
     description:
       'Logotipo profissional criado para o seu negócio, com arquivos prontos para Instagram, fachada, cartões e uniformes. Uma marca consistente faz o cliente lembrar de você — e confiar mais.',
-    category: 'Marca',
+    category: 'Design & Marca',
     kind: 'servico',
     photoUrl: '/loja/logo.jpg',
     icon: 'pen-tool',

@@ -29,6 +29,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { requestJson } from "../../lib/appData";
+import OwnServicesPanel from "../../components/store/OwnServicesPanel";
 
 interface Engagement {
   id: string;
@@ -861,6 +862,9 @@ export default function MyServicesPage() {
           </div>
         )}
       </section>
+
+      {/* Serviços próprios contratados (posts, vídeos, planilha...) */}
+      <OwnServicesPanel />
 
       {/* Pedidos da loja */}
       <section aria-label="Pedidos da loja">

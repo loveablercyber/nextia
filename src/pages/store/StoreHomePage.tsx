@@ -42,7 +42,8 @@ import {
   type StoreTemplate,
 } from '../../data/storeCatalog';
 import { useCommercialPlans } from '../../hooks/useCommercialPlans';
-import { beginTemplateDemo, useStoreProducts, useStoreSegments } from '../../hooks/useStoreProducts';
+import { beginTemplateDemo, fetchOwnServices, useStoreProducts, useStoreSegments } from '../../hooks/useStoreProducts';
+import type { StoreItem } from '../../data/storeCatalog';
 
 const SEGMENT_ICONS: Record<string, LucideIcon> = {
   scissors: Scissors,
@@ -60,7 +61,7 @@ const SEGMENT_ICONS: Record<string, LucideIcon> = {
 
 const HOW_IT_WORKS = [
   { icon: MousePointerClick, title: 'Escolha e ative', text: 'Escolha o serviço ou produto na loja e ative em minutos, sem burocracia.' },
-  { icon: Rocket, title: 'Teste grátis por 7 dias', text: 'Nos sites, você vê tudo funcionando com o nome do seu negócio antes de pagar. Logo e Google têm prévia própria, também sem custo.' },
+  { icon: Rocket, title: 'Veja antes de pagar', text: 'Nos sites, demonstração grátis por 7 dias. Nos serviços (posts, logo, tabela de preços...), prévia com os dados do seu negócio antes de pagar.' },
   { icon: CalendarCheck, title: 'Receba clientes', text: 'Sua agenda online trabalha por você 24h, com lembretes automáticos no WhatsApp.' },
 ];
 
@@ -91,6 +92,16 @@ export default function StoreHomePage() {
     : FALLBACK_PREMIUM_MODELS;
   const { segments } = useStoreSegments();
   const navigate = useNavigate();
+  const [ownServices, setOwnServices] = useState<StoreItem[]>([]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchOwnServices(controller.signal)
+      .then((result) => setOwnServices(result.services))
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+
   const [category, setCategory] = useState<string>('Tudo');
   const [segmentSlug, setSegmentSlug] = useState<string>(() => readStoredSegmentSlug());
 
@@ -102,7 +113,7 @@ export default function StoreHomePage() {
   const startPlan = plans.find((plan) => plan.id === 'start');
 
   const items = useMemo(() => {
-    const merged = [...digitalServices, ...products];
+    const merged = [...digitalServices, ...products, ...ownServices];
     merged.sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99));
     // Flagship sempre em destaque no topo da grade.
     const flagshipIndex = merged.findIndex((item) => item.slug === 'salao-agendamento');
@@ -111,7 +122,7 @@ export default function StoreHomePage() {
       merged.unshift(flagship);
     }
     return category === 'Tudo' ? merged : merged.filter((item) => item.category === category);
-  }, [products, category]);
+  }, [products, ownServices, category]);
 
   // Preço do card principal de site conforme o segmento:
   // salões → oferta R$ 49 + R$ 197; demais → planos a partir do Start.

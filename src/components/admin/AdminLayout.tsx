@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard, Users, MessageSquare, CreditCard,
   Zap, Menu, ChevronRight, Bell, ExternalLink,
-  FileText, Briefcase, HelpCircle, UserCog, Database, BarChart3, ChevronDown, Settings, Workflow, Bot, KeyRound, ClipboardList,
+  FileText, Briefcase, HelpCircle, UserCog, Database, BarChart3, ChevronDown, Settings, Workflow, Bot, KeyRound, ClipboardList, Sparkles,
   ShoppingBag, Truck
 } from 'lucide-react';
 import clsx from 'clsx';
@@ -38,6 +38,8 @@ const essentialNavItems: NavItem[] = [
 const moreToolsNavItems: NavItem[] = [
   { to: '/admin/loja/produtos', icon: ShoppingBag, label: 'Catálogo da Loja' },
   { to: '/admin/loja/pedidos-fornecedor', icon: Truck, label: 'Pedidos de Fornecedor' },
+  { to: '/admin/loja/servicos-proprios', icon: Sparkles, label: 'Serviços Próprios (Fiverr)' },
+  { to: '/admin/loja/producao-servicos', icon: ClipboardList, label: 'Produção de Serviços' },
   { to: '/admin/loja/segmentos', icon: LayoutDashboard, label: 'Segmentos da Loja' },
   { to: '/admin/loja/modelos', icon: FileText, label: 'Modelos da Loja' },
   { to: '/admin/loja/addons', icon: Zap, label: 'Add-ons da Loja' },
