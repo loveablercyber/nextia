@@ -47,6 +47,10 @@ export default function AcquisitionFunnelPage() {
   const [selectedPlan, setSelectedPlan] = useState('pro');
   const [addons, setAddons] = useState<Addon[]>([]);
   const [selectedAddons, setSelectedAddons] = useState<string[]>([]);
+  // Modelo escolhido na vitrine da loja (sessionStorage 'nextia-funnel-template'):
+  // a demonstração nasce deste modelo (templateSlug + cor primária da paleta).
+  const [chosenTemplateSlug, setChosenTemplateSlug] = useState('');
+  const [chosenAddonCodes, setChosenAddonCodes] = useState<string[]>([]);
   const [quote, setQuote] = useState<Quote | null>(null);
   const [contact, setContact] = useState({ name: '', email: '', phone: '', consent: false, terms: false });
   const [demo, setDemo] = useState<DemoResult | null>(null);
@@ -55,6 +59,31 @@ export default function AcquisitionFunnelPage() {
 
   useEffect(() => {
     captureAttribution();
+    // Vitrine da loja → funil: segmento, modelo, cor e add-ons pré-escolhidos.
+    try {
+      const rawTemplate = sessionStorage.getItem('nextia-funnel-template');
+      if (rawTemplate) {
+        const chosen = JSON.parse(rawTemplate) as { segmentSlug?: string; templateSlug?: string; palette?: { primary?: string }; addonCodes?: string[] };
+        if (chosen.templateSlug) setChosenTemplateSlug(chosen.templateSlug);
+        if (Array.isArray(chosen.addonCodes)) setChosenAddonCodes(chosen.addonCodes.filter((code): code is string => typeof code === 'string'));
+        const primary = chosen.palette?.primary;
+        if (primary && /^#[0-9a-f]{6}$/i.test(primary)) setColor(primary);
+        const segmentAliases: Record<string, string> = {
+          barbearia: 'saloes',
+          'unhas-design': 'saloes',
+          'clinica-estetica': 'clinicas',
+          'clinicas-saude': 'clinicas',
+          'lojas-varejo': 'lojas',
+          floricultura: 'lojas',
+          'pet-shops': 'lojas',
+          academias: 'prestadores-de-servicos',
+        };
+        const storeSegment = chosen.segmentSlug || '';
+        const candidates = [storeSegment, segmentAliases[storeSegment] || ''].filter(Boolean);
+        const matched = candidates.find((candidate) => Boolean(segmentPresets[candidate]));
+        if (matched) setSegment(matched);
+      }
+    } catch { /* contexto da vitrine ilegível: o funil segue no fluxo normal */ }
     const stored = sessionStorage.getItem(`nextia.funnel.${CAMPAIGN}`);
     if (!stored) return;
     try {
@@ -85,6 +114,9 @@ export default function AcquisitionFunnelPage() {
     setSelectedAddons([]);
     setAddons([]);
     setQuote(null);
+    // Troca manual de segmento invalida o modelo vindo da vitrine.
+    setChosenTemplateSlug('');
+    setChosenAddonCodes([]);
     setPreview((current) => replacePreviewSegment(current, nextSegment, businessName));
   }
 
@@ -109,7 +141,7 @@ export default function AcquisitionFunnelPage() {
         if (businessName.trim().length < 2) throw new Error('Informe o nome do negócio.');
         const preset = segmentPresets[segment];
         const content = preview?.content || createPreviewContent(segment, businessName);
-        const data = await responseJson(await fetch(`/api/acquisition/sessions/${session.sessionKey}/preview`, { method: preview ? 'PATCH' : 'POST', headers: funnelHeaders(session), body: JSON.stringify({ segmentSlug: segment, templateSlug: preset.templateSlug, businessName, theme: { primaryColor: color || preset.accent }, content }) }));
+        const data = await responseJson(await fetch(`/api/acquisition/sessions/${session.sessionKey}/preview`, { method: preview ? 'PATCH' : 'POST', headers: funnelHeaders(session), body: JSON.stringify({ segmentSlug: segment, templateSlug: chosenTemplateSlug || preset.templateSlug, businessName, theme: { primaryColor: color || preset.accent }, content }) }));
         setPreview(data.preview); setColor(data.preview.theme.primaryColor); setPreviewPage('inicio');
       } else {
         await responseJson(await fetch(`/api/acquisition/sessions/${session.sessionKey}`, { method: 'PATCH', headers: funnelHeaders(session), body: JSON.stringify({ currentStep: next === 1 ? 'segment' : 'configuration', configuration: { segmentSlug: segment, businessName, goal, primaryColor: color } }) }));
@@ -123,7 +155,7 @@ export default function AcquisitionFunnelPage() {
     if (!session || !preview) return;
     setLoading(true); setError('');
     try {
-      const data = await responseJson(await fetch(`/api/acquisition/sessions/${session.sessionKey}/preview`, { method: 'PATCH', headers: funnelHeaders(session), body: JSON.stringify({ segmentSlug: segment, templateSlug: segmentPresets[segment].templateSlug, businessName, theme: { primaryColor: color }, content: preview.content }) }));
+      const data = await responseJson(await fetch(`/api/acquisition/sessions/${session.sessionKey}/preview`, { method: 'PATCH', headers: funnelHeaders(session), body: JSON.stringify({ segmentSlug: segment, templateSlug: chosenTemplateSlug || segmentPresets[segment].templateSlug, businessName, theme: { primaryColor: color }, content: preview.content }) }));
       setPreview(data.preview);
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Falha ao atualizar.'); } finally { setLoading(false); }
   }
@@ -138,7 +170,14 @@ export default function AcquisitionFunnelPage() {
     setLoading(true); setError('');
     try {
       const addonData = await responseJson(await fetch(`/api/catalog/addons?service=sites-prontos&segment=${encodeURIComponent(segment)}`, { cache: 'no-store' }));
-      setAddons((addonData.addons || []).filter((item: Addon) => item.code !== 'domain-registration')); setStep(4);
+      const availableAddons = ((addonData.addons || []) as Addon[]).filter((item: Addon) => item.code !== 'domain-registration');
+      setAddons(availableAddons);
+      // Add-ons pré-marcados na vitrine entram selecionados (só os que existem aqui).
+      if (chosenAddonCodes.length > 0) {
+        const availableCodes = new Set(availableAddons.map((item: Addon) => item.code));
+        setSelectedAddons((current) => Array.from(new Set([...current, ...chosenAddonCodes.filter((code) => availableCodes.has(code))])));
+      }
+      setStep(4);
       await sendEvent(session, 'preview_viewed', 'preview_viewed', { device, segment });
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Falha ao carregar os planos.'); } finally { setLoading(false); }
   }

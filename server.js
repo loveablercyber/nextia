@@ -18,6 +18,7 @@ import { ensureAutomationSchema, handleAutomationApi, isAutomationApiPath } from
 import { handleVisualAgentApi, isVisualAgentApiPath } from './visual-agent-api.js';
 import { ensureAcquisitionSchema, handleAcquisitionApi, isAcquisitionApiPath } from './acquisition-api.js';
 import { handleSitePlatformApi, isSitePlatformApiPath } from './site-platform-api.js';
+import { handleLojaVirtualApi, handleVirtualStoreMpPaymentUpdate, isLojaVirtualApiPath } from './loja-virtual-api.js';
 import { ensureMarketingPopupsSchema, forwardSupportTicketToWhatsApp, getActiveMarketingPopup, handleWhatsAppManagementApi, isWhatsAppManagementApiPath } from './whatsapp-management-api.js';
 import { AutomationWorker } from './automation-engine.js';
 import { AIService } from './ai-service.js';
@@ -56,6 +57,7 @@ const authRateLimit = createSlidingWindowLimiter();
 let supportSchemaPromise;
 let serviceOrderSchemaPromise;
 let commercialCatalogSchemaPromise;
+let storeSchemaPromise;
 const execFileAsync = promisify(execFile);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -128,7 +130,10 @@ async function readJson(req) {
   const chunks = [];
   let totalBytes = 0;
   const pathname = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`).pathname;
-  const maxBytes = pathname === '/api/app/project/file' ? 28 * 1024 * 1024 : 1024 * 1024;
+  // Pedidos da loja aceitam arte em base64 (até ~5 MB); limite maior só aqui.
+  const maxBytes = pathname === '/api/app/project/file' ? 28 * 1024 * 1024
+    : pathname === '/api/store/product-orders' ? 8 * 1024 * 1024
+      : 1024 * 1024;
   for await (const chunk of req) {
     totalBytes += chunk.length;
     if (totalBytes > maxBytes) throw httpError(413, 'Corpo da requisição excede o limite permitido.', 'BODY_TOO_LARGE');
@@ -1174,6 +1179,1758 @@ async function ensureCommercialCatalogSchema(client) {
   }
 }
 
+// === LOJA (parceiros) — helpers puros (testados em test-loja.mjs) ===
+const STORE_PRODUCT_CATEGORIES = ['grafica', 'personalizados', 'modelos'];
+const STORE_PRODUCT_KINDS = ['produto', 'servico'];
+const STORE_SUPPLIER_STATUSES = ['aguardando_pagamento', 'recebido', 'repassado', 'producao', 'enviado', 'entregue', 'cancelado'];
+const STORE_SUPPLIER_TRANSITIONS = {
+  aguardando_pagamento: ['cancelado'],
+  recebido: ['repassado', 'cancelado'],
+  repassado: ['producao', 'cancelado'],
+  producao: ['enviado', 'cancelado'],
+  enviado: ['entregue', 'cancelado'],
+  entregue: [],
+  cancelado: [],
+};
+
+function formatPublicCode(n) {
+  const num = Number(n);
+  if (!Number.isInteger(num) || num < 1) return null;
+  return `LOJA-${String(num).padStart(4, '0')}`;
+}
+
+function marginCents(salePriceCents, costCents) {
+  return Number(salePriceCents || 0) - Number(costCents || 0);
+}
+
+function storeOrderTotalCents(unitPriceCents, quantity) {
+  return Number(unitPriceCents || 0) * Number(quantity || 0);
+}
+
+// Transições do pedido do fornecedor. "recebido" só entra via pagamento
+// confirmado (viaPayment); o Admin avança recebido→repassado→producao→
+// enviado→entregue e pode cancelar qualquer status exceto "entregue".
+function validateSupplierTransition(from, to, viaPayment = false) {
+  if (!STORE_SUPPLIER_STATUSES.includes(from) || !STORE_SUPPLIER_STATUSES.includes(to)) return false;
+  if (from === to) return true;
+  if (viaPayment && from === 'aguardando_pagamento' && to === 'recebido') return true;
+  return (STORE_SUPPLIER_TRANSITIONS[from] || []).includes(to);
+}
+
+function normalizeStoreAddress(address) {
+  const source = address && typeof address === 'object' ? address : {};
+  const cepDigits = String(source.cep || '').replace(/\D/g, '');
+  const normalized = {
+    cep: cepDigits.length === 8 ? `${cepDigits.slice(0, 5)}-${cepDigits.slice(5)}` : String(source.cep || '').trim().slice(0, 20),
+    street: String(source.street || '').trim().slice(0, 200),
+    number: String(source.number || '').trim().slice(0, 30),
+    complement: String(source.complement || '').trim().slice(0, 120),
+    neighborhood: String(source.neighborhood || '').trim().slice(0, 120),
+    city: String(source.city || '').trim().slice(0, 120),
+    state: String(source.state || '').trim().toUpperCase().slice(0, 2),
+  };
+  const missing = [];
+  if (cepDigits.length !== 8) missing.push('CEP válido (8 dígitos)');
+  if (!normalized.street) missing.push('rua');
+  if (!normalized.number) missing.push('número');
+  if (!normalized.city) missing.push('cidade');
+  if (!/^[A-Z]{2}$/.test(normalized.state)) missing.push('UF (2 letras)');
+  return { ok: missing.length === 0, address: normalized, missing };
+}
+
+function validateStoreProductFields(fields) {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(fields.slug || ''))) return 'Slug inválido. Use letras minúsculas, números e hífens.';
+  if (!String(fields.name || '').trim()) return 'Informe o nome do produto.';
+  if (!STORE_PRODUCT_CATEGORIES.includes(fields.category)) return 'Categoria inválida. Use grafica, personalizados ou modelos.';
+  if (!STORE_PRODUCT_KINDS.includes(fields.kind)) return 'Tipo inválido. Use produto ou servico.';
+  if (!Number.isInteger(fields.salePriceCents) || fields.salePriceCents <= 0) return 'Preço de venda inválido. Informe um valor maior que zero.';
+  if (!Number.isInteger(fields.costCents) || fields.costCents < 0) return 'Custo inválido. Informe um valor maior ou igual a zero.';
+  if (!Number.isInteger(fields.deliveryDays) || fields.deliveryDays < 0) return 'Prazo de entrega inválido.';
+  if (!Number.isInteger(fields.sortOrder)) return 'Ordem de exibição inválida.';
+  // Campos da loja V2 (validados quando presentes; o Admin sempre os envia).
+  if (fields.pricingMode !== undefined && !['fixed', 'per_unit', 'per_m2', 'matrix'].includes(fields.pricingMode)) return 'Modo de preço inválido. Use fixed, per_unit, per_m2 ou matrix.';
+  if (fields.productionDays !== undefined && (!Number.isInteger(fields.productionDays) || fields.productionDays < 0)) return 'Prazo de produção inválido.';
+  if (fields.costPending !== undefined && typeof fields.costPending !== 'boolean') return 'Indicador de custo pendente inválido.';
+  if (fields.saleRounding !== undefined && !['none', '90'].includes(fields.saleRounding)) return 'Arredondamento de preço inválido. Use none ou 90.';
+  if (fields.pricingMode === 'matrix') {
+    let matrix = fields.costMatrix ?? fields.cost_matrix;
+    if (typeof matrix === 'string') { try { matrix = JSON.parse(matrix); } catch { matrix = null; } }
+    if (!matrix || Object.keys(matrix).length === 0) return 'Modo matriz exige a tabela de custos (variação × quantidade).';
+    for (const [dimKey, row] of Object.entries(matrix)) {
+      if (!row || typeof row !== 'object' || Object.keys(row).length === 0) return `Matriz de custos inválida na variação "${dimKey}".`;
+      for (const [qtyKey, value] of Object.entries(row)) {
+        if (!Number.isInteger(Number(value)) || Number(value) <= 0) return `Custo inválido na matriz (${dimKey} × ${qtyKey}). Informe centavos inteiros maiores que zero.`;
+      }
+    }
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\+[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(String(fields.matrixGroupKey || ''))) return 'Informe o grupo dimensão da matriz (ex.: papel, tamanho ou tamanho+papel).';
+  }
+  if (fields.marginPercent !== undefined && (typeof fields.marginPercent !== 'number' || !Number.isFinite(fields.marginPercent) || fields.marginPercent < 0 || fields.marginPercent > 10000)) return 'Margem inválida. Informe um percentual maior ou igual a zero.';
+  if (fields.minMarginPercent !== undefined && (typeof fields.minMarginPercent !== 'number' || !Number.isFinite(fields.minMarginPercent) || fields.minMarginPercent < 0 || fields.minMarginPercent > 10000)) return 'Margem mínima inválida. Informe um percentual maior ou igual a zero.';
+  if (fields.baseQuantity !== undefined && (!Number.isInteger(fields.baseQuantity) || fields.baseQuantity < 1)) return 'Quantidade base inválida. Informe um inteiro maior ou igual a 1.';
+  if (fields.supplierFeePercent !== undefined && (typeof fields.supplierFeePercent !== 'number' || !Number.isFinite(fields.supplierFeePercent) || fields.supplierFeePercent < 0 || fields.supplierFeePercent > 99)) return 'Taxa do fornecedor inválida. Informe um percentual entre 0 e 99.';
+  if (fields.supplierFeeFixedCents !== undefined && (!Number.isInteger(fields.supplierFeeFixedCents) || fields.supplierFeeFixedCents < 0)) return 'Taxa fixa do fornecedor inválida. Informe centavos inteiros maiores ou iguais a zero.';
+  if (fields.mpFeePercent !== undefined && (typeof fields.mpFeePercent !== 'number' || !Number.isFinite(fields.mpFeePercent) || fields.mpFeePercent < 0 || fields.mpFeePercent >= 90)) return 'Taxa do Mercado Pago inválida. Informe um percentual entre 0 e 90.';
+  if (fields.taxReservePercent !== undefined && (typeof fields.taxReservePercent !== 'number' || !Number.isFinite(fields.taxReservePercent) || fields.taxReservePercent < 0 || fields.taxReservePercent >= 90)) return 'Reserva de imposto inválida. Informe um percentual entre 0 e 90.';
+  if (fields.mpFeePercent !== undefined && fields.taxReservePercent !== undefined && fields.mpFeePercent + fields.taxReservePercent >= 90) return 'Taxa MP + reserva de imposto não podem somar 90% ou mais.';
+  if (fields.fxMarketRate !== undefined && (typeof fields.fxMarketRate !== 'number' || !Number.isFinite(fields.fxMarketRate) || fields.fxMarketRate <= 0)) return 'Câmbio de mercado inválido. Informe um valor maior que zero.';
+  if (fields.marginPercent !== undefined && fields.minMarginPercent !== undefined && fields.marginPercent < fields.minMarginPercent) {
+    return 'Margin Guard: a margem deve ser maior ou igual à margem mínima.';
+  }
+  if (fields.minMarginPercent !== undefined && fields.costCents > 0) {
+    // Com taxa de fornecedor sobre o lucro (Uma Penca: 18% + R$ 1/peça), o
+    // piso é calculado sobre o lucro líquido de 1 peça.
+    const feePercent = Math.min(99, Math.max(0, Number(fields.supplierFeePercent) || 0));
+    const feeFixed = Math.max(0, Number(fields.supplierFeeFixedCents) || 0);
+    const plainFloor = Math.ceil(fields.costCents * (1 + fields.minMarginPercent / 100));
+    const feeFloor = feePercent > 0 || feeFixed > 0
+      ? Math.ceil(fields.costCents + (fields.costCents * (fields.minMarginPercent / 100) + feeFixed) / (1 - feePercent / 100))
+      : plainFloor;
+    if (fields.salePriceCents < Math.max(plainFloor, feeFloor)) {
+      return feePercent > 0 || feeFixed > 0
+        ? 'Margin Guard: preço não cobre custo + taxa do fornecedor + margem mínima líquida. Aumente o preço de venda ou reduza o custo/margem mínima.'
+        : 'Margin Guard: preço abaixo do custo + margem mínima. Aumente o preço de venda ou reduza o custo/margem mínima.';
+    }
+  }
+  return null;
+}
+
+// Serialização pública nunca expõe custo/margem nem o fornecedor: na vitrine
+// só aparecem os produtos catalogados (decisão do Antonio, 20/12/2026). O
+// nome do fornecedor e a fonte do modelo são identificação interna do Admin.
+// Para a vitrine, o servidor traduz o fornecedor em flags neutras de prazo e
+// garantia (entrega conforme o CEP / troca por defeito), sem nomeá-lo.
+function serializeStoreProduct(row, { includeCost = false } = {}) {
+  const supplierName = String(row.supplier || '').trim().toLowerCase();
+  const product = {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    category: row.category,
+    description: row.description || '',
+    salePriceCents: Number(row.sale_price_cents),
+    photoUrl: row.photo_url || '',
+    deliveryDays: Number(row.delivery_days || 0),
+    productionDays: Number(row.production_days || 0),
+    deliveryByCep: supplierName === 'uma penca',
+    defectExchangeDays: supplierName === 'uma penca' ? 30 : null,
+    isPremiumModel: Boolean(row.source),
+    kind: row.kind,
+    recurring: Boolean(row.recurring),
+    badge: row.badge || null,
+    sortOrder: Number(row.sort_order || 0),
+    pricingMode: row.pricing_mode || 'fixed',
+    baseQuantity: Number(row.base_quantity || 1),
+    segment: row.segment || null,
+    installFeeCents: Number(row.install_fee_cents ?? 19900),
+    installFeePercent: row.install_fee_percent === null || row.install_fee_percent === undefined ? 0 : Number(row.install_fee_percent),
+  };
+  if (row.source) product.premiumPrices = computePremiumPrices(row);
+  if (includeCost) {
+    product.supplier = row.supplier || '';
+    product.source = row.source || null;
+    product.costCents = Number(row.cost_cents || 0);
+    product.costUsdCents = Number(row.cost_usd_cents || 0);
+    product.usdBrlRate = row.usd_brl_rate === null || row.usd_brl_rate === undefined ? 6.05 : Number(row.usd_brl_rate);
+    product.fxMarketRate = row.fx_market_rate === null || row.fx_market_rate === undefined ? 5.68 : Number(row.fx_market_rate);
+    product.fxUpdatedAt = row.fx_updated_at || null;
+    product.fxStale = Boolean(product.source) && (
+      !product.fxUpdatedAt
+      || (Date.now() - new Date(product.fxUpdatedAt).getTime() > 7 * 86400000)
+      || product.fxMarketRate > product.usdBrlRate
+    );
+    product.mpFeePercent = row.mp_fee_percent === null || row.mp_fee_percent === undefined ? 4.99 : Number(row.mp_fee_percent);
+    product.taxReservePercent = row.tax_reserve_percent === null || row.tax_reserve_percent === undefined ? 0 : Number(row.tax_reserve_percent);
+    product.sourceProductRef = row.source_product_ref || null;
+    product.sourceUrl = row.source_url || null;
+    product.sourceImageUrl = row.source_image_url || null;
+    product.marginCents = marginCents(product.salePriceCents, product.costCents);
+    product.marginPercent = Number(row.margin_percent ?? 40);
+    product.minMarginPercent = Number(row.min_margin_percent ?? 25);
+    product.costPending = Boolean(row.cost_pending);
+    product.supplierFeePercent = row.supplier_fee_percent === null || row.supplier_fee_percent === undefined ? 0 : Number(row.supplier_fee_percent);
+    product.supplierFeeFixedCents = Number(row.supplier_fee_fixed_cents || 0);
+    product.supplierFeeCents = Math.round((product.salePriceCents - product.costCents) * (product.supplierFeePercent / 100)) + product.supplierFeeFixedCents;
+    product.netProfitCents = product.salePriceCents - product.costCents - product.supplierFeeCents;
+    product.saleRounding = row.sale_rounding === '90' ? '90' : 'none';
+    product.costMatrix = (() => {
+      const raw = row.cost_matrix;
+      if (!raw) return null;
+      if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
+      return typeof raw === 'object' ? raw : null;
+    })();
+    product.matrixGroupKey = row.matrix_group_key || null;
+    product.active = Boolean(row.active);
+    product.createdAt = row.created_at || null;
+    product.updatedAt = row.updated_at || null;
+  }
+  return product;
+}
+
+// Link do pedido no fornecedor (rastreabilidade interna do Admin):
+// cada pedido guarda a URL direta do pedido no painel do fornecedor.
+// Sem link colado, o atalho é a área de pedidos do fornecedor (mapa abaixo,
+// espelhado na coluna suppliers.orders_area_url — migração 0051).
+const SUPPLIER_ORDERS_AREA_URLS = {
+  atualcard: 'https://www.atualcard.com.br/',
+  umapenca: 'https://umapenca.com/painel/home',
+  templatemonster: 'https://account.templatemonster.com/#/downloads',
+};
+
+function supplierKeyFromValue(value) {
+  const normalized = String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!normalized) return '';
+  if (normalized.includes('atualcard')) return 'atualcard';
+  if (normalized.includes('umapenca')) return 'umapenca';
+  if (normalized.includes('templatemonster')) return 'templatemonster';
+  if (normalized.includes('brasilarte')) return 'brasilarte';
+  return normalized;
+}
+
+function supplierOrdersAreaUrl(supplierValue, storedUrl) {
+  const stored = validateSupplierOrderUrl(storedUrl);
+  if (stored.ok && stored.url) return stored.url;
+  return SUPPLIER_ORDERS_AREA_URLS[supplierKeyFromValue(supplierValue)] || null;
+}
+
+// Valida o link do pedido no fornecedor: só https, até 1000 caracteres.
+// undefined = campo não enviado (manter o atual); vazio = limpar o link.
+function validateSupplierOrderUrl(value) {
+  if (value === undefined) return { ok: true, url: undefined };
+  const raw = String(value ?? '').trim();
+  if (!raw) return { ok: true, url: null };
+  if (raw.length > 1000) return { ok: false, error: 'O link do pedido no fornecedor é longo demais (máximo de 1000 caracteres).' };
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return { ok: false, error: 'O link do pedido no fornecedor não é uma URL válida. Cole o endereço completo da página do pedido.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'O link do pedido no fornecedor precisa começar com https://.' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+// Linha do tempo interna do pedido (Admin): pedido Nextia → pagamento →
+// compra no fornecedor (nº + link + data) → produção → envio → entrega.
+// Nunca vai para o cliente: serializeSupplierOrder só a inclui no Admin.
+function buildSupplierOrderTimeline(row) {
+  const entries = [];
+  const push = (entry) => {
+    if (entry && entry.at) entries.push(entry);
+  };
+  push({ key: 'pedido', label: 'Pedido Nextia criado', at: row.created_at || null });
+  push({ key: 'pagamento', label: 'Pagamento confirmado', at: row.paid_at || null });
+  const areaUrl = supplierOrdersAreaUrl(row.product_source || row.supplier, row.orders_area_url);
+  const directUrl = row.supplier_order_url || null;
+  if (row.purchase_at || row.purchase_status === 'comprado' || row.purchase_status === 'entregue' || directUrl) {
+    push({
+      key: 'compra',
+      label: 'Compra no fornecedor',
+      at: row.purchase_at || row.license_purchased_at || null,
+      ref: row.purchase_ref || row.license_order_ref || row.supplier_reference || null,
+      url: directUrl || areaUrl,
+      urlIsShortcut: !directUrl && Boolean(areaUrl),
+    });
+  }
+  const history = Array.isArray(row.status_history) ? row.status_history : [];
+  const labels = {
+    recebido: 'Pedido recebido (pago)',
+    repassado: 'Repassado ao fornecedor',
+    producao: 'Em produção',
+    enviado: 'Enviado',
+    entregue: 'Entregue',
+    cancelado: 'Cancelado',
+  };
+  for (const entry of history) {
+    if (!entry || !labels[entry.status]) continue;
+    push({
+      key: entry.status,
+      label: labels[entry.status],
+      at: entry.at || entry.createdAt || null,
+      trackingCode: entry.status === 'enviado' ? row.tracking_code || null : null,
+    });
+  }
+  return entries.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+}
+
+// Pedidos V1: sale_price_cents/cost_cents são snapshots unitários e o total é
+// unitário × quantidade. Pedidos V2 (com quote): sale_price_cents/cost_cents
+// já são os totais configurados e o total vem de quote.saleCents.
+function serializeSupplierOrder(row, { admin = false } = {}) {
+  const quantity = Number(row.quantity || 1);
+  const salePriceCents = Number(row.sale_price_cents || 0);
+  let quote = null;
+  if (row.quote && typeof row.quote === 'object') quote = row.quote;
+  else if (typeof row.quote === 'string') { try { quote = JSON.parse(row.quote); } catch { quote = null; } }
+  const hasQuote = Boolean(quote && Number.isFinite(Number(quote.saleCents)));
+  const order = {
+    id: row.id,
+    publicCode: row.public_code,
+    productSlug: row.product_slug || null,
+    productName: row.product_name_snapshot,
+    photoUrl: row.photo_url || '',
+    salePriceCents,
+    quantity,
+    totalCents: hasQuote ? Number(quote.saleCents) : storeOrderTotalCents(salePriceCents, quantity),
+    selections: row.selections && typeof row.selections === 'object' ? row.selections : {},
+    summary: hasQuote && Array.isArray(quote.summary) ? quote.summary : [],
+    breakdown: hasQuote && Array.isArray(quote.breakdown) ? quote.breakdown : [],
+    artMode: row.art_mode || null,
+    artFilename: row.art_filename || null,
+    areaM2: row.area_m2 === null || row.area_m2 === undefined ? null : Number(row.area_m2),
+    status: row.status,
+    paymentStatus: row.payment_status,
+    licenseStatus: row.license_status || null,
+    purchaseMode: row.purchase_mode || null,
+    purchaseStatus: row.purchase_status || null,
+    trackingCode: row.tracking_code || null,
+    deliveryDays: Number(row.delivery_days || 0),
+    customerName: row.customer_name || '',
+    deliveryAddress: row.delivery_address || {},
+    notes: row.notes || null,
+    statusHistory: Array.isArray(row.status_history) ? row.status_history : [],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    paidAt: row.paid_at || null,
+  };
+  if (admin) {
+    order.costCents = hasQuote ? Number(quote.costCents || 0) : Number(row.cost_cents || 0);
+    order.marginCents = hasQuote
+      ? Number(quote.saleCents) - order.costCents
+      : marginCents(salePriceCents, order.costCents) * quantity;
+    order.supplier = row.supplier || '';
+    order.supplierReference = row.supplier_reference || null;
+    order.commercialOrderId = row.commercial_order_id;
+    order.userId = row.user_id;
+    order.customerProfileName = row.customer_profile_name || null;
+    order.customerEmail = row.customer_email || null;
+    order.licenseOrderRef = row.license_order_ref || null;
+    order.licensePurchasedAt = row.license_purchased_at || null;
+    order.licenseNote = row.license_note || null;
+    order.tmConsent = Boolean(row.tm_consent);
+    order.tmConsentAt = row.tm_consent_at || null;
+    order.tmAccountEmail = row.tm_account_email || null;
+    order.tmAccountStatus = row.tm_account_status || null;
+    order.tmAccountCreatedAt = row.tm_account_created_at || null;
+    order.licenseType = row.license_type || 'Personal';
+    order.licenseCostUsdCents = row.license_cost_usd_cents === null || row.license_cost_usd_cents === undefined ? null : Number(row.license_cost_usd_cents);
+    order.licenseCostBrlCents = row.license_cost_brl_cents === null || row.license_cost_brl_cents === undefined ? null : Number(row.license_cost_brl_cents);
+    order.licenseProjectName = row.license_project_name || null;
+    order.purchaseRef = row.purchase_ref || null;
+    order.purchaseAt = row.purchase_at || null;
+    order.purchaseNote = row.purchase_note || null;
+    order.supplierOrderUrl = row.supplier_order_url || null;
+    order.supplierOrdersAreaUrl = supplierOrdersAreaUrl(row.product_source || row.supplier, row.orders_area_url);
+    order.supplierOrderLink = order.supplierOrderUrl || order.supplierOrdersAreaUrl;
+    order.supplierOrderLinkIsShortcut = !order.supplierOrderUrl && Boolean(order.supplierOrdersAreaUrl);
+    order.timeline = buildSupplierOrderTimeline(row);
+  }
+  return order;
+}
+// === fim dos helpers puros da loja ===
+
+// === helpers puros da loja v2 ===
+// Motor de preço configurável, arte, add-ons de cliente, segmentos, modelos
+// por segmento e relatórios. Sem dependência de banco: testados em
+// test-loja-v2.mjs por extração entre estes marcadores.
+const STORE_PRICING_MODES = ['fixed', 'per_unit', 'per_m2', 'matrix'];
+const STORE_SALE_ROUNDINGS = ['none', '90'];
+const STORE_OPTION_INPUT_TYPES = ['select', 'quantity', 'quantity_select', 'dimensions', 'art', 'toggle'];
+const STORE_OPTION_COST_SCOPES = ['unit', 'total'];
+const STORE_ART_MIME_TYPES = ['image/png', 'image/jpeg', 'image/svg+xml', 'application/pdf'];
+const STORE_ART_MAX_BASE64_CHARS = 6700000; // ~5 MB de arquivo em base64
+const STORE_EVENT_TYPES = ['visita', 'agendamento', 'pedido', 'contato', 'whatsapp_click'];
+const SITE_TEMPLATE_CARD_LAYOUTS = ['grade', 'lista', 'destaque', 'mosaico'];
+const SITE_TEMPLATE_ICON_SETS = ['classico', 'moderno', 'minimalista', 'premium'];
+const SITE_TEMPLATE_HERO_STYLES = ['foto', 'gradiente', 'dividido', 'centralizado'];
+const SITE_TEMPLATE_PALETTE_KEYS = ['primary', 'secondary', 'accent', 'background', 'surface', 'text'];
+const STORE_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const STORE_HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+
+function storeV2Number(value, fallback = 0) {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+function storeV2GroupKey(group) { return group?.key || group?.groupKey || group?.group_key || ''; }
+function storeV2GroupLabel(group) { return group?.label || storeV2GroupKey(group); }
+function storeV2GroupType(group) { return group?.inputType || group?.input_type || 'select'; }
+function storeV2GroupMin(group) { const v = group?.minValue ?? group?.min_value; return v === null || v === undefined ? null : Number(v); }
+function storeV2GroupMax(group) { const v = group?.maxValue ?? group?.max_value; return v === null || v === undefined ? null : Number(v); }
+function storeV2OptionKey(option) { return option?.key || option?.optionKey || option?.option_key || ''; }
+function storeV2OptionDelta(option) { return Math.round(storeV2Number(option?.costDeltaCents ?? option?.cost_delta_cents, 0)); }
+function storeV2OptionScope(option) { return (option?.costScope || option?.cost_scope) === 'total' ? 'total' : 'unit'; }
+function storeV2OptionQuantityValue(option) { const v = option?.quantityValue ?? option?.quantity_value; return v === null || v === undefined ? null : Number(v); }
+function storeV2OptionIsDefault(option) { return Boolean(option?.isDefault ?? option?.is_default); }
+function storeV2OptionActive(option) { return option?.active !== false; }
+function storeV2FormatMeasure(value) {
+  const num = Math.round(storeV2Number(value) * 100) / 100;
+  return String(num).replace('.', ',');
+}
+
+function saleDeltaCents(costDeltaCents, marginPercent) {
+  return Math.round(storeV2Number(costDeltaCents) * (1 + storeV2Number(marginPercent) / 100));
+}
+
+// Margem específica da opção (sobrescreve a do produto quando presente).
+function storeV2OptionMargin(option) {
+  const v = option?.marginPercent ?? option?.margin_percent;
+  if (v === null || v === undefined || v === '') return null;
+  const num = Number(v);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+// Arredonda a venda para cima até o próximo valor terminado em ,90
+// (ex.: 7215 -> 7290; 7290 -> 7290; 7295 -> 7390). Só aumenta o preço,
+// portanto nunca fura o Margin Guard aplicado antes.
+function roundSaleTo90(saleCents) {
+  const cents = Math.round(storeV2Number(saleCents));
+  const rest = ((cents % 100) + 100) % 100;
+  if (rest === 90) return cents;
+  return rest < 90 ? cents - rest + 90 : cents - rest + 190;
+}
+
+// Matriz de custo (modo 'matrix'): { <chave da opção dimensão>: { <chave da
+// opção quantidade>: custoCentavos } }. Aceita objeto ou JSON (linha do banco).
+function storeV2CostMatrix(source) {
+  const raw = source?.costMatrix ?? source?.cost_matrix;
+  if (!raw) return null;
+  if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
+  return typeof raw === 'object' ? raw : null;
+}
+
+function storeV2MatrixCostCents(matrix, dimKey, qtyKey) {
+  const row = matrix && typeof matrix === 'object' ? matrix[dimKey] : null;
+  const value = row && typeof row === 'object' ? row[qtyKey] : null;
+  const num = Number(value);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+// Motor de preço da loja V2. product aceita camelCase ou snake_case (linha do
+// banco). groups: [{key,label,inputType,required,minValue,maxValue,options}].
+// selections: {groupKey: optionKey}. opts: {quantity, widthM, heightM}.
+// Retorna {ok, errors, costCents, saleCents, marginPercent, units, quantity,
+// areaM2, breakdown, summary}. O breakdown de venda soma exatamente saleCents
+// (a linha base absorve o arredondamento).
+function computeStoreQuote(product, groups, selections, opts = {}) {
+  const errors = [];
+  const source = product && typeof product === 'object' ? product : {};
+  const baseCostCents = Math.round(storeV2Number(source.costCents ?? source.cost_cents, 0));
+  const catalogSaleCents = Math.round(storeV2Number(source.salePriceCents ?? source.sale_price_cents, 0));
+  const pricingMode = STORE_PRICING_MODES.includes(source.pricingMode || source.pricing_mode) ? (source.pricingMode || source.pricing_mode) : 'fixed';
+  const marginPercent = storeV2Number(source.marginPercent ?? source.margin_percent, 40);
+  const minMarginPercent = storeV2Number(source.minMarginPercent ?? source.min_margin_percent, 25);
+  // Taxa do fornecedor sobre o lucro (ex.: Uma Penca cobra 18% do lucro +
+  // R$ 1,00/peça). O Margin Guard passa a valer sobre o lucro LÍQUIDO:
+  // líquido = venda − custo − taxa%×(venda − custo) − taxaFixa×peças
+  //         ≥ custo × margem mínima.
+  const supplierFeePercent = Math.min(99, Math.max(0, storeV2Number(source.supplierFeePercent ?? source.supplier_fee_percent, 0)));
+  const supplierFeeFixedCents = Math.max(0, Math.round(storeV2Number(source.supplierFeeFixedCents ?? source.supplier_fee_fixed_cents, 0)));
+  const supplierFeeFloorCents = (cost, pieces) => {
+    const plainFloor = Math.ceil(cost * (1 + minMarginPercent / 100));
+    if (supplierFeePercent <= 0 && supplierFeeFixedCents <= 0) return plainFloor;
+    const keep = 1 - supplierFeePercent / 100;
+    const feeFloor = Math.ceil(cost + (cost * (minMarginPercent / 100) + supplierFeeFixedCents * Math.max(1, pieces)) / keep);
+    return Math.max(plainFloor, feeFloor);
+  };
+  const supplierFeeFor = (sale, cost, pieces) => Math.round((sale - cost) * (supplierFeePercent / 100)) + supplierFeeFixedCents * Math.max(1, pieces);
+  const baseQuantity = Math.max(1, Math.round(storeV2Number(source.baseQuantity ?? source.base_quantity, 1)) || 1);
+  const saleRounding = STORE_SALE_ROUNDINGS.includes(source.saleRounding || source.sale_rounding) ? (source.saleRounding || source.sale_rounding) : 'none';
+  const costMatrix = pricingMode === 'matrix' ? storeV2CostMatrix(source) : null;
+  const matrixGroupKey = String(source.matrixGroupKey || source.matrix_group_key || '').trim();
+  // Dimensão da matriz pode ser composta (ex.: 'tamanho+papel'): a chave da
+  // linha é a junção das opções escolhidas com '|' (ex.: 'mini|kraft-240-1x0').
+  const matrixDimKeys = matrixGroupKey.split('+').map((key) => key.trim()).filter(Boolean);
+  const productName = String(source.name || 'Produto');
+  const groupList = (Array.isArray(groups) ? groups : [])
+    .filter((group) => group && group.active !== false)
+    .slice()
+    .sort((a, b) => storeV2Number(a.sortOrder ?? a.sort_order) - storeV2Number(b.sortOrder ?? b.sort_order));
+  const chosen = selections && typeof selections === 'object' ? selections : {};
+  const options = opts && typeof opts === 'object' ? opts : {};
+
+  const emptyResult = (extra = {}) => ({
+    ok: errors.length === 0,
+    errors,
+    costCents: 0,
+    saleCents: 0,
+    supplierFeeCents: 0,
+    netProfitCents: 0,
+    marginPercent,
+    units: 0,
+    quantity: 0,
+    areaM2: null,
+    breakdown: [],
+    summary: [],
+    ...extra,
+  });
+
+  // Produto sem grupos configuráveis: preço de catálogo × quantidade.
+  if (groupList.length === 0) {
+    const quantity = options.quantity === undefined || options.quantity === null ? 1 : Number(options.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000) {
+      errors.push('Quantidade inválida. Informe um número inteiro a partir de 1.');
+      return emptyResult();
+    }
+    const costCents = baseCostCents * quantity;
+    // Margin Guard também sem grupos: nunca abaixo do piso (com taxa do
+    // fornecedor, o piso garante o lucro líquido mínimo).
+    const saleCents = Math.max(catalogSaleCents * quantity, supplierFeeFloorCents(costCents, quantity), 100);
+    const supplierFeeCents = supplierFeeFor(saleCents, costCents, quantity);
+    return {
+      ok: true,
+      errors: [],
+      costCents,
+      saleCents,
+      supplierFeeCents,
+      netProfitCents: saleCents - costCents - supplierFeeCents,
+      marginPercent: costCents > 0 ? Math.round(((saleCents - costCents) / costCents) * 10000) / 100 : marginPercent,
+      units: quantity,
+      quantity,
+      areaM2: null,
+      breakdown: [{ label: productName, amountCents: saleCents }],
+      summary: [],
+    };
+  }
+
+  let quantity = null;
+  let areaM2 = null;
+  let unitDeltasCents = 0;
+  let totalDeltasCents = 0;
+  let quantityOptionKey = null;
+  let matrixDimOptionKey = null;
+  const matrixDimSelections = {};
+  let marginOverride = null;
+  const appliedOptions = []; // {group, option, appliedDeltaCents, scope}
+  const summary = [];
+
+  const resolveSelectOption = (group) => {
+    const groupKey = storeV2GroupKey(group);
+    const groupLabel = storeV2GroupLabel(group);
+    const activeOptions = (Array.isArray(group.options) ? group.options : []).filter(storeV2OptionActive);
+    let selectedKey = chosen[groupKey];
+    if (typeof selectedKey === 'boolean') {
+      selectedKey = selectedKey
+        ? (activeOptions.find((o) => storeV2OptionKey(o) === 'sim') ? 'sim' : storeV2OptionKey(activeOptions.find(storeV2OptionIsDefault) || activeOptions[0] || {}))
+        : (activeOptions.find((o) => storeV2OptionKey(o) === 'nao') ? 'nao' : null);
+    }
+    if (selectedKey === undefined || selectedKey === null || selectedKey === '') {
+      const fallback = activeOptions.find(storeV2OptionIsDefault);
+      if (fallback) return fallback;
+      if (group.required !== false) errors.push(`Selecione uma opção em "${groupLabel}".`);
+      return null;
+    }
+    const option = activeOptions.find((candidate) => storeV2OptionKey(candidate) === String(selectedKey));
+    if (!option) {
+      errors.push(`Opção inválida em "${groupLabel}". Atualize a página e tente de novo.`);
+      return null;
+    }
+    return option;
+  };
+
+  for (const group of groupList) {
+    const groupKey = storeV2GroupKey(group);
+    const groupLabel = storeV2GroupLabel(group);
+    const inputType = storeV2GroupType(group);
+    const minValue = storeV2GroupMin(group);
+    const maxValue = storeV2GroupMax(group);
+
+    if (inputType === 'quantity') {
+      const raw = options.quantity === undefined || options.quantity === null ? chosen[groupKey] : options.quantity;
+      if (raw === undefined || raw === null || raw === '') {
+        if (group.required !== false) errors.push(`Informe a quantidade em "${groupLabel}".`);
+        quantity = quantity ?? Math.max(1, Math.round(minValue || 1));
+      } else {
+        const parsed = Number(raw);
+        const min = minValue === null ? 1 : Math.round(minValue);
+        const max = maxValue === null ? 10000 : Math.round(maxValue);
+        if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+          errors.push(`Quantidade inválida em "${groupLabel}". Informe um número inteiro entre ${min} e ${max}.`);
+        } else {
+          quantity = parsed;
+        }
+      }
+      if (quantity !== null) summary.push({ groupKey, groupLabel, optionKey: null, label: `${quantity} un.` });
+      continue;
+    }
+
+    if (inputType === 'dimensions') {
+      const widthM = Number(options.widthM ?? chosen.widthM);
+      const heightM = Number(options.heightM ?? chosen.heightM);
+      const maxSide = maxValue === null ? 10 : maxValue;
+      const minSide = minValue === null ? 0 : minValue;
+      if (!Number.isFinite(widthM) || !Number.isFinite(heightM) || widthM <= 0 || heightM <= 0) {
+        errors.push('Informe a largura e a altura maiores que zero (em metros).');
+      } else if (widthM > maxSide || heightM > maxSide) {
+        errors.push(`Medida inválida: cada lado pode ter no máximo ${storeV2FormatMeasure(maxSide)} m.`);
+      } else if (minSide > 0 && (widthM < minSide || heightM < minSide)) {
+        errors.push(`Medida inválida: cada lado deve ter pelo menos ${storeV2FormatMeasure(minSide)} m.`);
+      } else {
+        areaM2 = Math.round(widthM * heightM * 100) / 100;
+        if (areaM2 < 0.5) {
+          errors.push('A área mínima é de 0,50 m². Aumente a largura ou a altura.');
+          areaM2 = null;
+        } else {
+          summary.push({
+            groupKey, groupLabel, optionKey: null,
+            label: `${storeV2FormatMeasure(widthM)} × ${storeV2FormatMeasure(heightM)} m (${storeV2FormatMeasure(areaM2)} m²)`,
+          });
+        }
+      }
+      continue;
+    }
+
+    // select, quantity_select, art, toggle
+    const option = resolveSelectOption(group);
+    if (!option) continue;
+    const optionKey = storeV2OptionKey(option);
+    summary.push({ groupKey, groupLabel, optionKey, label: String(option.label || optionKey) });
+    if (inputType === 'quantity_select') {
+      const quantityValue = storeV2OptionQuantityValue(option);
+      if (!Number.isInteger(quantityValue) || quantityValue < 1) {
+        errors.push(`Quantidade inválida em "${groupLabel}".`);
+        continue;
+      }
+      quantity = quantityValue;
+      quantityOptionKey = optionKey;
+    }
+    if (pricingMode === 'matrix' && matrixDimKeys.includes(groupKey)) matrixDimSelections[groupKey] = optionKey;
+    const optionMargin = storeV2OptionMargin(option);
+    if (optionMargin !== null) marginOverride = optionMargin;
+    appliedOptions.push({ group, option });
+  }
+
+  // Unidades de cobrança conforme o modo de preço.
+  let units = null;
+  let matrixCostCents = null;
+  if (pricingMode === 'matrix') {
+    // Custo exato da combinação dimensão × quantidade (tabela do fornecedor).
+    matrixDimOptionKey = matrixDimKeys.length > 0 && matrixDimKeys.every((key) => matrixDimSelections[key])
+      ? matrixDimKeys.map((key) => matrixDimSelections[key]).join('|')
+      : null;
+    matrixCostCents = storeV2MatrixCostCents(costMatrix, matrixDimOptionKey, quantityOptionKey);
+    if (matrixCostCents === null) {
+      if (errors.length === 0) errors.push('Esta combinação não está disponível. Escolha outra quantidade ou variação.');
+    } else {
+      units = 1;
+    }
+  } else if (pricingMode === 'per_m2') {
+    if (areaM2 === null && errors.length === 0) {
+      const widthM = Number(options.widthM);
+      const heightM = Number(options.heightM);
+      if (!Number.isFinite(widthM) || !Number.isFinite(heightM) || widthM <= 0 || heightM <= 0) {
+        errors.push('Informe a largura e a altura maiores que zero (em metros).');
+      } else if (widthM > 10 || heightM > 10) {
+        errors.push('Medida inválida: cada lado pode ter no máximo 10 m.');
+      } else {
+        areaM2 = Math.round(widthM * heightM * 100) / 100;
+        if (areaM2 < 0.5) { errors.push('A área mínima é de 0,50 m². Aumente a largura ou a altura.'); areaM2 = null; }
+      }
+    }
+    units = areaM2;
+    if (quantity === null) quantity = 1;
+  } else if (pricingMode === 'per_unit') {
+    if (quantity === null) {
+      const parsed = options.quantity === undefined || options.quantity === null ? 1 : Number(options.quantity);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10000) errors.push('Quantidade inválida. Informe um número inteiro a partir de 1.');
+      else quantity = parsed;
+    }
+    units = quantity;
+  } else {
+    // fixed: quantity_select escala por blocos da quantidade base; sem ele,
+    // quantity conta itens iguais.
+    if (quantity === null) {
+      const parsed = options.quantity === undefined || options.quantity === null ? 1 : Number(options.quantity);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10000) errors.push('Quantidade inválida. Informe um número inteiro a partir de 1.');
+      else quantity = parsed;
+    }
+    const hasQuantitySelect = groupList.some((group) => storeV2GroupType(group) === 'quantity_select');
+    units = quantity === null ? null : (hasQuantitySelect ? quantity / baseQuantity : quantity);
+  }
+
+  if (errors.length > 0 || units === null || !(units > 0)) {
+    if (errors.length === 0) errors.push('Configuração inválida. Revise as opções escolhidas.');
+    return emptyResult({ quantity: quantity || 0, areaM2, summary });
+  }
+
+  for (const { option } of appliedOptions) {
+    const delta = storeV2OptionDelta(option);
+    if (storeV2OptionScope(option) === 'total') totalDeltasCents += delta;
+    else unitDeltasCents += delta;
+  }
+
+  // No modo matriz o custo base é o da combinação (dimensão × quantidade);
+  // deltas de outros grupos (ex.: arte) somam normalmente.
+  const effectiveBaseCostCents = pricingMode === 'matrix' ? matrixCostCents : baseCostCents;
+  const costCents = Math.round((effectiveBaseCostCents + unitDeltasCents) * units + totalDeltasCents);
+  if (costCents < 0) {
+    errors.push('Configuração inválida: o custo calculado ficou negativo. Revise as opções.');
+    return emptyResult({ quantity, areaM2, summary });
+  }
+
+  const effectiveMarginPercent = marginOverride !== null ? marginOverride : marginPercent;
+  const marginFactor = 1 + effectiveMarginPercent / 100;
+  let saleCents = Math.ceil(costCents * marginFactor);
+  // Margin Guard: nunca abaixo do custo + margem mínima, nem abaixo de R$ 1,00.
+  // Com taxa de fornecedor sobre o lucro (Uma Penca), o piso sobe para que o
+  // lucro LÍQUIDO (após 18% + R$ 1/peça) ainda cubra a margem mínima.
+  const pieces = Math.max(1, Math.round(quantity || 1));
+  const guardFloorCents = supplierFeeFloorCents(costCents, pieces);
+  saleCents = Math.max(saleCents, guardFloorCents, 100);
+  if (saleRounding === '90') saleCents = Math.max(roundSaleTo90(saleCents), guardFloorCents);
+  const supplierFeeCents = supplierFeeFor(saleCents, costCents, pieces);
+
+  const breakdown = [];
+  let baseSaleCents = Math.round(effectiveBaseCostCents * units * marginFactor);
+  const optionLines = [];
+  for (const { group, option } of appliedOptions) {
+    const delta = storeV2OptionDelta(option);
+    const appliedDeltaCents = storeV2OptionScope(option) === 'total' ? delta : delta * units;
+    const deltaSaleCents = Math.round(appliedDeltaCents * marginFactor);
+    if (deltaSaleCents !== 0) {
+      optionLines.push({
+        label: `${storeV2GroupLabel(group)}: ${String(option.label || storeV2OptionKey(option))}`,
+        amountCents: deltaSaleCents,
+      });
+    }
+  }
+  const linesTotal = optionLines.reduce((sum, line) => sum + line.amountCents, 0);
+  baseSaleCents += saleCents - (baseSaleCents + linesTotal);
+  breakdown.push({ label: `${productName} (base)`, amountCents: baseSaleCents }, ...optionLines);
+
+  return {
+    ok: true,
+    errors: [],
+    costCents,
+    saleCents,
+    supplierFeeCents,
+    netProfitCents: saleCents - costCents - supplierFeeCents,
+    marginPercent: costCents > 0 ? Math.round(((saleCents - costCents) / costCents) * 10000) / 100 : marginPercent,
+    units: Math.round(units * 100) / 100,
+    quantity,
+    areaM2,
+    breakdown,
+    summary,
+  };
+}
+
+// Valida a arte escolhida para um grupo 'art'. art: {mode, fileName, mime,
+// dataBase64}. Retorna {ok, error}. Modos sem arquivo não exigem upload.
+function validateArtSelection(art, artGroup) {
+  if (!artGroup) return { ok: true, error: null };
+  const source = art && typeof art === 'object' ? art : {};
+  const activeOptions = (Array.isArray(artGroup.options) ? artGroup.options : []).filter(storeV2OptionActive);
+  const mode = String(source.mode || '').trim() || storeV2OptionKey(activeOptions.find(storeV2OptionIsDefault) || {});
+  if (!mode) return { ok: false, error: 'Escolha como quer enviar a arte da personalização.' };
+  if (activeOptions.length > 0 && !activeOptions.some((option) => storeV2OptionKey(option) === mode)) {
+    return { ok: false, error: 'Opção de arte inválida. Atualize a página e tente de novo.' };
+  }
+  if (mode !== 'upload') return { ok: true, error: null };
+  const fileName = String(source.fileName || '').trim();
+  const mime = String(source.mime || '').trim().toLowerCase();
+  let dataBase64 = String(source.dataBase64 || '');
+  if (dataBase64.startsWith('data:')) dataBase64 = dataBase64.slice(dataBase64.indexOf(',') + 1);
+  dataBase64 = dataBase64.replace(/\s+/g, '');
+  if (!fileName) return { ok: false, error: 'Envie o arquivo da sua arte (PNG, JPG, SVG ou PDF).' };
+  if (!STORE_ART_MIME_TYPES.includes(mime)) return { ok: false, error: 'Formato de arte não aceito. Envie PNG, JPG, SVG ou PDF.' };
+  if (!dataBase64) return { ok: false, error: 'Envie o arquivo da sua arte (PNG, JPG, SVG ou PDF).' };
+  if (dataBase64.length > STORE_ART_MAX_BASE64_CHARS) return { ok: false, error: 'A arte é muito grande. Envie um arquivo de até 5 MB.' };
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)) return { ok: false, error: 'Arquivo de arte inválido. Tente enviar novamente.' };
+  return { ok: true, error: null };
+}
+
+// Valor do período do contrato = base do plano + add-ons mensais ativos
+// (no anual, os add-ons multiplicam por 12).
+function recomputeContractMonthlyCents({ planPeriodAmountCents, billingCycle, activeMonthlyAddonsCents } = {}) {
+  const base = Math.max(0, Math.round(storeV2Number(planPeriodAmountCents, 0)));
+  const addons = Math.max(0, Math.round(storeV2Number(activeMonthlyAddonsCents, 0)));
+  return base + addons * (billingCycle === 'annual' ? 12 : 1);
+}
+
+// Margin Guard de add-on: preço nunca abaixo do custo + 25%.
+// Preço Nextia de um Modelo Premium: custo na fonte (US$) convertido pela
+// taxa editável + margem, com Margin Guard (nunca abaixo do custo + margem
+// mínima). Retorna custo em R$, preço de venda e margem efetiva.
+// Fórmula permanente em dólar (Antonio, 20/12/2026): preço = custo Personal
+// USD × câmbio efetivo × (1 + margem) ÷ (1 − taxa MP − reserva de imposto),
+// arredondado ,90 para cima. Margin Guard: nunca abaixo do custo + margem
+// mínima já líquida da taxa. O preço é recalculado do custo em dólar a cada
+// edição de câmbio/margem/taxa no Admin — nunca vende abaixo do custo.
+function computeLicenseSaleCents({ costUsdCents, usdBrlRate, marginPercent, minMarginPercent = 25, mpFeePercent = 4.99, taxReservePercent = 0, saleRounding = '90' } = {}) {
+  const usd = Math.max(0, Math.round(Number(costUsdCents) || 0));
+  const rate = Number(usdBrlRate) > 0 ? Number(usdBrlRate) : 6.05;
+  const margin = Math.max(0, Number(marginPercent) || 0);
+  const minMargin = Math.max(0, Number(minMarginPercent) || 0);
+  const feePercent = Math.min(90, Math.max(0, (Number(mpFeePercent) || 0) + (Number(taxReservePercent) || 0)));
+  const feeFactor = 1 - feePercent / 100;
+  const costBrlCents = Math.round(usd * rate);
+  const effectiveMargin = Math.max(margin, minMargin);
+  const guardFloorCents = Math.ceil(costBrlCents * (1 + minMargin / 100) / feeFactor);
+  let saleCents = Math.max(100, Math.ceil(costBrlCents * (1 + effectiveMargin / 100) / feeFactor), guardFloorCents);
+  if (saleRounding === '90') saleCents = Math.max(roundSaleTo90(saleCents), guardFloorCents, 100);
+  const feeCents = Math.round(saleCents * feePercent / 100);
+  return {
+    costBrlCents, saleCents, marginPercent: effectiveMargin, guardApplied: margin < minMargin,
+    feePercent, feeCents, netProfitCents: saleCents - feeCents - costBrlCents, guardFloorCents,
+  };
+}
+
+// Consentimento do modelo premium: a licença Personal é comprada na conta
+// TemplateMonster do próprio cliente, então o pedido exige o consentimento
+// de criação da conta com o e-mail dele (a senha é definida pelo cliente no
+// link de ativação; a Nextia nunca a guarda).
+function validatePremiumConsent(product = {}, body = {}) {
+  if (!product.source) return null;
+  if (body.tmConsent !== true) {
+    return 'Para comprar um modelo premium, autorize a criação da sua conta na TemplateMonster com o seu e-mail: é nela que a licença do modelo fica em seu nome. Você define a sua senha pelo link de ativação.';
+  }
+  const email = String(body.tmAccountEmail || '').trim();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return 'Informe um e-mail válido para a sua conta TemplateMonster.';
+  }
+  return null;
+}
+
+// Modelo Premium em duas formas de compra (Antonio, 20/12/2026): a licença
+// Personal é comprada na conta TemplateMonster do próprio cliente nos dois
+// modos. "com-instalacao" = licença + taxa de instalação (tempo do Antonio,
+// fixa ou percentual); "so-modelo" = só a licença na conta do cliente, que
+// baixa o modelo e instala onde quiser. Margin Guard nos dois modos.
+function computePremiumPrices(product = {}) {
+  const license = computeLicenseSaleCents({
+    costUsdCents: product.costUsdCents ?? product.cost_usd_cents,
+    usdBrlRate: product.usdBrlRate ?? product.usd_brl_rate,
+    marginPercent: product.marginPercent ?? product.margin_percent,
+    minMarginPercent: product.minMarginPercent ?? product.min_margin_percent,
+    mpFeePercent: product.mpFeePercent ?? product.mp_fee_percent ?? 4.99,
+    taxReservePercent: product.taxReservePercent ?? product.tax_reserve_percent ?? 0,
+    saleRounding: product.saleRounding ?? product.sale_rounding ?? '90',
+  });
+  const feePercent = Number(product.installFeePercent ?? product.install_fee_percent ?? 0) || 0;
+  const feeFixed = Math.max(0, Math.round(Number(product.installFeeCents ?? product.install_fee_cents ?? 19900) || 0));
+  const installFeeCents = feePercent > 0 ? Math.ceil(license.saleCents * feePercent / 100) : feeFixed;
+  return {
+    licenseSaleCents: license.saleCents,
+    costBrlCents: license.costBrlCents,
+    installFeeCents,
+    withInstallCents: license.saleCents + installFeeCents,
+    marginPercent: license.marginPercent,
+    feeCents: license.feeCents,
+    netProfitCents: license.netProfitCents,
+    guardApplied: license.guardApplied,
+  };
+}
+
+function computePremiumQuote(product = {}, purchaseMode = 'com-instalacao') {
+  const prices = computePremiumPrices(product);
+  const mode = purchaseMode === 'so-modelo' ? 'so-modelo' : 'com-instalacao';
+  const breakdown = [{ label: 'Modelo premium — licença Personal na sua conta TemplateMonster', amountCents: prices.licenseSaleCents }];
+  if (mode === 'com-instalacao') {
+    breakdown.push({ label: 'Instalação e configuração Nextia', amountCents: prices.installFeeCents });
+  }
+  const saleCents = breakdown.reduce((sum, line) => sum + line.amountCents, 0);
+  return {
+    ok: true, errors: [], saleCents, costCents: prices.costBrlCents,
+    marginPercent: prices.marginPercent, units: 1, quantity: 1, areaM2: null,
+    purchaseMode: mode,
+    breakdown,
+    summary: [{ groupKey: 'modo-compra', groupLabel: 'Forma de compra', optionKey: mode, label: mode === 'com-instalacao' ? 'Modelo + instalação Nextia' : 'Só o modelo — na sua conta TemplateMonster' }],
+    prices,
+  };
+}
+
+function slugifySubdomain(value = '') {
+  const slug = String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return slug || 'meu-site';
+}
+
+const DOMAIN_TLD_PRICES_CENTS = { 'com.br': 5990, com: 7990, 'net.br': 5990, net: 7990, org: 7990, loja: 8990, site: 6990 };
+
+function validateDomainName(value = '') {
+  const domain = String(value).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '');
+  if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(domain)) {
+    return { ok: false, error: 'Informe um domínio válido, como seunegocio.com.br.' };
+  }
+  const tld = domain.endsWith('.com.br') ? 'com.br' : domain.endsWith('.net.br') ? 'net.br' : domain.split('.').pop();
+  const priceCents = DOMAIN_TLD_PRICES_CENTS[tld];
+  if (!priceCents) return { ok: false, error: 'Esta extensão ainda não está disponível na Nextia. Use .com.br, .com, .net.br, .net, .org, .loja ou .site.' };
+  return { ok: true, domain, tld, priceCents };
+}
+
+// Disponibilidade pública via RDAP (WHOIS moderno), sem chave e sem
+// registrador automático: o Antonio registra manualmente em nome do cliente.
+// .br consulta o RDAP oficial do Registro.br; as demais extensões usam o
+// rdap.org, que redireciona para o RDAP do registro responsável.
+function domainRdapUrl(domain = '') {
+  const clean = String(domain).trim().toLowerCase();
+  if (clean.endsWith('.br')) return `https://rdap.registro.br/domain/${clean}`;
+  return `https://rdap.org/domain/${clean}`;
+}
+
+// RDAP: 404 = domínio não encontrado no registro (disponível);
+// 200 = registro existe (registrado); qualquer outro resultado (erro,
+// limite, timeout) = não foi possível verificar.
+function interpretRdapResponse(httpStatus) {
+  if (Number(httpStatus) === 404) return 'disponivel';
+  if (Number(httpStatus) === 200) return 'registrado';
+  return 'indefinido';
+}
+
+function resolveDomainAvailability({ whoisStatus, takenInternally } = {}) {
+  if (takenInternally) return 'registrado';
+  return ['disponivel', 'registrado'].includes(whoisStatus) ? whoisStatus : 'indefinido';
+}
+
+// Preço de referência do domínio: configuração do Admin (domain_settings)
+// tem prioridade; sem configuração, vale a tabela padrão do código.
+function resolveDomainPriceCents(settings, tld) {
+  const configured = settings && settings.pricesCents ? Number(settings.pricesCents[tld]) : NaN;
+  if (Number.isInteger(configured) && configured > 0) return configured;
+  return DOMAIN_TLD_PRICES_CENTS[tld] || null;
+}
+
+function domainAvailabilityNote(availability, etaBusinessDays = 3) {
+  const eta = Math.max(0, Math.round(Number(etaBusinessDays) || 0));
+  if (availability === 'registrado') {
+    return 'Este domínio já está registrado. Tente outra variação do nome (ex.: acrescente sua cidade ou o ramo do negócio).';
+  }
+  if (availability === 'indefinido') {
+    return `Não foi possível confirmar a disponibilidade agora. Você pode solicitar mesmo assim: a equipe Nextia confere manualmente antes de registrar e, se estiver indisponível, devolvemos o valor ou registramos uma alternativa com você. Registro feito pela equipe Nextia em seu nome, em até ${eta} dia(s) útil(eis) após o pagamento.`;
+  }
+  return `Disponível na consulta pública (WHOIS/RDAP). O registro é feito pela equipe Nextia em seu nome, em até ${eta} dia(s) útil(eis) após o pagamento; se alguém registrar antes, devolvemos o valor ou registramos uma alternativa com você.`;
+}
+
+function validateAddonMargin(amountCents, costCents) {
+  const amount = Number(amountCents);
+  const cost = Number(costCents);
+  if (!Number.isInteger(amount) || amount <= 0) return 'Preço do add-on inválido. Informe um valor maior que zero.';
+  if (!Number.isInteger(cost) || cost < 0) return 'Custo do add-on inválido. Informe um valor maior ou igual a zero.';
+  if (cost > 0 && amount < Math.ceil(cost * 1.25)) {
+    return 'Margin Guard: o preço do add-on está abaixo do custo + margem mínima de 25%. Aumente o preço ou reduza o custo.';
+  }
+  return null;
+}
+
+// Base do plano (sem add-ons) a partir do período já somado com add-ons.
+function computePlanPeriodBaseCents({ periodAmountCents, periodMonths, monthlyItems } = {}) {
+  const months = periodMonths === 12 ? 12 : 1;
+  const monthlyAddonsCents = (Array.isArray(monthlyItems) ? monthlyItems : [])
+    .filter((item) => item && item.billingCycle === 'monthly' && !String(item.code || '').startsWith('plan-'))
+    .reduce((sum, item) => sum + Math.round(storeV2Number(item.amountCents, 0)), 0);
+  const baseCents = Math.max(0, Math.round(storeV2Number(periodAmountCents, 0)) - monthlyAddonsCents * months);
+  return { baseCents, monthlyAddonsCents, periodMonths: months };
+}
+
+// Itens de add-on de uma seleção comercial (exclui plano, ativação e domínio).
+function extractSelectionAddons(selection) {
+  const items = [...(Array.isArray(selection?.monthlyItems) ? selection.monthlyItems : []),
+    ...(Array.isArray(selection?.oneTimeItems) ? selection.oneTimeItems : [])];
+  return items.filter((item) => {
+    const code = String(item?.code || '');
+    return code && !code.startsWith('plan-') && !code.startsWith('activation-') && !code.startsWith('domain');
+  }).map((item) => ({
+    code: String(item.code),
+    name: String(item.name || item.code),
+    amountCents: Math.round(storeV2Number(item.amountCents, 0)),
+    billingCycle: item.billingCycle === 'monthly' ? 'monthly' : 'one_time',
+  }));
+}
+
+function sanitizeStoreSelections(input) {
+  const result = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return result;
+  for (const [key, value] of Object.entries(input)) {
+    const cleanKey = String(key || '').trim().slice(0, 60);
+    if (!cleanKey) continue;
+    if (typeof value === 'string') result[cleanKey] = value.trim().slice(0, 100);
+    else if (typeof value === 'number' || typeof value === 'boolean') result[cleanKey] = value;
+  }
+  return result;
+}
+
+function quoteSummaryShort(summary, maxLength = 120) {
+  const labels = (Array.isArray(summary) ? summary : []).map((item) => String(item?.label || '').trim()).filter(Boolean);
+  const joined = labels.join(' · ');
+  return joined.length > maxLength ? `${joined.slice(0, maxLength - 1)}…` : joined;
+}
+
+// Venda de uma combinação da matriz (para deltas públicos exatos).
+function matrixSaleCents(costCents, marginPercent, minMarginPercent, saleRounding) {
+  let sale = Math.ceil(costCents * (1 + storeV2Number(marginPercent) / 100));
+  sale = Math.max(sale, Math.ceil(costCents * (1 + storeV2Number(minMarginPercent, 25) / 100)), 100);
+  if (saleRounding === '90') sale = Math.max(roundSaleTo90(sale), Math.ceil(costCents * (1 + storeV2Number(minMarginPercent, 25) / 100)));
+  return sale;
+}
+
+// Grupos/opções para a API. Público: só delta de VENDA (nunca custo).
+// Admin (includeCost): custo, ativo, ordem e ids para edição.
+// pricing: {pricingMode, costMatrix, matrixGroupKey, saleRounding,
+// minMarginPercent} — no modo matriz o delta público é a diferença exata de
+// venda ao trocar só aquela opção a partir da combinação padrão.
+function serializeOptionGroups(groups, marginPercent, { includeCost = false, pricing = null } = {}) {
+  const pricingMode = pricing?.pricingMode || 'fixed';
+  const costMatrix = pricingMode === 'matrix' ? storeV2CostMatrix(pricing) : null;
+  const matrixGroupKey = String(pricing?.matrixGroupKey || '');
+  const saleRounding = pricing?.saleRounding === '90' ? '90' : 'none';
+  const minMarginPercent = storeV2Number(pricing?.minMarginPercent, 25);
+  let matrixDefaultSale = null;
+  let matrixDimDefaultKey = null;
+  let matrixQtyDefaultKey = null;
+  let matrixDimDefaultOption = null;
+  let matrixQtyDefaultOption = null;
+  // Dimensão pode ser composta ('tamanho+papel'): a chave da linha junta as
+  // opções com '|' na ordem declarada em matrixGroupKey.
+  const matrixDimKeys = matrixGroupKey.split('+').map((key) => key.trim()).filter(Boolean);
+  const matrixDimDefaultKeyByGroup = {};
+  let matrixDimDefaultMargin = null;
+  if (costMatrix) {
+    const groupList = Array.isArray(groups) ? groups : [];
+    const dimGroups = matrixDimKeys
+      .map((key) => groupList.find((g) => storeV2GroupKey(g) === key))
+      .filter(Boolean);
+    const qtyGroup = groupList.find((g) => storeV2GroupType(g) === 'quantity_select');
+    const dimDefaultOptions = dimGroups.map(
+      (g) => (g.options || []).find(storeV2OptionIsDefault) || (g.options || [])[0] || null,
+    );
+    dimGroups.forEach((g, index) => {
+      matrixDimDefaultKeyByGroup[storeV2GroupKey(g)] = dimDefaultOptions[index]
+        ? storeV2OptionKey(dimDefaultOptions[index])
+        : null;
+    });
+    matrixDimDefaultOption = dimDefaultOptions[0] || null;
+    matrixQtyDefaultOption = (qtyGroup?.options || []).find(storeV2OptionIsDefault) || (qtyGroup?.options || [])[0] || null;
+    matrixDimDefaultKey = dimGroups.length === matrixDimKeys.length
+      && matrixDimKeys.every((key) => matrixDimDefaultKeyByGroup[key])
+      ? matrixDimKeys.map((key) => matrixDimDefaultKeyByGroup[key]).join('|')
+      : null;
+    matrixQtyDefaultKey = matrixQtyDefaultOption ? storeV2OptionKey(matrixQtyDefaultOption) : null;
+    for (const dimOption of dimDefaultOptions) {
+      const dimMargin = storeV2OptionMargin(dimOption);
+      if (dimMargin !== null) { matrixDimDefaultMargin = dimMargin; break; }
+    }
+    const defaultCost = storeV2MatrixCostCents(costMatrix, matrixDimDefaultKey, matrixQtyDefaultKey);
+    if (defaultCost !== null) {
+      const defaultMargin = storeV2OptionMargin(matrixQtyDefaultOption) ?? matrixDimDefaultMargin ?? marginPercent;
+      matrixDefaultSale = matrixSaleCents(defaultCost, defaultMargin, minMarginPercent, saleRounding);
+    }
+  }
+  const matrixOptionSaleDelta = (group, option) => {
+    if (!costMatrix || matrixDefaultSale === null) return null;
+    const groupKey = storeV2GroupKey(group);
+    const isDim = matrixDimKeys.includes(groupKey);
+    const isQty = storeV2GroupType(group) === 'quantity_select';
+    if (!isDim && !isQty) return null;
+    const dimKey = matrixDimKeys.every((key) => (key === groupKey ? storeV2OptionKey(option) : matrixDimDefaultKeyByGroup[key]))
+      ? matrixDimKeys.map((key) => (key === groupKey ? storeV2OptionKey(option) : matrixDimDefaultKeyByGroup[key])).join('|')
+      : null;
+    const qtyKey = isQty ? storeV2OptionKey(option) : matrixQtyDefaultKey;
+    const cost = storeV2MatrixCostCents(costMatrix, dimKey, qtyKey);
+    if (cost === null) return null;
+    // Mesma regra do motor: a margem da opção de quantidade (última na ordem
+    // dos grupos) prevalece; sem ela, vale a da dimensão ou a do produto.
+    const qtyMargin = isQty ? storeV2OptionMargin(option) : storeV2OptionMargin(matrixQtyDefaultOption);
+    const dimMargin = isDim ? storeV2OptionMargin(option) : matrixDimDefaultMargin;
+    const margin = qtyMargin ?? dimMargin ?? marginPercent;
+    return matrixSaleCents(cost, margin, minMarginPercent, saleRounding) - matrixDefaultSale;
+  };
+  return (Array.isArray(groups) ? groups : [])
+    .slice()
+    .sort((a, b) => storeV2Number(a.sortOrder ?? a.sort_order) - storeV2Number(b.sortOrder ?? b.sort_order))
+    .map((group) => {
+      const serialized = {
+        key: storeV2GroupKey(group),
+        label: storeV2GroupLabel(group),
+        inputType: storeV2GroupType(group),
+        required: group.required !== false,
+        minValue: storeV2GroupMin(group),
+        maxValue: storeV2GroupMax(group),
+        options: (Array.isArray(group.options) ? group.options : [])
+          .slice()
+          .sort((a, b) => storeV2Number(a.sortOrder ?? a.sort_order) - storeV2Number(b.sortOrder ?? b.sort_order))
+          .filter((option) => includeCost || storeV2OptionActive(option))
+          .map((option) => {
+            const matrixDelta = matrixOptionSaleDelta(group, option);
+            const serializedOption = {
+              key: storeV2OptionKey(option),
+              label: String(option.label || storeV2OptionKey(option)),
+              saleDeltaCents: matrixDelta !== null
+                ? matrixDelta
+                : saleDeltaCents(storeV2OptionDelta(option), storeV2OptionMargin(option) ?? marginPercent),
+              costScope: storeV2OptionScope(option),
+              quantityValue: storeV2OptionQuantityValue(option),
+              isDefault: storeV2OptionIsDefault(option),
+            };
+            if (includeCost) {
+              serializedOption.id = option.id || null;
+              serializedOption.costDeltaCents = storeV2OptionDelta(option);
+              serializedOption.marginPercent = storeV2OptionMargin(option);
+              serializedOption.active = storeV2OptionActive(option);
+              serializedOption.sortOrder = Math.round(storeV2Number(option.sortOrder ?? option.sort_order, 0));
+            }
+            return serializedOption;
+          }),
+      };
+      if (includeCost) {
+        serialized.id = group.id || null;
+        serialized.active = group.active !== false;
+        serialized.sortOrder = Math.round(storeV2Number(group.sortOrder ?? group.sort_order, 0));
+      }
+      return serialized;
+    })
+    .filter((group) => includeCost || group.options.length > 0 || ['quantity', 'dimensions'].includes(group.inputType));
+}
+
+function validateOptionGroupFields(fields) {
+  if (!STORE_SLUG_PATTERN.test(String(fields.groupKey || ''))) return 'Chave do grupo inválida. Use letras minúsculas, números e hífens.';
+  if (!String(fields.label || '').trim()) return 'Informe o rótulo do grupo de opções.';
+  if (!STORE_OPTION_INPUT_TYPES.includes(fields.inputType)) return 'Tipo de campo inválido. Use select, quantity, quantity_select, dimensions, art ou toggle.';
+  if (!Number.isInteger(fields.sortOrder)) return 'Ordem de exibição inválida.';
+  for (const [value, name] of [[fields.minValue, 'mínimo'], [fields.maxValue, 'máximo']]) {
+    if (value !== null && value !== undefined && (!Number.isFinite(Number(value)) || Number(value) < 0)) return `Valor ${name} inválido.`;
+  }
+  if (fields.minValue !== null && fields.minValue !== undefined && fields.maxValue !== null && fields.maxValue !== undefined
+    && Number(fields.minValue) > Number(fields.maxValue)) return 'O valor mínimo não pode ser maior que o máximo.';
+  return null;
+}
+
+function validateOptionFields(fields, groupInputType) {
+  if (!STORE_SLUG_PATTERN.test(String(fields.optionKey || '')) && !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(String(fields.optionKey || ''))) return 'Chave da opção inválida. Use letras, números e hífens.';
+  if (!String(fields.label || '').trim()) return 'Informe o rótulo da opção.';
+  if (!Number.isInteger(fields.costDeltaCents)) return 'Delta de custo inválido. Informe um valor inteiro em centavos (pode ser negativo).';
+  if (!STORE_OPTION_COST_SCOPES.includes(fields.costScope)) return 'Escopo de custo inválido. Use unit ou total.';
+  if (fields.quantityValue !== null && fields.quantityValue !== undefined
+    && (!Number.isInteger(fields.quantityValue) || fields.quantityValue < 1)) return 'Quantidade da opção inválida. Informe um inteiro a partir de 1.';
+  if (groupInputType === 'quantity_select' && (fields.quantityValue === null || fields.quantityValue === undefined)) {
+    return 'Opções de quantidade precisam informar a quantidade (quantityValue).';
+  }
+  if (fields.marginPercent !== null && fields.marginPercent !== undefined
+    && (!Number.isFinite(Number(fields.marginPercent)) || Number(fields.marginPercent) < 0 || Number(fields.marginPercent) > 10000)) {
+    return 'Margem da opção inválida. Informe um percentual maior ou igual a zero, ou deixe vazio para usar a do produto.';
+  }
+  if (!Number.isInteger(fields.sortOrder)) return 'Ordem de exibição inválida.';
+  return null;
+}
+
+function serializeStoreSegment(row, { admin = false } = {}) {
+  const segment = {
+    id: row.id,
+    slug: row.slug,
+    label: row.label,
+    heroTitle: row.hero_title || '',
+    heroSubtitle: row.hero_subtitle || '',
+    accentColor: row.accent_color || '#7C3AED',
+    iconName: row.icon_name || null,
+    demoPath: row.demo_path || null,
+    templateSlug: row.template_slug || null,
+    offerMonthlyCents: row.offer_monthly_cents === null || row.offer_monthly_cents === undefined ? null : Number(row.offer_monthly_cents),
+    offerActivationCents: row.offer_activation_cents === null || row.offer_activation_cents === undefined ? null : Number(row.offer_activation_cents),
+    sortOrder: Number(row.sort_order || 0),
+    texts: row.texts && typeof row.texts === 'object' ? row.texts : {},
+  };
+  if (admin) {
+    segment.active = Boolean(row.active);
+    segment.createdAt = row.created_at || null;
+    segment.updatedAt = row.updated_at || null;
+  }
+  return segment;
+}
+
+function validateStoreSegmentFields(fields) {
+  if (!STORE_SLUG_PATTERN.test(String(fields.slug || ''))) return 'Slug do segmento inválido. Use letras minúsculas, números e hífens.';
+  if (!String(fields.label || '').trim()) return 'Informe o nome do segmento.';
+  if (fields.accentColor && !STORE_HEX_COLOR_PATTERN.test(String(fields.accentColor))) return 'Cor de destaque inválida. Use o formato #RRGGBB.';
+  if (fields.demoPath && !String(fields.demoPath).startsWith('/')) return 'Caminho da demonstração inválido. Deve começar com /.';
+  if (fields.templateSlug && !STORE_SLUG_PATTERN.test(String(fields.templateSlug))) return 'Slug do modelo inválido.';
+  for (const [value, name] of [[fields.offerMonthlyCents, 'mensalidade da oferta'], [fields.offerActivationCents, 'ativação da oferta']]) {
+    if (value !== null && value !== undefined && (!Number.isInteger(value) || value < 0)) return `Valor inválido para ${name}.`;
+  }
+  if (!Number.isInteger(fields.sortOrder)) return 'Ordem de exibição inválida.';
+  return null;
+}
+
+function serializeStoreAddon(row, { includeCost = false } = {}) {
+  const addon = {
+    code: row.code,
+    name: row.name,
+    description: row.description || '',
+    amountCents: Number(row.amount_cents || 0),
+    billingCycle: row.billing_cycle,
+    iconName: row.icon_name || null,
+    sortOrder: Number(row.sort_order || 0),
+  };
+  if (includeCost) {
+    addon.costCents = Number(row.cost_cents || 0);
+    addon.active = Boolean(row.active);
+    addon.serviceSlug = row.service_slug || null;
+    addon.eligibleSegments = Array.isArray(row.eligible_segments) ? row.eligible_segments : [];
+  }
+  return addon;
+}
+
+function validateStoreAddonFields(fields) {
+  if (!STORE_SLUG_PATTERN.test(String(fields.code || ''))) return 'Código do add-on inválido. Use letras minúsculas, números e hífens.';
+  if (!String(fields.name || '').trim()) return 'Informe o nome do add-on.';
+  if (!['monthly', 'one_time'].includes(fields.billingCycle)) return 'Ciclo de cobrança inválido. Use monthly ou one_time.';
+  if (!Number.isInteger(fields.sortOrder)) return 'Ordem de exibição inválida.';
+  return validateAddonMargin(fields.amountCents, fields.costCents);
+}
+
+function serializeClientAddon(row, { admin = false } = {}) {
+  const addon = {
+    id: row.id,
+    addonCode: row.addon_code,
+    addonName: row.addon_name || '',
+    billingCycle: row.billing_cycle,
+    amountCents: Number(row.amount_cents || 0),
+    status: row.status,
+    orderId: row.order_id || null,
+    contractId: row.contract_id || null,
+    startedAt: row.started_at || null,
+    pausedAt: row.paused_at || null,
+    cancelledAt: row.cancelled_at || null,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+  if (admin) {
+    addon.costCents = Number(row.cost_cents || 0);
+    addon.userId = row.user_id;
+  }
+  return addon;
+}
+
+// Monta o comparativo de planos: colunas + features com valores por plano.
+function buildPlansDetail(columns, featureRows) {
+  const safeColumns = (Array.isArray(columns) ? columns : []).map((column) => ({
+    id: String(column.id),
+    name: String(column.name || column.id),
+    monthlyCents: Math.round(storeV2Number(column.monthlyCents, 0)),
+    activationCents: Math.round(storeV2Number(column.activationCents, 0)),
+    badge: column.badge || null,
+  }));
+  const byKey = new Map();
+  for (const row of Array.isArray(featureRows) ? featureRows : []) {
+    const key = String(row.feature_key || row.featureKey || '');
+    if (!key) continue;
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        key,
+        label: String(row.label || key),
+        sortOrder: Math.round(storeV2Number(row.sort_order ?? row.sortOrder, 0)),
+        values: {},
+      });
+    }
+    const feature = byKey.get(key);
+    feature.label = String(row.label || feature.label);
+    feature.sortOrder = Math.min(feature.sortOrder, Math.round(storeV2Number(row.sort_order ?? row.sortOrder, feature.sortOrder)));
+    feature.values[String(row.plan_id || row.planId)] = {
+      included: Boolean(row.included),
+      note: row.note || null,
+    };
+  }
+  const features = [...byKey.values()]
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.key.localeCompare(b.key))
+    .map((feature) => {
+      const values = {};
+      for (const column of safeColumns) values[column.id] = feature.values[column.id] || { included: false, note: null };
+      return { key: feature.key, label: feature.label, sortOrder: feature.sortOrder, values };
+    });
+  return { columns: safeColumns, features };
+}
+
+function validateTemplatePalette(palette) {
+  if (!palette || typeof palette !== 'object' || Array.isArray(palette)) return 'Paleta inválida. Informe as cores do modelo.';
+  for (const key of SITE_TEMPLATE_PALETTE_KEYS) {
+    if (!STORE_HEX_COLOR_PATTERN.test(String(palette[key] || ''))) return `Paleta inválida: a cor "${key}" deve estar no formato #RRGGBB.`;
+  }
+  return null;
+}
+
+function serializeSiteTemplate(row, { admin = false } = {}) {
+  const template = {
+    id: row.id,
+    slug: row.slug,
+    segmentSlug: row.segment_slug,
+    name: row.name,
+    description: row.description || '',
+    palette: row.palette && typeof row.palette === 'object' ? row.palette : {},
+    cardLayout: row.card_layout,
+    iconSet: row.icon_set,
+    heroStyle: row.hero_style,
+    coverPhotoUrl: row.cover_photo_url || '',
+    sortOrder: Number(row.sort_order || 0),
+  };
+  if (admin) {
+    template.active = Boolean(row.active);
+    template.createdAt = row.created_at || null;
+    template.updatedAt = row.updated_at || null;
+  }
+  return template;
+}
+
+function validateSiteTemplateFields(fields) {
+  if (!STORE_SLUG_PATTERN.test(String(fields.slug || ''))) return 'Slug do modelo inválido. Use letras minúsculas, números e hífens.';
+  if (!STORE_SLUG_PATTERN.test(String(fields.segmentSlug || ''))) return 'Segmento do modelo inválido.';
+  if (!String(fields.name || '').trim()) return 'Informe o nome do modelo.';
+  const paletteError = validateTemplatePalette(fields.palette);
+  if (paletteError) return paletteError;
+  if (!SITE_TEMPLATE_CARD_LAYOUTS.includes(fields.cardLayout)) return 'Layout de cards inválido. Use grade, lista, destaque ou mosaico.';
+  if (!SITE_TEMPLATE_ICON_SETS.includes(fields.iconSet)) return 'Conjunto de ícones inválido. Use classico, moderno, minimalista ou premium.';
+  if (!SITE_TEMPLATE_HERO_STYLES.includes(fields.heroStyle)) return 'Estilo de topo inválido. Use foto, gradiente, dividido ou centralizado.';
+  if (!Number.isInteger(fields.sortOrder)) return 'Ordem de exibição inválida.';
+  return null;
+}
+
+function validateTemplateForSegment(template, segmentSlug) {
+  if (!template) return 'Modelo não encontrado.';
+  if (template.active === false) return 'Este modelo não está disponível no momento.';
+  const templateSegment = template.segmentSlug || template.segment_slug;
+  if (templateSegment !== segmentSlug) return 'Este modelo pertence a outro segmento. Escolha um modelo do seu segmento ou troque o segmento junto.';
+  return null;
+}
+
+// Fonte do site do cliente: site ativo vence; senão a demo (preview);
+// site não ativo sem preview ainda conta como fonte.
+function resolveSiteSource(siteInstance, preview) {
+  const lifecycle = siteInstance?.lifecycle_status || siteInstance?.lifecycleStatus || null;
+  if (siteInstance && lifecycle === 'active') return 'site';
+  if (preview) return 'preview';
+  if (siteInstance) return 'site';
+  return null;
+}
+
+function storeV2CleanText(value, max) {
+  return String(value || '').replace(/[\u0000-\u001f\u007f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+// Visão do conteúdo no formato do cliente (a partir do conteúdo gravado,
+// que pode vir da prévia de aquisição ou do editor da loja).
+function normalizeSiteContentView(content, theme) {
+  const source = content && typeof content === 'object' ? content : {};
+  const services = (Array.isArray(source.services) ? source.services : []).map((item) => ({
+    name: storeV2CleanText(item?.name || item?.title, 80),
+    price: item?.price === undefined || item?.price === null ? '' : String(item.price).slice(0, 40),
+    description: storeV2CleanText(item?.description, 300),
+  })).filter((item) => item.name);
+  const hours = (Array.isArray(source.hours) ? source.hours : []).map((item) => ({
+    day: storeV2CleanText(item?.day, 30),
+    open: storeV2CleanText(item?.open, 10),
+    close: storeV2CleanText(item?.close, 10),
+  })).filter((item) => item.day);
+  return {
+    headline: storeV2CleanText(source.headline, 140),
+    about: storeV2CleanText(source.about || source.aboutText, 1000),
+    services,
+    hours,
+    phone: storeV2CleanText(source.phone, 30),
+    whatsapp: String(source.whatsapp || '').replace(/\D/g, '').slice(0, 15),
+    address: storeV2CleanText(source.address, 200),
+    photos: (Array.isArray(source.photos) ? source.photos : []).map((url) => String(url || '').trim().slice(0, 500)).filter(Boolean).slice(0, 12),
+    primaryColorOverride: STORE_HEX_COLOR_PATTERN.test(String(source.primaryColorOverride || ''))
+      ? source.primaryColorOverride
+      : (STORE_HEX_COLOR_PATTERN.test(String(theme?.primaryColor || '')) ? theme.primaryColor : null),
+  };
+}
+
+// Valida o conteúdo enviado pelo cliente e devolve a versão normalizada.
+function validateSiteContent(content) {
+  const errors = [];
+  const source = content && typeof content === 'object' && !Array.isArray(content) ? content : null;
+  if (!source) return { ok: false, errors: ['Conteúdo do site inválido.'], content: null };
+  if (source.headline !== undefined && String(source.headline).length > 140) errors.push('O título principal pode ter no máximo 140 caracteres.');
+  if (source.about !== undefined && String(source.about).length > 1000) errors.push('O texto "sobre" pode ter no máximo 1.000 caracteres.');
+  if (source.services !== undefined) {
+    if (!Array.isArray(source.services)) errors.push('A lista de serviços é inválida.');
+    else if (source.services.length > 20) errors.push('Informe no máximo 20 serviços.');
+    else if (source.services.some((item) => !String(item?.name || item?.title || '').trim())) errors.push('Todo serviço precisa de um nome.');
+  }
+  if (source.hours !== undefined) {
+    if (!Array.isArray(source.hours)) errors.push('Os horários são inválidos.');
+    else if (source.hours.length > 7) errors.push('Informe no máximo 7 dias de horário.');
+    else if (source.hours.some((item) => !String(item?.day || '').trim())) errors.push('Todo horário precisa do dia da semana.');
+  }
+  if (source.photos !== undefined) {
+    if (!Array.isArray(source.photos)) errors.push('A lista de fotos é inválida.');
+    else if (source.photos.length > 12) errors.push('Envie no máximo 12 fotos.');
+    else if (source.photos.some((url) => !/^(https?:\/\/|\/)/.test(String(url || '').trim()))) errors.push('As fotos devem ser endereços http(s) ou caminhos do site.');
+  }
+  if (source.address !== undefined && String(source.address).length > 200) errors.push('O endereço pode ter no máximo 200 caracteres.');
+  if (source.primaryColorOverride !== undefined && source.primaryColorOverride !== null && source.primaryColorOverride !== ''
+    && !STORE_HEX_COLOR_PATTERN.test(String(source.primaryColorOverride))) errors.push('Cor principal inválida. Use o formato #RRGGBB.');
+  if (errors.length > 0) return { ok: false, errors, content: null };
+  return { ok: true, errors: [], content: normalizeSiteContentView(source, null) };
+}
+
+// Mescla o conteúdo do cliente no conteúdo gravado, preservando as chaves
+// que a demonstração usa (aboutText, services[].title etc.).
+function mergeSiteContent(existing, clientContent) {
+  const base = existing && typeof existing === 'object' ? { ...existing } : {};
+  const next = clientContent && typeof clientContent === 'object' ? clientContent : {};
+  const merged = { ...base };
+  if (next.headline) merged.headline = next.headline;
+  if (next.about) { merged.about = next.about; merged.aboutText = next.about; }
+  if (Array.isArray(next.services)) {
+    merged.services = next.services.map((item) => ({
+      title: item.name,
+      name: item.name,
+      price: item.price || '',
+      description: item.description || '',
+    }));
+  }
+  if (Array.isArray(next.hours)) merged.hours = next.hours;
+  if (next.phone) merged.phone = next.phone;
+  if (next.whatsapp) merged.whatsapp = next.whatsapp;
+  if (next.address) merged.address = next.address;
+  if (Array.isArray(next.photos)) merged.photos = next.photos;
+  if (next.primaryColorOverride) merged.primaryColorOverride = next.primaryColorOverride;
+  return merged;
+}
+
+// Série diária de relatório sem buracos: preenche os dias sem eventos com 0.
+function aggregateReportSeries(dayRows, days, endDateISO) {
+  const totalDays = Math.min(366, Math.max(1, Math.round(storeV2Number(days, 30)) || 30));
+  const end = endDateISO ? new Date(`${String(endDateISO).slice(0, 10)}T00:00:00.000Z`) : new Date();
+  const endUtc = Number.isNaN(end.getTime()) ? new Date() : end;
+  const byDate = new Map();
+  for (const row of Array.isArray(dayRows) ? dayRows : []) {
+    const date = String(row?.date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    byDate.set(date, {
+      date,
+      visitas: Math.round(storeV2Number(row.visitas, 0)),
+      agendamentos: Math.round(storeV2Number(row.agendamentos, 0)),
+      pedidos: Math.round(storeV2Number(row.pedidos, 0)),
+      contatos: Math.round(storeV2Number(row.contatos, 0)),
+    });
+  }
+  const series = [];
+  for (let offset = totalDays - 1; offset >= 0; offset -= 1) {
+    const day = new Date(Date.UTC(endUtc.getUTCFullYear(), endUtc.getUTCMonth(), endUtc.getUTCDate() - offset));
+    const date = day.toISOString().slice(0, 10);
+    series.push(byDate.get(date) || { date, visitas: 0, agendamentos: 0, pedidos: 0, contatos: 0 });
+  }
+  return series;
+}
+// === fim dos helpers puros da loja v2 ===
+
+// Loja (parceiros): tabelas, constraint de item_type e seeds idempotentes
+// (0036 + loja completa 0037 + modelos/segmentos 0038), no mesmo padrão de
+// auto-aplicação do catálogo comercial.
+async function ensureStoreSchema(client) {
+  if (!storeSchemaPromise) {
+    storeSchemaPromise = (async () => {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql']) {
+        const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
+        await client.query(schema);
+      }
+    })();
+  }
+  try {
+    await storeSchemaPromise;
+  } catch (error) {
+    storeSchemaPromise = undefined;
+    throw error;
+  }
+}
+
+// ===== Domínios: consulta pública RDAP (sem registrador automático) =====
+// Cache curto em memória para não repetir consultas ao registro.
+const domainWhoisCache = new Map();
+const DOMAIN_WHOIS_CACHE_MS = 10 * 60 * 1000;
+
+async function checkDomainWhois(domain) {
+  const clean = String(domain || '').trim().toLowerCase();
+  if (process.env.DOMAIN_WHOIS_DISABLED === '1') {
+    return { status: 'indefinido', source: 'consulta desativada (DOMAIN_WHOIS_DISABLED)', checkedAt: new Date().toISOString() };
+  }
+  const cached = domainWhoisCache.get(clean);
+  if (cached && Date.now() - cached.at < DOMAIN_WHOIS_CACHE_MS) return cached.result;
+  const url = domainRdapUrl(clean);
+  let result;
+  try {
+    const response = await fetchWithTimeout(url, {
+      headers: { Accept: 'application/rdap+json, application/json' },
+    }, 8_000);
+    result = {
+      status: interpretRdapResponse(response.status),
+      source: clean.endsWith('.br') ? 'rdap.registro.br' : 'rdap.org',
+      checkedAt: new Date().toISOString(),
+    };
+  } catch {
+    result = { status: 'indefinido', source: clean.endsWith('.br') ? 'rdap.registro.br' : 'rdap.org', checkedAt: new Date().toISOString() };
+  }
+  domainWhoisCache.set(clean, { at: Date.now(), result });
+  return result;
+}
+
+async function loadDomainSettings(client) {
+  const fallback = { pricesCents: { ...DOMAIN_TLD_PRICES_CENTS }, etaBusinessDays: 3 };
+  const result = await client.query('SELECT prices_cents, eta_business_days FROM public.domain_settings WHERE id = 1')
+    .catch(() => ({ rows: [] }));
+  const row = result.rows[0];
+  if (!row) return fallback;
+  const prices = row.prices_cents && typeof row.prices_cents === 'object' ? row.prices_cents : {};
+  return {
+    pricesCents: { ...DOMAIN_TLD_PRICES_CENTS, ...prices },
+    etaBusinessDays: Math.max(0, Number(row.eta_business_days) || 0),
+  };
+}
+
+// ===== Loja V2: helpers com banco (opções, add-ons, site do cliente) =====
+const storeEventLimiter = createSlidingWindowLimiter({ windowMs: 60_000, maxEntries: 10_000 });
+let siteInstanceContentColumnsPromise;
+
+// Carrega grupos+opções de produtos e devolve Map productId -> grupos
+// (cada grupo com .options), prontos para computeStoreQuote/serialização.
+async function loadStoreOptionGroups(client, productIds) {
+  const ids = [...new Set((Array.isArray(productIds) ? productIds : [productIds]).filter(Boolean))];
+  const byProduct = new Map(ids.map((id) => [id, []]));
+  if (ids.length === 0) return byProduct;
+  const groupsResult = await client.query(
+    `SELECT * FROM public.partner_product_option_groups WHERE product_id = ANY($1) ORDER BY sort_order, group_key`,
+    [ids],
+  );
+  if (groupsResult.rows.length === 0) return byProduct;
+  const groupIds = groupsResult.rows.map((group) => group.id);
+  const optionsResult = await client.query(
+    `SELECT * FROM public.partner_product_options WHERE group_id = ANY($1) ORDER BY sort_order, option_key`,
+    [groupIds],
+  );
+  const optionsByGroup = new Map(groupIds.map((id) => [id, []]));
+  for (const option of optionsResult.rows) optionsByGroup.get(option.group_id)?.push(option);
+  for (const group of groupsResult.rows) {
+    byProduct.get(group.product_id)?.push({ ...group, options: optionsByGroup.get(group.id) || [] });
+  }
+  return byProduct;
+}
+
+async function clientAddonsTableExists(client) {
+  const result = await client.query("SELECT to_regclass('public.client_addons') AS reg");
+  return Boolean(result.rows[0]?.reg);
+}
+
+let planPeriodColumnPromise;
+async function planPeriodColumnExists(client) {
+  if (!planPeriodColumnPromise) {
+    planPeriodColumnPromise = client.query(
+      `SELECT COUNT(*)::int AS total FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'commercial_plan_contracts'
+         AND column_name = 'plan_period_amount_cents'`,
+    ).then((result) => Number(result.rows[0]?.total || 0) > 0)
+      .catch(() => false);
+  }
+  return planPeriodColumnPromise;
+}
+
+async function sumActiveMonthlyAddonsCents(client, contractId) {
+  if (!contractId) return 0;
+  const result = await client.query(
+    `SELECT COALESCE(SUM(amount_cents), 0)::int AS total FROM public.client_addons
+     WHERE contract_id = $1 AND status = 'active' AND billing_cycle = 'monthly'`,
+    [contractId],
+  );
+  return Number(result.rows[0]?.total || 0);
+}
+
+// Recalcula monthly_amount_cents do contrato a partir da base do plano +
+// add-ons mensais ativos. Contratos legados sem base gravada derivam a base
+// do valor atual menos os add-ons ativos ANTES da mudança (previousActive),
+// e a base derivada é persistida. Retorna {contract, monthlyCents, mpSync}.
+async function recalcContractAddons(client, contractId, { previousActiveMonthlyCents = null } = {}) {
+  if (!contractId) return { contract: null, monthlyCents: null, mpSync: 'sem_assinatura' };
+  const contractResult = await client.query(
+    'SELECT * FROM public.commercial_plan_contracts WHERE id = $1 FOR UPDATE',
+    [contractId],
+  );
+  const contract = contractResult.rows[0];
+  if (!contract) return { contract: null, monthlyCents: null, mpSync: 'sem_assinatura' };
+  const billingCycle = contract.billing_cycle === 'annual' ? 'annual' : 'monthly';
+  const activeMonthlyCents = await sumActiveMonthlyAddonsCents(client, contractId);
+  let baseCents = contract.plan_period_amount_cents === null || contract.plan_period_amount_cents === undefined
+    ? null
+    : Number(contract.plan_period_amount_cents);
+  if (baseCents === null) {
+    const previous = previousActiveMonthlyCents === null ? activeMonthlyCents : previousActiveMonthlyCents;
+    baseCents = Math.max(0, Number(contract.monthly_amount_cents || 0) - previous * (billingCycle === 'annual' ? 12 : 1));
+    // Persiste a base derivada; se a coluna ainda não existir nesta
+    // instalação, o recálculo segue com a base derivada em memória.
+    await client.query(
+      'UPDATE public.commercial_plan_contracts SET plan_period_amount_cents = $2, updated_at = NOW() WHERE id = $1',
+      [contractId, baseCents],
+    ).catch(() => undefined);
+  }
+  const monthlyCents = recomputeContractMonthlyCents({
+    planPeriodAmountCents: baseCents,
+    billingCycle,
+    activeMonthlyAddonsCents: activeMonthlyCents,
+  });
+  await client.query(
+    'UPDATE public.commercial_plan_contracts SET monthly_amount_cents = $2, updated_at = NOW() WHERE id = $1',
+    [contractId, monthlyCents],
+  );
+  return { contract: { ...contract, monthly_amount_cents: monthlyCents, plan_period_amount_cents: baseCents }, monthlyCents, mpSync: null };
+}
+
+// Sincroniza o valor da assinatura no Mercado Pago (best-effort, fora de tx).
+async function syncContractSubscriptionAmount(contract, monthlyCents) {
+  if (!contract?.subscription_id) return 'sem_assinatura';
+  const mpConfig = mercadoPagoConfig();
+  if (!mpConfig.configured) return 'sem_assinatura';
+  try {
+    const response = await fetchWithTimeout(
+      `https://api.mercadopago.com/preapproval/${encodeURIComponent(contract.subscription_id)}`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${mpConfig.accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_recurring: { transaction_amount: monthlyCents / 100, currency_id: 'BRL' } }),
+      },
+    );
+    return response.ok ? 'ok' : 'falhou';
+  } catch (err) {
+    console.error('[Store Addons MP Sync]', err.message || err);
+    return 'falhou';
+  }
+}
+
+// Pausa/retoma/cancela um client_addon e recalcula o contrato (cliente e
+// Admin usam a mesma lógica). Lança httpError em transição inválida.
+async function changeClientAddonStatus(client, addonId, action, { userId = null } = {}) {
+  const addonResult = await client.query(
+    `SELECT * FROM public.client_addons WHERE id = $1 ${userId ? 'AND user_id = $2' : ''} FOR UPDATE`,
+    userId ? [addonId, userId] : [addonId],
+  );
+  const addon = addonResult.rows[0];
+  if (!addon) throw httpError(404, 'Add-on não encontrado.', 'ADDON_NOT_FOUND');
+  const transitions = {
+    pause: { from: ['active'], to: 'paused', error: 'Só é possível pausar um add-on ativo.' },
+    resume: { from: ['paused'], to: 'active', error: 'Só é possível retomar um add-on pausado.' },
+    cancel: { from: ['pendente', 'active', 'paused'], to: 'cancelled', error: 'Este add-on já foi cancelado.' },
+  };
+  const transition = transitions[action];
+  if (!transition) throw httpError(400, 'Ação inválida para o add-on.', 'ADDON_ACTION_INVALID');
+  if (!transition.from.includes(addon.status)) throw httpError(409, transition.error, 'ADDON_TRANSITION_INVALID');
+
+  // Contrato alvo: o do add-on ou o contrato vigente mais recente do cliente.
+  let contractId = addon.contract_id || null;
+  if (!contractId) {
+    const contractResult = await client.query(
+      `SELECT id FROM public.commercial_plan_contracts
+       WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled')
+       ORDER BY created_at DESC LIMIT 1`,
+      [addon.user_id],
+    );
+    contractId = contractResult.rows[0]?.id || null;
+  }
+  const previousActiveMonthlyCents = contractId ? await sumActiveMonthlyAddonsCents(client, contractId) : 0;
+
+  const updatedResult = await client.query(
+    `UPDATE public.client_addons
+     SET status = $2,
+         contract_id = COALESCE(contract_id, $3),
+         paused_at = CASE WHEN $2 = 'paused' THEN NOW() WHEN $2 = 'active' THEN NULL ELSE paused_at END,
+         cancelled_at = CASE WHEN $2 = 'cancelled' THEN NOW() ELSE cancelled_at END,
+         started_at = CASE WHEN $2 = 'active' THEN COALESCE(started_at, NOW()) ELSE started_at END,
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [addonId, transition.to, contractId],
+  );
+  let recalc = { contract: null, monthlyCents: null, mpSync: 'sem_assinatura' };
+  if (contractId) {
+    recalc = await recalcContractAddons(client, contractId, { previousActiveMonthlyCents });
+  }
+  return { addon: updatedResult.rows[0], contract: recalc.contract, monthlyCents: recalc.monthlyCents };
+}
+
+async function siteInstanceHasContentColumns(client) {
+  if (!siteInstanceContentColumnsPromise) {
+    siteInstanceContentColumnsPromise = client.query(
+      `SELECT COUNT(*)::int AS total FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'site_instances'
+         AND column_name IN ('template_slug', 'content')`,
+    ).then((result) => Number(result.rows[0]?.total || 0) === 2)
+      .catch(() => false);
+  }
+  return siteInstanceContentColumnsPromise;
+}
+
+// Resolve o site do cliente: prévia (demo) do dono + site_instances ligado.
+// Retorna {preview, siteInstance, source} ou null quando não há demo/site.
+async function resolveClientSite(client, userId) {
+  const result = await client.query(
+    `SELECT p.id AS preview_id, p.share_key, p.business_name AS preview_business_name,
+            p.segment_slug, p.template_slug AS preview_template_slug, p.theme, p.content AS preview_content,
+            p.revision, p.expires_at, p.demo_status,
+            si.id AS site_id, si.lifecycle_status, si.content_revision,
+            si.business_name AS site_business_name
+     FROM public.acquisition_preview_projects p
+     LEFT JOIN public.site_instances si ON si.acquisition_preview_id = p.id
+     WHERE p.owner_user_id = $1
+     ORDER BY p.created_at DESC LIMIT 1`,
+    [userId],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const preview = {
+    id: row.preview_id,
+    share_key: row.share_key,
+    business_name: row.preview_business_name,
+    segment_slug: row.segment_slug,
+    template_slug: row.preview_template_slug,
+    theme: row.theme || {},
+    content: row.preview_content || {},
+    revision: row.revision,
+    expires_at: row.expires_at,
+    demo_status: row.demo_status,
+  };
+  let siteInstance = null;
+  if (row.site_id) {
+    siteInstance = {
+      id: row.site_id,
+      lifecycle_status: row.lifecycle_status,
+      content_revision: row.content_revision,
+      business_name: row.site_business_name,
+      template_slug: null,
+      content: null,
+    };
+    if (await siteInstanceHasContentColumns(client)) {
+      const siteContent = await client.query(
+        'SELECT template_slug, content FROM public.site_instances WHERE id = $1',
+        [row.site_id],
+      );
+      siteInstance.template_slug = siteContent.rows[0]?.template_slug || null;
+      siteInstance.content = siteContent.rows[0]?.content || null;
+    }
+  }
+  return { preview, siteInstance, source: resolveSiteSource(siteInstance, preview) };
+}
+
+async function serializeClientSite(client, resolved) {
+  const { preview, siteInstance, source } = resolved;
+  const isActiveSite = source === 'site' && siteInstance?.lifecycle_status === 'active';
+  const templateSlug = (isActiveSite && siteInstance?.template_slug) || preview.template_slug || siteInstance?.template_slug || null;
+  let template = null;
+  if (templateSlug) {
+    const templateResult = await client.query('SELECT * FROM public.site_templates WHERE slug = $1', [templateSlug]);
+    if (templateResult.rows[0]) template = serializeSiteTemplate(templateResult.rows[0]);
+  }
+  const storedContent = (isActiveSite && siteInstance?.content && Object.keys(siteInstance.content).length > 0)
+    ? siteInstance.content
+    : preview.content;
+  return {
+    segmentSlug: preview.segment_slug,
+    templateSlug,
+    template,
+    businessName: (isActiveSite && siteInstance?.business_name) || preview.business_name || '',
+    content: normalizeSiteContentView(storedContent, preview.theme),
+    status: isActiveSite ? 'ativo' : 'demo',
+    demoUrl: preview.share_key ? `/demonstracao/${preview.share_key}` : null,
+    expiresAt: isActiveSite ? null : preview.expires_at || null,
+    siteId: siteInstance?.id || null,
+    shareKey: preview.share_key || null,
+  };
+}
+
 // Lista fechada e autoritativa dos opcionais exibidos pelos modelos comerciais.
 // O fallback mantém o checkout funcional enquanto o catálogo administrativo é ampliado.
 const OPTIONAL_PRICES = {
@@ -1602,6 +3359,10 @@ async function processOrderPayment(client, { providerData, resourceId, eventType
 const orderId = externalReference.slice(6);
 const approved = eventType === 'payment' ? providerData.status === 'approved' : providerData.status === 'authorized';
 
+// A loja (parceiros) usa este mesmo processamento; garante as tabelas dela
+// sem derrubar o pagamento dos demais pedidos se algo falhar aqui.
+await ensureStoreSchema(client).catch((schemaError) => console.error('[Store Schema]', schemaError.message || schemaError));
+
 await client.query('BEGIN');
 try {
   const orderResult = await client.query('SELECT * FROM public.commercial_orders WHERE id = $1 FOR UPDATE', [orderId]);
@@ -1609,6 +3370,18 @@ try {
   if (!order) {
     await client.query('COMMIT');
     return { status: 'ignored', reason: 'order_not_found' };
+  }
+  // Loja Virtual: estorno/chargeback de pedido já pago precisa
+  // espelhar no ledger do lojista mesmo com o pedido "já processado".
+  if (order.order_kind === 'loja_virtual' && eventType === 'payment'
+    && ['refunded', 'charged_back'].includes(providerData.status)) {
+    const mirror = await handleVirtualStoreMpPaymentUpdate(client, {
+      commercialOrderId: order.id,
+      providerData,
+      paymentId: providerData.id ? String(providerData.id) : paymentId,
+    });
+    await client.query('COMMIT');
+    return { status: 'processed', engagementId: order.engagement_id || null, lojaVirtual: mirror };
   }
   if (!shouldProcessOrderPayment(order.status)) {
     await client.query('COMMIT');
@@ -1649,7 +3422,137 @@ try {
   }
 
   let engagementId = order.engagement_id;
-  if (approved) {
+  // Loja V2: add-ons pendentes ligados a este pedido (compra avulsa ou
+  // add-ons de um pedido de plano). Pedido avulso de add-on não cria
+  // engagement: ativa o add-on e recalcula o contrato do cliente.
+  let pendingClientAddons = [];
+  let addonStandaloneOrder = false;
+  let addonRecalcInfo = null;
+  if (order.item_type !== 'partner_product' && await clientAddonsTableExists(client)) {
+    const pendingResult = await client.query(
+      `SELECT * FROM public.client_addons WHERE order_id = $1 AND status = 'pendente' FOR UPDATE`,
+      [orderId],
+    );
+    pendingClientAddons = pendingResult.rows;
+    if (pendingClientAddons.length > 0) {
+      const planContractResult = await client.query(
+        'SELECT id FROM public.commercial_plan_contracts WHERE order_id = $1 LIMIT 1',
+        [orderId],
+      );
+      addonStandaloneOrder = planContractResult.rows.length === 0
+        && pendingClientAddons.some((addon) => addon.addon_code === order.item_id);
+    }
+  }
+  if (order.item_type === 'partner_product') {
+    // Loja (parceiros): pagamento confirmado libera o pedido para o
+    // fornecedor; não cria engagement, projeto nem contrato de serviço.
+    if (approved) {
+      const supplierResult = await client.query(
+        `UPDATE public.supplier_orders
+         SET payment_status = 'pago', status = 'recebido', paid_at = COALESCE(paid_at, NOW()),
+             status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
+         WHERE commercial_order_id = $1 AND status = 'aguardando_pagamento'
+         RETURNING id, public_code, product_name_snapshot, purchase_mode, customer_name`,
+        [orderId, JSON.stringify([{ status: 'recebido', at: new Date().toISOString(), by: 'pagamento' }])],
+      );
+      const supplierOrder = supplierResult.rows[0];
+      if (supplierOrder) {
+        let subdomainNote = '';
+        if (supplierOrder.purchase_mode === 'com-instalacao') {
+          // A instalação nasce em subdomínio Nextia (seunegocio.nextia.dev.br)
+          // reutilizando a plataforma de sites; o cliente já vê o site no ar.
+          const base = slugifySubdomain(supplierOrder.customer_name);
+          let subdomain = base;
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            const inserted = await client.query(
+              `INSERT INTO public.client_domains (user_id, supplier_order_id, subdomain, domain_status, ssl_status)
+               VALUES ($1,$2,$3,'subdominio_ativo','automatico')
+               ON CONFLICT (subdomain) DO NOTHING
+               RETURNING subdomain`,
+              [order.user_id, supplierOrder.id, subdomain],
+            ).catch(() => ({ rows: [] }));
+            if (inserted.rows[0]) { subdomainNote = ` Seu site já nasce em ${subdomain}.nextia.dev.br.`; break; }
+            subdomain = `${base}-${attempt + 2}`;
+          }
+        }
+        await client.query(
+          `INSERT INTO public.notifications(user_id,title,message,type)
+           VALUES ($1,'Pedido confirmado',$2,'payment')`,
+          [order.user_id, `Pagamento confirmado! Seu pedido ${supplierOrder.public_code} (${supplierOrder.product_name_snapshot}) foi recebido e já entrou na fila de produção.${subdomainNote}`],
+        );
+      }
+    } else {
+      await client.query(
+        `UPDATE public.supplier_orders SET payment_status = 'falhou', updated_at = NOW()
+         WHERE commercial_order_id = $1 AND status = 'aguardando_pagamento'`,
+        [orderId],
+      );
+    }
+  } else if (String(order.item_id || '').startsWith('loja-virtual:')) {
+    // Loja Virtual: pagamento confirmado credita a carteira do dono (ledger
+    // com taxa e liberação) e baixa estoque; não cria engagement.
+    if (approved) {
+      await handleVirtualStoreMpPaymentUpdate(client, {
+        commercialOrderId: orderId,
+        providerData,
+        paymentId: resourceId,
+      });
+    } else {
+      await client.query(
+        `UPDATE public.virtual_store_orders SET payment_status = 'falhou', updated_at = NOW()
+         WHERE commercial_order_id = $1 AND status = 'aguardando_pagamento'`,
+        [orderId],
+      ).catch(() => {});
+    }
+  } else if (order.item_type === 'domain') {
+    if (approved) {
+      // Sem registrador automático: o pagamento confirmado cria a tarefa
+      // manual do Antonio no Admin (registrar em nome do cliente → DNS → ativo).
+      await client.query(
+        `UPDATE public.client_domains
+         SET domain_status = 'aguardando_registro', requested_at = COALESCE(requested_at, NOW()), updated_at = NOW()
+         WHERE user_id = $1 AND custom_domain = $2`,
+        [order.user_id, String(order.item_id || '').replace(/^domain:/, '')],
+      ).catch(() => {});
+      await client.query(
+        `INSERT INTO public.notifications(user_id,title,message,type)
+         VALUES ($1,'Domínio na fila de registro',$2,'payment')`,
+        [order.user_id, 'Pagamento confirmado! Seu domínio entrou na fila de registro da equipe Nextia: registramos em seu nome, apontamos o DNS e ativamos o SSL. Acompanhe o status no painel Meu site.'],
+      );
+    }
+  } else if (approved && addonStandaloneOrder) {
+    // Compra avulsa de add-on: ativa, liga ao contrato vigente (se houver)
+    // e recalcula o valor recorrente. Sem engagement/projeto.
+    const targetContractResult = await client.query(
+      `SELECT id FROM public.commercial_plan_contracts
+       WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled')
+       ORDER BY created_at DESC LIMIT 1`,
+      [order.user_id],
+    );
+    const targetContractId = targetContractResult.rows[0]?.id || null;
+    const previousActiveMonthlyCents = targetContractId
+      ? await sumActiveMonthlyAddonsCents(client, targetContractId)
+      : 0;
+    const activatedResult = await client.query(
+      `UPDATE public.client_addons
+       SET status = 'active', started_at = COALESCE(started_at, NOW()),
+           contract_id = COALESCE(contract_id, $2), updated_at = NOW()
+       WHERE order_id = $1 AND status = 'pendente'
+       RETURNING *`,
+      [orderId, targetContractId],
+    );
+    if (targetContractId && activatedResult.rows.some((addon) => addon.billing_cycle === 'monthly')) {
+      addonRecalcInfo = await recalcContractAddons(client, targetContractId, { previousActiveMonthlyCents });
+    }
+    const activatedNames = activatedResult.rows.map((addon) => addon.addon_name || addon.addon_code).join(', ');
+    if (activatedNames) {
+      await client.query(
+        `INSERT INTO public.notifications(user_id,title,message,type)
+         VALUES ($1,'Add-on ativado',$2,'payment')`,
+        [order.user_id, `Pagamento confirmado! O add-on ${activatedNames} já está ativo no seu site.`],
+      );
+    }
+  } else if (approved) {
     const snapshot = order.store_snapshot || {};
     const serviceResult = await client.query('SELECT slug,name,category FROM public.commercial_services WHERE slug = $1', [order.item_id]);
     const service = serviceResult.rows[0] || { slug: order.item_id, name: snapshot.serviceName || order.item_name, category: 'digital' };
@@ -1875,7 +3778,35 @@ try {
     }
   }
 
+  // Add-ons de pedido de plano/serviço: pagamento aprovado ativa os
+  // pendentes (o contrato já nasceu com o valor somado); falha definitiva
+  // cancela os pendentes. Pagamento apenas pendente mantém o estado.
+  if (pendingClientAddons.length > 0 && !addonStandaloneOrder) {
+    if (approved) {
+      await client.query(
+        `UPDATE public.client_addons
+         SET status = 'active', started_at = COALESCE(started_at, NOW()),
+             contract_id = COALESCE(contract_id,
+               (SELECT id FROM public.commercial_plan_contracts WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1)),
+             updated_at = NOW()
+         WHERE order_id = $1 AND status = 'pendente'`,
+        [orderId],
+      );
+    } else if (['rejected', 'cancelled', 'refunded', 'charged_back'].includes(String(providerData.status || ''))) {
+      await client.query(
+        `UPDATE public.client_addons
+         SET status = 'cancelled', cancelled_at = NOW(), updated_at = NOW()
+         WHERE order_id = $1 AND status = 'pendente'`,
+        [orderId],
+      );
+    }
+  }
+
   await client.query('COMMIT');
+  if (addonRecalcInfo?.contract) {
+    await syncContractSubscriptionAmount(addonRecalcInfo.contract, addonRecalcInfo.monthlyCents)
+      .catch((syncError) => console.error('[Store Addons MP Sync]', syncError.message || syncError));
+  }
   return { status: approved ? 'confirmed' : 'pending', engagementId, approved, order };
 } catch (err) {
   await client.query('ROLLBACK');
@@ -2103,6 +4034,8 @@ async function handleCatalogApi(req, res, url) {
   try {
     await ensureCommercialCatalogSchema(client);
     await ensureAppSchema(client);
+    const isStoreRoute = url.pathname.startsWith('/api/store/') || url.pathname.startsWith('/api/admin/store/');
+    if (isStoreRoute) await ensureStoreSchema(client);
     const sessionProfile = await getSessionProfile(req, client);
     const isAdminRoute = url.pathname.startsWith('/api/admin/');
     if (isAdminRoute && sessionProfile?.role !== 'admin') {
@@ -2667,6 +4600,8 @@ async function handleCatalogApi(req, res, url) {
       let selection;
       let finalAmountCents;
       let baseUrl;
+      // Loja V2: garante client_addons/plan_period_amount_cents antes da tx.
+      await ensureStoreSchema(client).catch((schemaError) => console.error('[Store Schema]', schemaError.message || schemaError));
       await client.query('BEGIN');
       try {
         const quoteResult = await client.query(
@@ -2824,13 +4759,29 @@ async function handleCatalogApi(req, res, url) {
           : (selection.monthlyTotalCents > 0
             ? recurringTerms({ billingCycle: selection.billingCycle, monthlyCents: selection.monthlyTotalCents })
             : null);
+        let planContractId = null;
         if (selection.plan?.id && recurringTermsForOrder) {
           await ensureCustomerSuccessSchema(client);
-          await client.query(
-            `INSERT INTO public.commercial_plan_contracts
-              (user_id, plan_id, plan_name, monthly_amount_cents, activation_amount_cents,
-               status, service_slug, order_id, billing_cycle, currency)
-             VALUES ($1,$2,$3,$4,$5,'activation_pending',$6,$7,$8,'BRL')`,
+          // Base do plano sem add-ons: o período já vem somado com os
+          // add-ons mensais; a base permite recalcular ao pausar/cancelar.
+          const periodBase = computePlanPeriodBaseCents({
+            periodAmountCents: recurringTermsForOrder.periodAmountCents,
+            periodMonths: recurringTermsForOrder.periodMonths,
+            monthlyItems: selection.monthlyItems,
+          });
+          const hasPlanPeriodColumn = await planPeriodColumnExists(client);
+          const contractResult = await client.query(
+            hasPlanPeriodColumn
+              ? `INSERT INTO public.commercial_plan_contracts
+                  (user_id, plan_id, plan_name, monthly_amount_cents, activation_amount_cents,
+                   status, service_slug, order_id, billing_cycle, currency, plan_period_amount_cents)
+                 VALUES ($1,$2,$3,$4,$5,'activation_pending',$6,$7,$8,'BRL',$9)
+                 RETURNING id`
+              : `INSERT INTO public.commercial_plan_contracts
+                  (user_id, plan_id, plan_name, monthly_amount_cents, activation_amount_cents,
+                   status, service_slug, order_id, billing_cycle, currency)
+                 VALUES ($1,$2,$3,$4,$5,'activation_pending',$6,$7,$8,'BRL')
+                 RETURNING id`,
             [
               sessionProfile.id,
               selection.plan.id,
@@ -2840,8 +4791,40 @@ async function handleCatalogApi(req, res, url) {
               selection.service.slug,
               orderId,
               recurringTermsForOrder.billingCycle,
+              ...(hasPlanPeriodColumn ? [periodBase.baseCents] : []),
             ],
           );
+          planContractId = contractResult.rows[0]?.id || null;
+        }
+
+        // Loja V2: add-ons da seleção nascem pendentes e ativam no pagamento.
+        const selectionAddons = extractSelectionAddons(selection);
+        if (selectionAddons.length > 0 && await clientAddonsTableExists(client)) {
+          const addonSnapshots = await client.query(
+            `SELECT code, name, amount_cents, billing_cycle, COALESCE(cost_cents, 0) AS cost_cents
+             FROM public.commercial_addons WHERE code = ANY($1)`,
+            [selectionAddons.map((addon) => addon.code)],
+          );
+          const snapshotByCode = new Map(addonSnapshots.rows.map((row) => [row.code, row]));
+          for (const addon of selectionAddons) {
+            const snapshot = snapshotByCode.get(addon.code);
+            await client.query(
+              `INSERT INTO public.client_addons
+                (user_id, addon_code, addon_name, billing_cycle, amount_cents, cost_cents, status, order_id, contract_id)
+               VALUES ($1,$2,$3,$4,$5,$6,'pendente',$7,$8)
+               ON CONFLICT (user_id, addon_code) WHERE status IN ('pendente', 'active', 'paused') DO NOTHING`,
+              [
+                sessionProfile.id,
+                addon.code,
+                snapshot?.name || addon.name,
+                snapshot?.billing_cycle || addon.billingCycle,
+                snapshot ? Number(snapshot.amount_cents) : addon.amountCents,
+                snapshot ? Number(snapshot.cost_cents || 0) : 0,
+                orderId,
+                planContractId,
+              ],
+            );
+          }
         }
 
         await client.query(
@@ -3085,6 +5068,2211 @@ async function handleCatalogApi(req, res, url) {
 
     if (url.pathname.startsWith('/api/admin/commerce/contracts/') && req.method === 'DELETE') {
       return json(res, 410, { error: 'Assinaturas são preservadas para auditoria.', code: 'SUBSCRIPTION_HISTORY_IMMUTABLE' });
+    }
+
+    // ===== Loja Nextia (parceiros) =====
+    if (url.pathname === '/api/store/products' && req.method === 'GET') {
+      const result = await client.query(
+        `SELECT id, slug, name, category, description, sale_price_cents, supplier, photo_url,
+                delivery_days, production_days, kind, recurring, badge, sort_order, pricing_mode,
+                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key
+         FROM public.partner_products WHERE active = TRUE
+         ORDER BY sort_order, name`,
+      );
+      const groupsByProduct = await loadStoreOptionGroups(client, result.rows.map((row) => row.id));
+      return json(res, 200, {
+        products: result.rows.map((row) => ({
+          ...serializeStoreProduct(row),
+          optionGroups: serializeOptionGroups(
+            (groupsByProduct.get(row.id) || []).filter((group) => group.active !== false),
+            Number(row.margin_percent ?? 40),
+            { pricing: { pricingMode: row.pricing_mode, costMatrix: row.cost_matrix, matrixGroupKey: row.matrix_group_key, saleRounding: row.sale_rounding, minMarginPercent: row.min_margin_percent } },
+          ),
+        })),
+      });
+    }
+
+    const storeProductMatch = url.pathname.match(/^\/api\/store\/products\/([^/]+)$/);
+    if (storeProductMatch && req.method === 'GET') {
+      const slug = decodeURIComponent(storeProductMatch[1]).trim().toLowerCase();
+      const result = await client.query(
+        `SELECT id, slug, name, category, description, sale_price_cents, supplier, photo_url,
+                delivery_days, production_days, kind, recurring, badge, sort_order, pricing_mode,
+                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key
+         FROM public.partner_products WHERE slug = $1 AND active = TRUE`,
+        [slug],
+      );
+      if (!result.rows[0]) return json(res, 404, { error: 'Produto não encontrado.' });
+      const productRow = result.rows[0];
+      const groupsByProduct = await loadStoreOptionGroups(client, [productRow.id]);
+      return json(res, 200, {
+        product: {
+          ...serializeStoreProduct(productRow),
+          optionGroups: serializeOptionGroups(
+            (groupsByProduct.get(productRow.id) || []).filter((group) => group.active !== false),
+            Number(productRow.margin_percent ?? 40),
+            { pricing: { pricingMode: productRow.pricing_mode, costMatrix: productRow.cost_matrix, matrixGroupKey: productRow.matrix_group_key, saleRounding: productRow.sale_rounding, minMarginPercent: productRow.min_margin_percent } },
+          ),
+        },
+      });
+    }
+
+    // Cotação configurada (preço recalculado no servidor; custo só p/ Admin).
+    if (url.pathname === '/api/store/quote' && req.method === 'POST') {
+      const body = await readJson(req);
+      const productSlug = String(body.productSlug || '').trim().toLowerCase();
+      if (!productSlug) return json(res, 400, { error: 'Informe o produto desejado.' });
+      const productResult = await client.query(
+        'SELECT * FROM public.partner_products WHERE slug = $1 AND active = TRUE',
+        [productSlug],
+      );
+      const product = productResult.rows[0];
+      if (!product) return json(res, 404, { error: 'Produto não encontrado.' });
+      const groupsByProduct = await loadStoreOptionGroups(client, [product.id]);
+      const groups = (groupsByProduct.get(product.id) || []).filter((group) => group.active !== false);
+      const selections = sanitizeStoreSelections(body.selections);
+      if (product.source) {
+        const premiumQuote = computePremiumQuote(product, selections.modoCompra || body.purchaseMode);
+        const publicQuote = {
+          saleCents: premiumQuote.saleCents, marginPercent: premiumQuote.marginPercent,
+          units: 1, quantity: 1, areaM2: null, breakdown: premiumQuote.breakdown,
+          summary: premiumQuote.summary, purchaseMode: premiumQuote.purchaseMode, prices: premiumQuote.prices,
+        };
+        if (sessionProfile?.role === 'admin') publicQuote.costCents = premiumQuote.costCents;
+        return json(res, 200, { ok: true, quote: publicQuote });
+      }
+      const artGroup = groups.find((group) => group.input_type === 'art');
+      if (artGroup && body.art?.mode) selections[artGroup.group_key] = String(body.art.mode).trim().slice(0, 100);
+      const quote = computeStoreQuote(product, groups, selections, {
+        quantity: body.quantity,
+        widthM: body.widthM,
+        heightM: body.heightM,
+      });
+      const errors = [...quote.errors];
+      if (artGroup && body.art) {
+        const artCheck = validateArtSelection(body.art, artGroup);
+        if (!artCheck.ok) errors.push(artCheck.error);
+      }
+      if (!quote.ok || errors.length > 0) {
+        return json(res, 400, { error: errors[0] || 'Configuração inválida.', errors });
+      }
+      const publicQuote = {
+        saleCents: quote.saleCents,
+        marginPercent: quote.marginPercent,
+        units: quote.units,
+        quantity: quote.quantity,
+        areaM2: quote.areaM2,
+        breakdown: quote.breakdown,
+        summary: quote.summary,
+      };
+      if (sessionProfile?.role === 'admin') publicQuote.costCents = quote.costCents;
+      return json(res, 200, { ok: true, quote: publicQuote });
+    }
+
+    if (url.pathname === '/api/store/product-orders' && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para comprar na loja.' });
+      if (!requireVerifiedEmail(res, sessionProfile)) return;
+      const body = await readJson(req);
+      const productSlug = String(body.productSlug || '').trim().toLowerCase();
+      const customerName = String(body.customerName || sessionProfile.name || '').trim().slice(0, 200);
+      const notes = String(body.notes || '').trim().slice(0, 2000) || null;
+      if (!productSlug) return json(res, 400, { error: 'Informe o produto desejado.' });
+      if (!customerName) return json(res, 400, { error: 'Informe o nome de quem vai receber o pedido.' });
+      const addressCheck = normalizeStoreAddress(body.address);
+      if (!addressCheck.ok) {
+        return json(res, 400, { error: `Endereço de entrega incompleto: informe ${addressCheck.missing.join(', ')}.` });
+      }
+      const mpConfig = mercadoPagoConfig();
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
+
+      const productResult = await client.query(
+        'SELECT * FROM public.partner_products WHERE slug = $1 AND active = TRUE',
+        [productSlug],
+      );
+      const product = productResult.rows[0];
+      if (!product) return json(res, 404, { error: 'Produto não encontrado.' });
+      if (product.kind !== 'produto') {
+        return json(res, 400, { error: 'Este item é um serviço e não é vendido pela entrega da loja.' });
+      }
+
+      // Preço sempre recalculado no servidor a partir das opções escolhidas.
+      const groupsByProduct = await loadStoreOptionGroups(client, [product.id]);
+      const groups = (groupsByProduct.get(product.id) || []).filter((group) => group.active !== false);
+      const selections = sanitizeStoreSelections(body.selections);
+      const artGroup = groups.find((group) => group.input_type === 'art');
+      const art = body.art && typeof body.art === 'object' ? body.art : null;
+      if (artGroup && art?.mode) selections[artGroup.group_key] = String(art.mode).trim().slice(0, 100);
+      if (groups.length === 0) {
+        // Produto simples (sem configuração): mantém o limite clássico da V1.
+        const quantity = body.quantity === undefined ? 1 : Number(body.quantity);
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+          return json(res, 400, { error: 'Quantidade inválida. Informe um número entre 1 e 20.' });
+        }
+      }
+      if (artGroup) {
+        const artCheck = validateArtSelection(art || { mode: selections[artGroup.group_key] }, artGroup);
+        if (!artCheck.ok) return json(res, 400, { error: artCheck.error, errors: [artCheck.error] });
+      }
+      const quote = product.source
+        ? computePremiumQuote(product, selections.modoCompra || body.purchaseMode)
+        : computeStoreQuote({
+        name: product.name,
+        costCents: Number(product.cost_cents || 0),
+        salePriceCents: Number(product.sale_price_cents || 0),
+        pricingMode: product.pricing_mode || 'fixed',
+        marginPercent: Number(product.margin_percent ?? 40),
+        minMarginPercent: Number(product.min_margin_percent ?? 25),
+        baseQuantity: Number(product.base_quantity || 1),
+        saleRounding: product.sale_rounding || 'none',
+        costMatrix: product.cost_matrix || null,
+        matrixGroupKey: product.matrix_group_key || '',
+        supplierFeePercent: Number(product.supplier_fee_percent || 0),
+        supplierFeeFixedCents: Number(product.supplier_fee_fixed_cents || 0),
+      }, groups, selections, {
+        quantity: body.quantity,
+        widthM: body.widthM,
+        heightM: body.heightM,
+      });
+      if (!quote.ok) return json(res, 400, { error: quote.errors[0] || 'Configuração inválida.', errors: quote.errors });
+
+      // Modelo premium: a licença Personal fica na conta TemplateMonster do
+      // cliente — o pedido exige o consentimento de criação da conta.
+      const consentError = validatePremiumConsent(product, body);
+      if (consentError) return json(res, 400, { error: consentError, errors: [consentError] });
+      const tmAccountEmail = product.source
+        ? (String(body.tmAccountEmail || '').trim().toLowerCase() || String(sessionProfile.email || '').trim().toLowerCase() || null)
+        : null;
+
+      const totalCents = quote.saleCents;
+      const quantity = quote.quantity;
+      const summaryShort = quoteSummaryShort(quote.summary);
+      const storedSelections = {
+        ...selections,
+        ...(product.source ? { modoCompra: quote.purchaseMode } : {}),
+        quantity: quote.quantity,
+        ...(body.widthM !== undefined ? { widthM: Number(body.widthM) } : {}),
+        ...(body.heightM !== undefined ? { heightM: Number(body.heightM) } : {}),
+      };
+      const storedQuote = {
+        saleCents: quote.saleCents,
+        costCents: quote.costCents,
+        marginPercent: quote.marginPercent,
+        units: quote.units,
+        breakdown: quote.breakdown,
+        summary: quote.summary,
+      };
+      const artMode = artGroup ? (selections[artGroup.group_key] || art?.mode || null) : null;
+      const commercialOrderId = randomUUID();
+      const supplierOrderId = randomUUID();
+      const baseUrl = appBaseUrl(req);
+      let publicCode = null;
+
+      await client.query('BEGIN');
+      try {
+        await client.query(
+          `INSERT INTO public.commercial_orders
+            (id, user_id, item_type, item_id, item_name, amount_cents, subtotal_cents, total_cents, currency,
+             recurring, status, customer_notes)
+           VALUES ($1,$2,'partner_product',$3,$4,$5,$5,$5,'BRL',FALSE,'payment_pending',$6)`,
+          [commercialOrderId, sessionProfile.id, product.slug, product.name, totalCents, notes],
+        );
+        await client.query(
+          `INSERT INTO public.commercial_order_items
+            (order_id, item_kind, item_code, name_snapshot, quantity, unit_amount_cents, total_amount_cents, billing_cycle, metadata)
+           VALUES ($1,'partner_product',$2,$3,$4,$5,$6,'one_time',$7)`,
+          [commercialOrderId, product.slug, product.name, quantity, totalCents, totalCents,
+            JSON.stringify({
+              partnerProductId: product.id,
+              supplier: product.supplier || null,
+              selections: storedSelections,
+              summary: quote.summary,
+              breakdown: quote.breakdown,
+              areaM2: quote.areaM2,
+            })],
+        );
+        const invoiceId = randomUUID();
+        await client.query(
+          `INSERT INTO public.invoices
+            (id, user_id, order_id, invoice_number, description, subtotal_cents, total_cents, currency, status, type, due_date)
+           VALUES ($1,$2,$3,$4,$5,$6,$6,'BRL','pending','loja',NOW() + INTERVAL '1 day')`,
+          [invoiceId, sessionProfile.id, commercialOrderId, `FAT-${commercialOrderId.slice(0, 8).toUpperCase()}`, `Loja Nextia — ${product.name}`, totalCents],
+        );
+        await client.query(
+          `INSERT INTO public.invoice_items(invoice_id,item_code,description,amount_cents,billing_cycle)
+           VALUES ($1,$2,$3,$4,'one_time')`,
+          [invoiceId, product.slug, summaryShort ? `${product.name} — ${summaryShort}` : `${product.name} × ${quantity}`, totalCents],
+        );
+        const supplierResult = await client.query(
+          `INSERT INTO public.supplier_orders
+            (id, user_id, partner_product_id, commercial_order_id, product_name_snapshot,
+             sale_price_cents, cost_cents, quantity, customer_name, delivery_address, notes,
+             selections, quote, art_mode, art_filename, art_mime, art_data_base64, area_m2,
+             status, payment_status, status_history, license_status, purchase_mode, purchase_status,
+             tm_consent, tm_consent_at, tm_account_email, tm_account_status, license_project_name)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'aguardando_pagamento','aguardando',$19,$20,$21,$22,$23,$24,$25,$26,$27)
+           RETURNING public_code`,
+          [
+            supplierOrderId, sessionProfile.id, product.id, commercialOrderId, product.name,
+            quote.saleCents, quote.costCents, quantity, customerName,
+            JSON.stringify(addressCheck.address), notes,
+            JSON.stringify(storedSelections), JSON.stringify(storedQuote),
+            artMode,
+            artMode === 'upload' ? String(art?.fileName || '').trim().slice(0, 200) || null : null,
+            artMode === 'upload' ? String(art?.mime || '').trim().toLowerCase() || null : null,
+            artMode === 'upload' ? String(art?.dataBase64 || '').replace(/^data:[^,]+,/, '').replace(/\s+/g, '') || null : null,
+            quote.areaM2,
+            JSON.stringify([{ status: 'aguardando_pagamento', at: new Date().toISOString(), by: 'cliente' }]),
+            product.source ? 'pendente' : null,
+            product.source ? quote.purchaseMode : null,
+            'pendente',
+            Boolean(product.source),
+            product.source ? new Date().toISOString() : null,
+            tmAccountEmail,
+            product.source ? 'pendente' : null,
+            product.source ? customerName : null,
+          ],
+        );
+        publicCode = supplierResult.rows[0].public_code;
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        const incidentId = randomUUID();
+        console.error(`[STORE ORDER EXCEPTION ${incidentId}]`, {
+          endpoint: '/api/store/product-orders',
+          incidentId,
+          userId: sessionProfile?.id || null,
+          pgCode: err.code,
+          constraint: err.constraint,
+          table: err.table,
+          message: err.message,
+          stack: err.stack,
+        });
+        return json(res, 500, { error: 'Falha ao criar o pedido. Tente novamente em instantes.', code: 'STORE_ORDER_FAILED', incidentId });
+      }
+
+      // Preferência de pagamento: o mesmo webhook dos demais pedidos
+      // confirma pelo external_reference order:<commercialOrderId>.
+      let checkoutUrl = null;
+      let preferenceId = null;
+      try {
+        const returnUrl = `${baseUrl}/painel/meus-servicos?pedido=${supplierOrderId}`;
+        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${mpConfig.accessToken}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': `store-order-${supplierOrderId}`,
+          },
+          body: JSON.stringify({
+            items: [{
+              id: product.slug,
+              title: (summaryShort ? `${product.name} — ${summaryShort}` : product.name).slice(0, 120),
+              quantity: 1,
+              unit_price: totalCents / 100,
+              currency_id: 'BRL',
+            }],
+            payer: { name: customerName, email: sessionProfile.email },
+            external_reference: `order:${commercialOrderId}`,
+            back_urls: {
+              success: `${returnUrl}&status=success`,
+              failure: `${returnUrl}&status=failure`,
+              pending: `${returnUrl}&status=pending`,
+            },
+            auto_return: 'approved',
+            notification_url: `${baseUrl}/api/commerce/webhook`,
+          }),
+        });
+        const providerData = await providerResponse.json().catch(() => ({}));
+        if (providerResponse.ok && pickCheckoutUrl(providerData, mpConfig.sandbox)) {
+          checkoutUrl = pickCheckoutUrl(providerData, mpConfig.sandbox);
+          preferenceId = String(providerData.id);
+        } else {
+          console.error('[Store MP Preference]', providerResponse.status, providerData?.message || '');
+        }
+      } catch (err) {
+        console.error('[Store MP Preference Error]', err.message || err);
+      }
+
+      if (!checkoutUrl) {
+        // Sem checkout, o pedido não fica órfão: cancela dos dois lados.
+        await client.query(
+          `UPDATE public.supplier_orders SET payment_status = 'falhou', status = 'cancelado',
+             status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
+           WHERE id = $1`,
+          [supplierOrderId, JSON.stringify([{ status: 'cancelado', at: new Date().toISOString(), by: 'sistema', reason: 'falha_ao_gerar_checkout' }])],
+        );
+        await client.query(`UPDATE public.commercial_orders SET status = 'failed', updated_at = NOW() WHERE id = $1`, [commercialOrderId]);
+        await client.query(`UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`, [commercialOrderId]);
+        return json(res, 502, {
+          error: 'Não foi possível iniciar o pagamento agora. Tente novamente em instantes.',
+          supplierOrderId, commercialOrderId, publicCode, status: 'cancelado',
+        });
+      }
+
+      await client.query(
+        `UPDATE public.commercial_orders SET provider_reference = $2, checkout_url = $3, updated_at = NOW() WHERE id = $1`,
+        [commercialOrderId, preferenceId, checkoutUrl],
+      );
+      return json(res, 201, {
+        supplierOrderId, commercialOrderId, publicCode, checkoutUrl,
+        status: 'aguardando_pagamento', quantity, salePriceCents: totalCents, totalCents,
+        summary: quote.summary, breakdown: quote.breakdown, areaM2: quote.areaM2,
+      });
+    }
+
+    if (url.pathname === '/api/store/my-orders' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para consultar seus pedidos da loja.' });
+      const result = await client.query(
+        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         WHERE so.user_id = $1
+         ORDER BY so.created_at DESC`,
+        [sessionProfile.id],
+      );
+      return json(res, 200, { orders: result.rows.map((row) => serializeSupplierOrder(row)) });
+    }
+
+    // ===== Loja V2: segmentos, add-ons, planos e modelos =====
+    if (url.pathname === '/api/store/segments' && req.method === 'GET') {
+      const result = await client.query(
+        'SELECT * FROM public.store_segments WHERE active = TRUE ORDER BY sort_order, label',
+      );
+      return json(res, 200, { segments: result.rows.map((row) => serializeStoreSegment(row)) });
+    }
+
+    if (url.pathname === '/api/store/addons' && req.method === 'GET') {
+      const result = await client.query(
+        `SELECT * FROM public.commercial_addons
+         WHERE active = TRUE AND code LIKE 'addon-%'
+         ORDER BY sort_order, name`,
+      );
+      return json(res, 200, { addons: result.rows.map((row) => serializeStoreAddon(row)) });
+    }
+
+    if (url.pathname === '/api/store/plans-detail' && req.method === 'GET') {
+      const plansResult = await client.query(
+        `SELECT id, name, monthly_amount_cents, activation_amount_cents
+         FROM public.commercial_plans WHERE active = TRUE ORDER BY sort_order, name`,
+      );
+      const columns = [
+        { id: 'salao', name: 'Site de Salão', monthlyCents: 4900, activationCents: 19700, badge: 'Oferta do segmento' },
+        ...plansResult.rows.map((plan) => ({
+          id: plan.id,
+          name: plan.name,
+          monthlyCents: Number(plan.monthly_amount_cents),
+          activationCents: Number(plan.activation_amount_cents),
+          badge: plan.id === 'pro' ? 'Mais popular' : null,
+        })),
+      ];
+      const featuresResult = await client.query(
+        'SELECT * FROM public.plan_features ORDER BY sort_order, feature_key, plan_id',
+      );
+      return json(res, 200, buildPlansDetail(columns, featuresResult.rows));
+    }
+
+    if (url.pathname === '/api/store/templates' && req.method === 'GET') {
+      const segment = String(url.searchParams.get('segment') || '').trim().toLowerCase();
+      const result = await client.query(
+        `SELECT * FROM public.site_templates
+         WHERE active = TRUE ${segment ? 'AND segment_slug = $1' : ''}
+         ORDER BY segment_slug, sort_order, name`,
+        segment ? [segment] : [],
+      );
+      return json(res, 200, { templates: result.rows.map((row) => serializeSiteTemplate(row)) });
+    }
+
+    const storeTemplateMatch = url.pathname.match(/^\/api\/store\/templates\/([^/]+)$/);
+    if (storeTemplateMatch && req.method === 'GET') {
+      const slug = decodeURIComponent(storeTemplateMatch[1]).trim().toLowerCase();
+      const result = await client.query(
+        'SELECT * FROM public.site_templates WHERE slug = $1 AND active = TRUE',
+        [slug],
+      );
+      if (!result.rows[0]) return json(res, 404, { error: 'Modelo não encontrado.' });
+      return json(res, 200, { template: serializeSiteTemplate(result.rows[0]) });
+    }
+
+    // ===== Loja V2: add-ons do cliente =====
+    if (url.pathname === '/api/store/my-addons' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para consultar seus add-ons.' });
+      const result = await client.query(
+        'SELECT * FROM public.client_addons WHERE user_id = $1 ORDER BY created_at DESC',
+        [sessionProfile.id],
+      );
+      return json(res, 200, { addons: result.rows.map((row) => serializeClientAddon(row)) });
+    }
+
+    const myAddonActionMatch = url.pathname.match(/^\/api\/store\/my-addons\/([^/]+)\/(pause|resume|cancel)$/);
+    if (myAddonActionMatch && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para gerenciar seus add-ons.' });
+      const addonId = myAddonActionMatch[1];
+      if (!UUID_PATTERN.test(addonId)) return json(res, 404, { error: 'Add-on não encontrado.' });
+      await client.query('BEGIN');
+      try {
+        const changed = await changeClientAddonStatus(client, addonId, myAddonActionMatch[2], { userId: sessionProfile.id });
+        await client.query('COMMIT');
+        const mpSync = changed.contract
+          ? await syncContractSubscriptionAmount(changed.contract, changed.monthlyCents)
+          : 'sem_assinatura';
+        return json(res, 200, {
+          addon: serializeClientAddon(changed.addon),
+          contractMonthlyCents: changed.monthlyCents,
+          mpSync,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (err.statusCode) return json(res, err.statusCode, { error: err.message, code: err.code || 'ADDON_ACTION_FAILED' });
+        throw err;
+      }
+    }
+
+    if (url.pathname === '/api/store/addons/activate' && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para ativar add-ons.' });
+      if (!requireVerifiedEmail(res, sessionProfile)) return;
+      const body = await readJson(req);
+      const addonCode = String(body.addonCode || '').trim().toLowerCase();
+      if (!addonCode) return json(res, 400, { error: 'Informe o add-on desejado.' });
+      const addonResult = await client.query(
+        'SELECT * FROM public.commercial_addons WHERE code = $1 AND active = TRUE',
+        [addonCode],
+      );
+      const addon = addonResult.rows[0];
+      if (!addon) return json(res, 404, { error: 'Add-on não encontrado.' });
+      const existingResult = await client.query(
+        `SELECT id, status FROM public.client_addons
+         WHERE user_id = $1 AND addon_code = $2 AND status IN ('pendente', 'active', 'paused') LIMIT 1`,
+        [sessionProfile.id, addonCode],
+      );
+      if (existingResult.rows[0]) {
+        return json(res, 409, { error: 'Você já tem este add-on ativo, pausado ou aguardando pagamento.', code: 'ADDON_ALREADY_EXISTS' });
+      }
+
+      // Mensal com contrato vigente: ativa na hora e soma na assinatura.
+      const contractResult = await client.query(
+        `SELECT * FROM public.commercial_plan_contracts
+         WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled')
+         ORDER BY created_at DESC LIMIT 1`,
+        [sessionProfile.id],
+      );
+      const contract = contractResult.rows[0] || null;
+      if (addon.billing_cycle === 'monthly' && contract) {
+        await client.query('BEGIN');
+        try {
+          const previousActiveMonthlyCents = await sumActiveMonthlyAddonsCents(client, contract.id);
+          const inserted = await client.query(
+            `INSERT INTO public.client_addons
+              (user_id, addon_code, addon_name, billing_cycle, amount_cents, cost_cents, status, contract_id, started_at)
+             VALUES ($1,$2,$3,$4,$5,$6,'active',$7,NOW())
+             RETURNING *`,
+            [sessionProfile.id, addon.code, addon.name, addon.billing_cycle, Number(addon.amount_cents), Number(addon.cost_cents || 0), contract.id],
+          );
+          const recalc = await recalcContractAddons(client, contract.id, { previousActiveMonthlyCents });
+          await client.query('COMMIT');
+          const mpSync = await syncContractSubscriptionAmount(recalc.contract, recalc.monthlyCents);
+          return json(res, 201, {
+            activated: true,
+            addon: serializeClientAddon(inserted.rows[0]),
+            contractMonthlyCents: recalc.monthlyCents,
+            mpSync,
+          });
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          if (String(err.code) === '23505') return json(res, 409, { error: 'Você já tem este add-on ativo, pausado ou aguardando pagamento.', code: 'ADDON_ALREADY_EXISTS' });
+          throw err;
+        }
+      }
+
+      // Sem contrato (ou add-on avulso): cobra a 1ª mensalidade/valor único
+      // pelo checkout; o webhook ativa o add-on ao confirmar o pagamento.
+      const mpConfig = mercadoPagoConfig();
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
+      const totalCents = Number(addon.amount_cents);
+      const commercialOrderId = randomUUID();
+      let clientAddonId = null;
+      const baseUrl = appBaseUrl(req);
+      await client.query('BEGIN');
+      try {
+        await client.query(
+          `INSERT INTO public.commercial_orders
+            (id, user_id, item_type, item_id, item_name, amount_cents, subtotal_cents, total_cents, currency,
+             recurring, status, customer_notes)
+           VALUES ($1,$2,'service',$3,$4,$5,$5,$5,'BRL',$6,'payment_pending',$7)`,
+          [commercialOrderId, sessionProfile.id, addon.code, addon.name, totalCents,
+            addon.billing_cycle === 'monthly', `Add-on da loja: ${addon.name}`],
+        );
+        await client.query(
+          `INSERT INTO public.commercial_order_items
+            (order_id, item_kind, item_code, name_snapshot, quantity, unit_amount_cents, total_amount_cents, billing_cycle, metadata)
+           VALUES ($1,'addon',$2,$3,1,$4,$4,$5,$6)`,
+          [commercialOrderId, addon.code, addon.name, totalCents, addon.billing_cycle,
+            JSON.stringify({ storeAddon: true })],
+        );
+        const invoiceId = randomUUID();
+        await client.query(
+          `INSERT INTO public.invoices
+            (id, user_id, order_id, invoice_number, description, subtotal_cents, total_cents, currency, status, type, due_date)
+           VALUES ($1,$2,$3,$4,$5,$6,$6,'BRL','pending','loja',NOW() + INTERVAL '1 day')`,
+          [invoiceId, sessionProfile.id, commercialOrderId, `FAT-${commercialOrderId.slice(0, 8).toUpperCase()}`, `Add-on — ${addon.name}`, totalCents],
+        );
+        await client.query(
+          `INSERT INTO public.invoice_items(invoice_id,item_code,description,amount_cents,billing_cycle)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [invoiceId, addon.code, addon.name, totalCents, addon.billing_cycle],
+        );
+        const insertedAddon = await client.query(
+          `INSERT INTO public.client_addons
+            (user_id, addon_code, addon_name, billing_cycle, amount_cents, cost_cents, status, order_id)
+           VALUES ($1,$2,$3,$4,$5,$6,'pendente',$7)
+           RETURNING id`,
+          [sessionProfile.id, addon.code, addon.name, addon.billing_cycle, totalCents, Number(addon.cost_cents || 0), commercialOrderId],
+        );
+        clientAddonId = insertedAddon.rows[0].id;
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Você já tem este add-on ativo, pausado ou aguardando pagamento.', code: 'ADDON_ALREADY_EXISTS' });
+        const incidentId = randomUUID();
+        console.error(`[STORE ADDON ORDER EXCEPTION ${incidentId}]`, { message: err.message, pgCode: err.code, stack: err.stack });
+        return json(res, 500, { error: 'Falha ao iniciar a ativação do add-on. Tente novamente em instantes.', code: 'ADDON_ORDER_FAILED', incidentId });
+      }
+
+      let checkoutUrl = null;
+      let preferenceId = null;
+      try {
+        const returnUrl = `${baseUrl}/painel/meus-servicos?addon=${encodeURIComponent(addon.code)}`;
+        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${mpConfig.accessToken}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': `store-addon-${clientAddonId}`,
+          },
+          body: JSON.stringify({
+            items: [{ id: addon.code, title: addon.name, quantity: 1, unit_price: totalCents / 100, currency_id: 'BRL' }],
+            payer: { name: sessionProfile.name, email: sessionProfile.email },
+            external_reference: `order:${commercialOrderId}`,
+            back_urls: {
+              success: `${returnUrl}&status=success`,
+              failure: `${returnUrl}&status=failure`,
+              pending: `${returnUrl}&status=pending`,
+            },
+            auto_return: 'approved',
+            notification_url: `${baseUrl}/api/commerce/webhook`,
+          }),
+        });
+        const providerData = await providerResponse.json().catch(() => ({}));
+        if (providerResponse.ok && pickCheckoutUrl(providerData, mpConfig.sandbox)) {
+          checkoutUrl = pickCheckoutUrl(providerData, mpConfig.sandbox);
+          preferenceId = String(providerData.id);
+        } else {
+          console.error('[Store Addon MP Preference]', providerResponse.status, providerData?.message || '');
+        }
+      } catch (err) {
+        console.error('[Store Addon MP Preference Error]', err.message || err);
+      }
+
+      if (!checkoutUrl) {
+        await client.query(`UPDATE public.commercial_orders SET status = 'failed', updated_at = NOW() WHERE id = $1`, [commercialOrderId]);
+        await client.query(`UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`, [commercialOrderId]);
+        await client.query(
+          `UPDATE public.client_addons SET status = 'cancelled', cancelled_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [clientAddonId],
+        );
+        return json(res, 502, { error: 'Não foi possível iniciar o pagamento agora. Tente novamente em instantes.', orderId: commercialOrderId });
+      }
+
+      await client.query(
+        `UPDATE public.commercial_orders SET provider_reference = $2, checkout_url = $3, updated_at = NOW() WHERE id = $1`,
+        [commercialOrderId, preferenceId, checkoutUrl],
+      );
+      return json(res, 201, { activated: false, checkoutUrl, orderId: commercialOrderId, addonCode: addon.code });
+    }
+
+    // ===== Loja V2: site do cliente =====
+    if (url.pathname === '/api/store/my-site' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para ver seu site.' });
+      const resolved = await resolveClientSite(client, sessionProfile.id).catch(() => null);
+      if (!resolved) {
+        return json(res, 200, {
+          site: {
+            segmentSlug: null, templateSlug: null, template: null, businessName: null,
+            content: {}, status: 'sem_site', demoUrl: null, expiresAt: null,
+          },
+        });
+      }
+      return json(res, 200, { site: await serializeClientSite(client, resolved) });
+    }
+
+    if (url.pathname === '/api/store/my-site' && req.method === 'PUT') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para editar seu site.' });
+      const body = await readJson(req);
+      const resolved = await resolveClientSite(client, sessionProfile.id).catch(() => null);
+      if (!resolved) return json(res, 404, { error: 'Você ainda não tem uma demonstração ou site para editar.', code: 'NO_SITE' });
+      const { preview, siteInstance } = resolved;
+      const currentSegment = preview.segment_slug;
+      const requestedSegment = body.content?.segmentSlug ? String(body.content.segmentSlug).trim().toLowerCase() : null;
+      const effectiveSegment = requestedSegment || currentSegment;
+      const templateSlug = body.templateSlug ? String(body.templateSlug).trim().toLowerCase() : null;
+      let template = null;
+      if (templateSlug) {
+        const templateResult = await client.query('SELECT * FROM public.site_templates WHERE slug = $1', [templateSlug]);
+        template = templateResult.rows[0] || null;
+        const templateError = validateTemplateForSegment(template, effectiveSegment);
+        if (templateError) return json(res, 400, { error: templateError });
+      } else if (requestedSegment && requestedSegment !== currentSegment) {
+        return json(res, 400, { error: 'Para trocar de segmento, escolha um modelo do novo segmento junto.' });
+      }
+      let normalizedContent = null;
+      if (body.content !== undefined) {
+        const contentCheck = validateSiteContent(body.content);
+        if (!contentCheck.ok) return json(res, 400, { error: contentCheck.errors[0], errors: contentCheck.errors });
+        normalizedContent = contentCheck.content;
+      }
+      const businessName = body.businessName === undefined ? null : String(body.businessName || '').trim().slice(0, 100);
+      if (businessName !== null && businessName.length < 2) return json(res, 400, { error: 'Informe o nome do negócio (mínimo de 2 caracteres).' });
+
+      const mergedContent = normalizedContent ? mergeSiteContent(preview.content, normalizedContent) : preview.content;
+      const nextTheme = { ...(preview.theme || {}) };
+      if (template) {
+        nextTheme.primaryColor = normalizedContent?.primaryColorOverride || template.palette?.primary || nextTheme.primaryColor;
+        nextTheme.templateSlug = template.slug;
+      } else if (normalizedContent?.primaryColorOverride) {
+        nextTheme.primaryColor = normalizedContent.primaryColorOverride;
+      }
+
+      await client.query('BEGIN');
+      try {
+        // Backup: guarda a versão anterior do conteúdo para restauração.
+        await client.query(
+          `INSERT INTO public.site_content_snapshots (user_id, source_type, source_id, content)
+           VALUES ($1,$2,$3,$4)`,
+          [sessionProfile.id, siteInstance ? 'site_instance' : 'preview', String(siteInstance?.id || preview.id || ''), JSON.stringify(preview.content || {})],
+        ).catch(() => {});
+        await client.query(
+          `UPDATE public.acquisition_preview_projects
+           SET segment_slug = $2, template_slug = COALESCE($3, template_slug), business_name = COALESCE($4, business_name),
+               theme = $5, content = $6, revision = revision + 1, updated_at = NOW()
+           WHERE id = $1`,
+          [
+            preview.id,
+            effectiveSegment,
+            template ? template.slug : null,
+            businessName,
+            JSON.stringify(nextTheme),
+            JSON.stringify(mergedContent),
+          ],
+        );
+        if (siteInstance && await siteInstanceHasContentColumns(client)) {
+          await client.query(
+            `UPDATE public.site_instances
+             SET template_slug = COALESCE($2, template_slug), content = $3,
+                 business_name = COALESCE($4, business_name),
+                 content_revision = COALESCE(content_revision, 0) + 1, updated_at = NOW()
+             WHERE id = $1`,
+            [siteInstance.id, template ? template.slug : null, JSON.stringify(mergedContent), businessName],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
+      const refreshed = await resolveClientSite(client, sessionProfile.id);
+      return json(res, 200, { site: await serializeClientSite(client, refreshed) });
+    }
+
+    // ===== Loja V2: eventos e relatórios =====
+    if (url.pathname === '/api/store/site-events' && req.method === 'POST') {
+      const body = await readJson(req);
+      const siteKey = String(body.siteKey || '').trim().slice(0, 80);
+      const eventType = String(body.eventType || '').trim();
+      if (!STORE_EVENT_TYPES.includes(eventType)) return json(res, 400, { error: 'Tipo de evento inválido.' });
+      if (!siteKey) return json(res, 400, { error: 'Informe a chave do site.' });
+      if (!storeEventLimiter.allow(`site-event:${requestIp(req)}:${siteKey}`, 120)) {
+        return json(res, 429, { error: 'Muitas tentativas. Aguarde um minuto e tente novamente.', code: 'RATE_LIMITED' });
+      }
+      let ownerUserId = null;
+      const previewResult = await client.query(
+        'SELECT owner_user_id FROM public.acquisition_preview_projects WHERE share_key = $1 LIMIT 1',
+        [siteKey],
+      ).catch(() => ({ rows: [] }));
+      ownerUserId = previewResult.rows[0]?.owner_user_id || null;
+      if (!ownerUserId && UUID_PATTERN.test(siteKey)) {
+        const siteResult = await client.query(
+          `SELECT COALESCE(p.owner_user_id, o.owner_user_id) AS owner_user_id
+           FROM public.site_instances si
+           LEFT JOIN public.acquisition_preview_projects p ON p.id = si.acquisition_preview_id
+           LEFT JOIN public.organizations o ON o.id = si.organization_id
+           WHERE si.id = $1 LIMIT 1`,
+          [siteKey],
+        ).catch(() => ({ rows: [] }));
+        ownerUserId = siteResult.rows[0]?.owner_user_id || null;
+      }
+      if (!ownerUserId) return json(res, 404, { error: 'Site não encontrado.' });
+      const metadata = body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata) ? body.metadata : {};
+      await client.query(
+        'INSERT INTO public.site_events (site_key, user_id, event_type, metadata) VALUES ($1,$2,$3,$4)',
+        [siteKey, ownerUserId, eventType, JSON.stringify(metadata)],
+      );
+      return json(res, 201, { recorded: true });
+    }
+
+    if (url.pathname === '/api/store/my-reports' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para ver seus relatórios.' });
+      const days = Math.min(90, Math.max(1, Number(url.searchParams.get('days')) || 30));
+      const totalsResult = await client.query(
+        `SELECT event_type, COUNT(*)::int AS total FROM public.site_events
+         WHERE user_id = $1 AND created_at >= NOW() - ($2 || ' days')::interval
+         GROUP BY event_type`,
+        [sessionProfile.id, days],
+      );
+      const totalsByType = Object.fromEntries(totalsResult.rows.map((row) => [row.event_type, Number(row.total)]));
+      const seriesResult = await client.query(
+        `SELECT to_char(created_at::date, 'YYYY-MM-DD') AS date,
+                COUNT(*) FILTER (WHERE event_type = 'visita')::int AS visitas,
+                COUNT(*) FILTER (WHERE event_type = 'agendamento')::int AS agendamentos,
+                COUNT(*) FILTER (WHERE event_type = 'pedido')::int AS pedidos,
+                COUNT(*) FILTER (WHERE event_type = 'contato')::int AS contatos
+         FROM public.site_events
+         WHERE user_id = $1 AND created_at >= NOW() - ($2 || ' days')::interval
+         GROUP BY created_at::date`,
+        [sessionProfile.id, days],
+      );
+      const ordersResult = await client.query(
+        `SELECT COUNT(*)::int AS total,
+                COALESCE(SUM(CASE WHEN payment_status = 'pago'
+                  THEN CASE WHEN quote IS NOT NULL THEN (quote->>'saleCents')::int ELSE sale_price_cents * quantity END
+                  ELSE 0 END), 0)::int AS paid_cents
+         FROM public.supplier_orders
+         WHERE user_id = $1 AND created_at >= NOW() - ($2 || ' days')::interval`,
+        [sessionProfile.id, days],
+      );
+      let recentContacts = [];
+      let contactsNote = null;
+      try {
+        const contactsResult = await client.query(
+          `SELECT ct.id, ct.name, ct.email, ct.phone, c.subject, c.channel, c.updated_at AS last_at
+           FROM public.site_conversations c
+           JOIN public.site_contacts ct ON ct.id = c.contact_id
+           JOIN public.site_instances si ON si.id = c.site_id
+           JOIN public.acquisition_preview_projects p ON p.id = si.acquisition_preview_id
+           WHERE p.owner_user_id = $1
+           ORDER BY c.updated_at DESC LIMIT 10`,
+          [sessionProfile.id],
+        );
+        recentContacts = contactsResult.rows.map((row) => ({
+          id: row.id,
+          name: row.name || '',
+          email: row.email || null,
+          phone: row.phone || null,
+          subject: row.subject || null,
+          channel: row.channel || null,
+          lastAt: row.last_at || null,
+        }));
+      } catch (err) {
+        contactsNote = 'Contatos do site indisponíveis nesta instalação.';
+      }
+      return json(res, 200, {
+        periodDays: days,
+        totals: {
+          visitas: totalsByType.visita || 0,
+          agendamentos: totalsByType.agendamento || 0,
+          pedidos: totalsByType.pedido || 0,
+          contatos: totalsByType.contato || 0,
+          whatsappClicks: totalsByType.whatsapp_click || 0,
+        },
+        series: aggregateReportSeries(seriesResult.rows, days),
+        recentContacts,
+        ...(contactsNote ? { contactsNote } : {}),
+        orders: {
+          total: Number(ordersResult.rows[0]?.total || 0),
+          paidCents: Number(ordersResult.rows[0]?.paid_cents || 0),
+        },
+      });
+    }
+
+    if (url.pathname === '/api/admin/store/products' && req.method === 'GET') {
+      const result = await client.query(
+        'SELECT * FROM public.partner_products ORDER BY sort_order, name',
+      );
+      const groupsByProduct = await loadStoreOptionGroups(client, result.rows.map((row) => row.id));
+      return json(res, 200, {
+        products: result.rows.map((row) => ({
+          ...serializeStoreProduct(row, { includeCost: true }),
+          optionGroups: serializeOptionGroups(groupsByProduct.get(row.id) || [], Number(row.margin_percent ?? 40), { includeCost: true }),
+        })),
+      });
+    }
+
+    if (url.pathname === '/api/admin/store/products' && req.method === 'POST') {
+      const body = await readJson(req);
+      const fields = {
+        slug: String(body.slug || '').trim().toLowerCase(),
+        name: String(body.name || '').trim(),
+        category: String(body.category || '').trim(),
+        description: String(body.description || '').trim(),
+        salePriceCents: Number(body.salePriceCents),
+        costCents: body.costCents === undefined ? 0 : Number(body.costCents),
+        supplier: String(body.supplier || '').trim(),
+        photoUrl: String(body.photoUrl || '').trim(),
+        deliveryDays: body.deliveryDays === undefined ? 0 : Number(body.deliveryDays),
+        kind: String(body.kind || 'produto').trim(),
+        recurring: body.recurring === true,
+        badge: String(body.badge || '').trim() || null,
+        active: body.active !== false,
+        sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
+        pricingMode: String(body.pricingMode || 'fixed').trim(),
+        marginPercent: body.marginPercent === undefined ? 40 : Number(body.marginPercent),
+        minMarginPercent: body.minMarginPercent === undefined ? 25 : Number(body.minMarginPercent),
+        baseQuantity: body.baseQuantity === undefined ? 1 : Number(body.baseQuantity),
+        productionDays: body.productionDays === undefined ? 0 : Number(body.productionDays),
+        costPending: body.costPending === true,
+        supplierFeePercent: body.supplierFeePercent === undefined ? 0 : Number(body.supplierFeePercent),
+        supplierFeeFixedCents: body.supplierFeeFixedCents === undefined ? 0 : Number(body.supplierFeeFixedCents),
+        saleRounding: String(body.saleRounding || 'none').trim(),
+        costMatrix: body.costMatrix === undefined ? null : body.costMatrix,
+        matrixGroupKey: body.matrixGroupKey ? String(body.matrixGroupKey).trim() : null,
+        source: body.source ? String(body.source).trim() : null,
+        costUsdCents: body.costUsdCents === undefined ? 0 : Number(body.costUsdCents),
+        usdBrlRate: body.usdBrlRate === undefined ? 6.05 : Number(body.usdBrlRate),
+        installFeeCents: body.installFeeCents === undefined ? 19900 : Number(body.installFeeCents),
+        installFeePercent: body.installFeePercent === undefined ? 0 : Number(body.installFeePercent),
+        segment: body.segment ? String(body.segment).trim().slice(0, 60) : null,
+        sourceProductRef: body.sourceProductRef ? String(body.sourceProductRef).trim().slice(0, 60) : null,
+        sourceUrl: body.sourceUrl ? String(body.sourceUrl).trim().slice(0, 500) : null,
+        sourceImageUrl: body.sourceImageUrl ? String(body.sourceImageUrl).trim().slice(0, 500) : null,
+        fxMarketRate: body.fxMarketRate === undefined ? 5.68 : Number(body.fxMarketRate),
+        mpFeePercent: body.mpFeePercent === undefined ? 4.99 : Number(body.mpFeePercent),
+        taxReservePercent: body.taxReservePercent === undefined ? 0 : Number(body.taxReservePercent),
+      };
+      if (fields.source) {
+        if (!['templatemonster', 'codecanyon', 'themeforest'].includes(fields.source)) {
+          return json(res, 400, { error: 'Fonte inválida (templatemonster, codecanyon ou themeforest).' });
+        }
+        const license = computeLicenseSaleCents(fields);
+        fields.costCents = license.costBrlCents;
+        fields.salePriceCents = license.saleCents;
+      }
+      const validationError = validateStoreProductFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      const existing = await client.query('SELECT id FROM public.partner_products WHERE slug = $1', [fields.slug]);
+      if (existing.rows[0]) return json(res, 409, { error: 'Já existe um produto com este slug.' });
+      try {
+        const result = await client.query(
+          `INSERT INTO public.partner_products
+            (slug, name, category, description, sale_price_cents, cost_cents, supplier, photo_url, delivery_days, kind, recurring, badge, active, sort_order, pricing_mode, margin_percent, min_margin_percent, base_quantity, source, cost_usd_cents, usd_brl_rate, install_fee_cents, install_fee_percent, production_days, cost_pending, sale_rounding, cost_matrix, matrix_group_key, supplier_fee_percent, supplier_fee_fixed_cents, segment, source_product_ref, source_url, source_image_url, fx_market_rate, fx_updated_at, mp_fee_percent, tax_reserve_percent)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,NOW(),$36,$37)
+           RETURNING *`,
+          [fields.slug, fields.name, fields.category, fields.description, fields.salePriceCents, fields.costCents,
+            fields.supplier, fields.photoUrl, fields.deliveryDays, fields.kind, fields.recurring,
+            fields.badge, fields.active, fields.sortOrder, fields.pricingMode, fields.marginPercent,
+            fields.minMarginPercent, fields.baseQuantity, fields.source, fields.costUsdCents, fields.usdBrlRate, fields.installFeeCents, fields.installFeePercent,
+            fields.productionDays, fields.costPending, fields.saleRounding,
+            fields.costMatrix === null ? null : JSON.stringify(fields.costMatrix), fields.matrixGroupKey,
+            fields.supplierFeePercent, fields.supplierFeeFixedCents, fields.segment, fields.sourceProductRef,
+            fields.sourceUrl, fields.sourceImageUrl, fields.fxMarketRate, fields.mpFeePercent, fields.taxReservePercent],
+        );
+        return json(res, 201, { product: serializeStoreProduct(result.rows[0], { includeCost: true }) });
+      } catch (err) {
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe um produto com este slug.' });
+        throw err;
+      }
+    }
+
+    const adminStoreProductMatch = url.pathname.match(/^\/api\/admin\/store\/products\/([^/]+)$/);
+    if (adminStoreProductMatch && (req.method === 'PATCH' || req.method === 'PUT')) {
+      const productId = adminStoreProductMatch[1];
+      if (!UUID_PATTERN.test(productId)) return json(res, 404, { error: 'Produto não encontrado.' });
+      const body = await readJson(req);
+      const currentResult = await client.query('SELECT * FROM public.partner_products WHERE id = $1', [productId]);
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Produto não encontrado.' });
+      const fields = {
+        slug: body.slug === undefined ? current.slug : String(body.slug || '').trim().toLowerCase(),
+        name: body.name === undefined ? current.name : String(body.name || '').trim(),
+        category: body.category === undefined ? current.category : String(body.category || '').trim(),
+        description: body.description === undefined ? current.description : String(body.description || '').trim(),
+        salePriceCents: body.salePriceCents === undefined ? Number(current.sale_price_cents) : Number(body.salePriceCents),
+        costCents: body.costCents === undefined ? Number(current.cost_cents) : Number(body.costCents),
+        supplier: body.supplier === undefined ? current.supplier : String(body.supplier || '').trim(),
+        photoUrl: body.photoUrl === undefined ? current.photo_url : String(body.photoUrl || '').trim(),
+        deliveryDays: body.deliveryDays === undefined ? Number(current.delivery_days) : Number(body.deliveryDays),
+        kind: body.kind === undefined ? current.kind : String(body.kind || '').trim(),
+        recurring: body.recurring === undefined ? Boolean(current.recurring) : body.recurring === true,
+        badge: body.badge === undefined ? current.badge : (String(body.badge || '').trim() || null),
+        active: body.active === undefined ? Boolean(current.active) : body.active === true,
+        sortOrder: body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder),
+        pricingMode: body.pricingMode === undefined ? (current.pricing_mode || 'fixed') : String(body.pricingMode || '').trim(),
+        marginPercent: body.marginPercent === undefined ? Number(current.margin_percent ?? 40) : Number(body.marginPercent),
+        minMarginPercent: body.minMarginPercent === undefined ? Number(current.min_margin_percent ?? 25) : Number(body.minMarginPercent),
+        baseQuantity: body.baseQuantity === undefined ? Number(current.base_quantity || 1) : Number(body.baseQuantity),
+        productionDays: body.productionDays === undefined ? Number(current.production_days || 0) : Number(body.productionDays),
+        costPending: body.costPending === undefined ? Boolean(current.cost_pending) : body.costPending === true,
+        supplierFeePercent: body.supplierFeePercent === undefined ? Number(current.supplier_fee_percent || 0) : Number(body.supplierFeePercent),
+        supplierFeeFixedCents: body.supplierFeeFixedCents === undefined ? Number(current.supplier_fee_fixed_cents || 0) : Number(body.supplierFeeFixedCents),
+        saleRounding: body.saleRounding === undefined ? (current.sale_rounding || 'none') : String(body.saleRounding || '').trim(),
+        costMatrix: body.costMatrix === undefined ? (current.cost_matrix || null) : body.costMatrix,
+        matrixGroupKey: body.matrixGroupKey === undefined ? (current.matrix_group_key || null) : (body.matrixGroupKey ? String(body.matrixGroupKey).trim() : null),
+        source: body.source === undefined ? (current.source || null) : (body.source ? String(body.source).trim() : null),
+        costUsdCents: body.costUsdCents === undefined ? Number(current.cost_usd_cents || 0) : Number(body.costUsdCents),
+        usdBrlRate: body.usdBrlRate === undefined ? Number(current.usd_brl_rate || 6.05) : Number(body.usdBrlRate),
+        installFeeCents: body.installFeeCents === undefined ? Number(current.install_fee_cents ?? 19900) : Number(body.installFeeCents),
+        installFeePercent: body.installFeePercent === undefined ? Number(current.install_fee_percent ?? 0) : Number(body.installFeePercent),
+        segment: body.segment === undefined ? (current.segment || null) : (body.segment ? String(body.segment).trim().slice(0, 60) : null),
+        sourceProductRef: body.sourceProductRef === undefined ? (current.source_product_ref || null) : (body.sourceProductRef ? String(body.sourceProductRef).trim().slice(0, 60) : null),
+        sourceUrl: body.sourceUrl === undefined ? (current.source_url || null) : (body.sourceUrl ? String(body.sourceUrl).trim().slice(0, 500) : null),
+        sourceImageUrl: body.sourceImageUrl === undefined ? (current.source_image_url || null) : (body.sourceImageUrl ? String(body.sourceImageUrl).trim().slice(0, 500) : null),
+        fxMarketRate: body.fxMarketRate === undefined ? Number(current.fx_market_rate || 5.68) : Number(body.fxMarketRate),
+        mpFeePercent: body.mpFeePercent === undefined ? Number(current.mp_fee_percent ?? 4.99) : Number(body.mpFeePercent),
+        taxReservePercent: body.taxReservePercent === undefined ? Number(current.tax_reserve_percent ?? 0) : Number(body.taxReservePercent),
+      };
+      if (fields.source) {
+        if (!['templatemonster', 'codecanyon', 'themeforest'].includes(fields.source)) {
+          return json(res, 400, { error: 'Fonte inválida (templatemonster, codecanyon ou themeforest).' });
+        }
+        const license = computeLicenseSaleCents(fields);
+        fields.costCents = license.costBrlCents;
+        fields.salePriceCents = license.saleCents;
+      }
+      const validationError = validateStoreProductFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      if (fields.slug !== current.slug) {
+        const existing = await client.query('SELECT id FROM public.partner_products WHERE slug = $1 AND id <> $2', [fields.slug, productId]);
+        if (existing.rows[0]) return json(res, 409, { error: 'Já existe um produto com este slug.' });
+      }
+      try {
+        const result = await client.query(
+          `UPDATE public.partner_products
+           SET slug = $2, name = $3, category = $4, description = $5, sale_price_cents = $6, cost_cents = $7,
+               supplier = $8, photo_url = $9, delivery_days = $10, kind = $11, recurring = $12, badge = $13,
+               active = $14, sort_order = $15, pricing_mode = $16, margin_percent = $17,
+               min_margin_percent = $18, base_quantity = $19, source = $20, cost_usd_cents = $21,
+               usd_brl_rate = $22, install_fee_cents = $23, install_fee_percent = $24,
+               production_days = $25, cost_pending = $26, sale_rounding = $27, cost_matrix = $28,
+               matrix_group_key = $29, supplier_fee_percent = $30, supplier_fee_fixed_cents = $31,
+               segment = $32, source_product_ref = $33, source_url = $34, source_image_url = $35,
+               fx_market_rate = $36, mp_fee_percent = $37, tax_reserve_percent = $38,
+               fx_updated_at = CASE WHEN $20 IS NOT NULL THEN NOW() ELSE fx_updated_at END,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [productId, fields.slug, fields.name, fields.category, fields.description, fields.salePriceCents,
+            fields.costCents, fields.supplier, fields.photoUrl, fields.deliveryDays, fields.kind,
+            fields.recurring, fields.badge, fields.active, fields.sortOrder, fields.pricingMode,
+            fields.marginPercent, fields.minMarginPercent, fields.baseQuantity, fields.source,
+            fields.costUsdCents, fields.usdBrlRate, fields.installFeeCents, fields.installFeePercent,
+            fields.productionDays, fields.costPending, fields.saleRounding,
+            fields.costMatrix === null || fields.costMatrix === undefined ? null : JSON.stringify(fields.costMatrix),
+            fields.matrixGroupKey, fields.supplierFeePercent, fields.supplierFeeFixedCents,
+            fields.segment, fields.sourceProductRef, fields.sourceUrl, fields.sourceImageUrl,
+            fields.fxMarketRate, fields.mpFeePercent, fields.taxReservePercent],
+        );
+        return json(res, 200, { product: serializeStoreProduct(result.rows[0], { includeCost: true }) });
+      } catch (err) {
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe um produto com este slug.' });
+        throw err;
+      }
+    }
+
+    if (url.pathname === '/api/admin/store/supplier-orders' && req.method === 'GET') {
+      const status = String(url.searchParams.get('status') || '').trim();
+      if (status && !STORE_SUPPLIER_STATUSES.includes(status)) {
+        return json(res, 400, { error: 'Status de pedido inválido.' });
+      }
+      const result = await client.query(
+        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days, pp.supplier,
+                pp.source AS product_source, s.orders_area_url,
+                p.name AS customer_profile_name, p.email AS customer_email
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.suppliers s ON s.source = pp.source
+         JOIN public.profiles p ON p.id = so.user_id
+         ${status ? 'WHERE so.status = $1' : ''}
+         ORDER BY so.created_at DESC`,
+        status ? [status] : [],
+      );
+      return json(res, 200, { orders: result.rows.map((row) => serializeSupplierOrder(row, { admin: true })) });
+    }
+
+    const adminSupplierOrderMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)$/);
+    if (adminSupplierOrderMatch && (req.method === 'PATCH' || req.method === 'PUT')) {
+      const orderId = adminSupplierOrderMatch[1];
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
+      const body = await readJson(req);
+      await client.query('BEGIN');
+      try {
+        const currentResult = await client.query(
+          `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days, pp.supplier,
+                  pp.source AS product_source, s.orders_area_url,
+                  p.name AS customer_profile_name, p.email AS customer_email
+           FROM public.supplier_orders so
+           JOIN public.partner_products pp ON pp.id = so.partner_product_id
+           LEFT JOIN public.suppliers s ON s.source = pp.source
+           JOIN public.profiles p ON p.id = so.user_id
+           WHERE so.id = $1 FOR UPDATE OF so`,
+          [orderId],
+        );
+        const current = currentResult.rows[0];
+        if (!current) {
+          await client.query('ROLLBACK');
+          return json(res, 404, { error: 'Pedido não encontrado.' });
+        }
+        const nextStatus = body.status === undefined ? current.status : String(body.status || '').trim();
+        if (!STORE_SUPPLIER_STATUSES.includes(nextStatus)) {
+          await client.query('ROLLBACK');
+          return json(res, 400, { error: 'Status de pedido inválido.' });
+        }
+        const statusChanged = nextStatus !== current.status;
+        if (statusChanged && !validateSupplierTransition(current.status, nextStatus)) {
+          await client.query('ROLLBACK');
+          const message = current.status === 'aguardando_pagamento' && nextStatus === 'recebido'
+            ? 'O status "recebido" só é aplicado após a confirmação do pagamento.'
+            : `Transição de status inválida: de "${current.status}" para "${nextStatus}".`;
+          return json(res, 409, { error: message });
+        }
+        const trackingCode = body.trackingCode === undefined ? current.tracking_code : (String(body.trackingCode || '').trim().slice(0, 200) || null);
+        const supplierReference = body.supplierReference === undefined ? current.supplier_reference : (String(body.supplierReference || '').trim().slice(0, 200) || null);
+        const notes = body.notes === undefined ? current.notes : (String(body.notes || '').trim().slice(0, 2000) || null);
+        const urlValidation = validateSupplierOrderUrl(body.supplierOrderUrl);
+        if (!urlValidation.ok) {
+          await client.query('ROLLBACK');
+          return json(res, 400, { error: urlValidation.error });
+        }
+        const supplierOrderUrl = urlValidation.url === undefined ? current.supplier_order_url : urlValidation.url;
+        const history = Array.isArray(current.status_history) ? current.status_history : [];
+        const nextHistory = statusChanged ? [...history, { status: nextStatus, at: new Date().toISOString(), by: 'admin' }] : history;
+        const result = await client.query(
+          `UPDATE public.supplier_orders
+           SET status = $2, tracking_code = $3, supplier_reference = $4, notes = $5, status_history = $6,
+               supplier_order_url = $7, updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [orderId, nextStatus, trackingCode, supplierReference, notes, JSON.stringify(nextHistory), supplierOrderUrl],
+        );
+        await client.query('COMMIT');
+        return json(res, 200, { order: serializeSupplierOrder({ ...current, ...result.rows[0] }, { admin: true }) });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
+    }
+
+    // ===== Loja V2 (Admin): opções configuráveis =====
+    const adminProductOptionsMatch = url.pathname.match(/^\/api\/admin\/store\/products\/([^/]+)\/options$/);
+    if (adminProductOptionsMatch && req.method === 'GET') {
+      const productId = adminProductOptionsMatch[1];
+      if (!UUID_PATTERN.test(productId)) return json(res, 404, { error: 'Produto não encontrado.' });
+      const productResult = await client.query('SELECT * FROM public.partner_products WHERE id = $1', [productId]);
+      const product = productResult.rows[0];
+      if (!product) return json(res, 404, { error: 'Produto não encontrado.' });
+      const groupsByProduct = await loadStoreOptionGroups(client, [productId]);
+      return json(res, 200, {
+        product: serializeStoreProduct(product, { includeCost: true }),
+        groups: serializeOptionGroups(groupsByProduct.get(productId) || [], Number(product.margin_percent ?? 40), { includeCost: true }),
+      });
+    }
+
+    const adminOptionGroupsMatch = url.pathname.match(/^\/api\/admin\/store\/products\/([^/]+)\/option-groups$/);
+    if (adminOptionGroupsMatch && req.method === 'POST') {
+      const productId = adminOptionGroupsMatch[1];
+      if (!UUID_PATTERN.test(productId)) return json(res, 404, { error: 'Produto não encontrado.' });
+      const body = await readJson(req);
+      const fields = {
+        groupKey: String(body.groupKey || '').trim().toLowerCase(),
+        label: String(body.label || '').trim(),
+        inputType: String(body.inputType || 'select').trim(),
+        required: body.required !== false,
+        sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
+        minValue: body.minValue === undefined || body.minValue === null ? null : Number(body.minValue),
+        maxValue: body.maxValue === undefined || body.maxValue === null ? null : Number(body.maxValue),
+      };
+      const validationError = validateOptionGroupFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      const productResult = await client.query('SELECT id FROM public.partner_products WHERE id = $1', [productId]);
+      if (!productResult.rows[0]) return json(res, 404, { error: 'Produto não encontrado.' });
+      try {
+        const result = await client.query(
+          `INSERT INTO public.partner_product_option_groups
+            (product_id, group_key, label, input_type, required, sort_order, min_value, max_value)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           RETURNING *`,
+          [productId, fields.groupKey, fields.label, fields.inputType, fields.required, fields.sortOrder, fields.minValue, fields.maxValue],
+        );
+        const group = result.rows[0];
+        const marginResult = await client.query('SELECT margin_percent FROM public.partner_products WHERE id = $1', [productId]);
+        return json(res, 201, { group: serializeOptionGroups([{ ...group, options: [] }], Number(marginResult.rows[0]?.margin_percent ?? 40), { includeCost: true })[0] });
+      } catch (err) {
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe um grupo com esta chave neste produto.' });
+        throw err;
+      }
+    }
+
+    const adminOptionGroupMatch = url.pathname.match(/^\/api\/admin\/store\/option-groups\/([^/]+)$/);
+    if (adminOptionGroupMatch && req.method === 'PUT') {
+      const groupId = adminOptionGroupMatch[1];
+      if (!UUID_PATTERN.test(groupId)) return json(res, 404, { error: 'Grupo de opções não encontrado.' });
+      const body = await readJson(req);
+      const currentResult = await client.query('SELECT * FROM public.partner_product_option_groups WHERE id = $1', [groupId]);
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Grupo de opções não encontrado.' });
+      const fields = {
+        groupKey: current.group_key,
+        label: body.label === undefined ? current.label : String(body.label || '').trim(),
+        inputType: body.inputType === undefined ? current.input_type : String(body.inputType || '').trim(),
+        required: body.required === undefined ? Boolean(current.required) : body.required === true,
+        active: body.active === undefined ? Boolean(current.active) : body.active === true,
+        sortOrder: body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder),
+        minValue: body.minValue === undefined ? (current.min_value === null ? null : Number(current.min_value)) : (body.minValue === null ? null : Number(body.minValue)),
+        maxValue: body.maxValue === undefined ? (current.max_value === null ? null : Number(current.max_value)) : (body.maxValue === null ? null : Number(body.maxValue)),
+      };
+      const validationError = validateOptionGroupFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      const result = await client.query(
+        `UPDATE public.partner_product_option_groups
+         SET label = $2, input_type = $3, required = $4, active = $5, sort_order = $6, min_value = $7, max_value = $8, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [groupId, fields.label, fields.inputType, fields.required, fields.active, fields.sortOrder, fields.minValue, fields.maxValue],
+      );
+      const groupsByProduct = await loadStoreOptionGroups(client, [current.product_id]);
+      const marginResult = await client.query('SELECT margin_percent FROM public.partner_products WHERE id = $1', [current.product_id]);
+      const groups = serializeOptionGroups(groupsByProduct.get(current.product_id) || [], Number(marginResult.rows[0]?.margin_percent ?? 40), { includeCost: true });
+      return json(res, 200, { group: groups.find((group) => group.id === groupId) || null });
+    }
+
+    const adminGroupOptionsMatch = url.pathname.match(/^\/api\/admin\/store\/option-groups\/([^/]+)\/options$/);
+    if (adminGroupOptionsMatch && req.method === 'POST') {
+      const groupId = adminGroupOptionsMatch[1];
+      if (!UUID_PATTERN.test(groupId)) return json(res, 404, { error: 'Grupo de opções não encontrado.' });
+      const body = await readJson(req);
+      const groupResult = await client.query('SELECT * FROM public.partner_product_option_groups WHERE id = $1', [groupId]);
+      const group = groupResult.rows[0];
+      if (!group) return json(res, 404, { error: 'Grupo de opções não encontrado.' });
+      const fields = {
+        optionKey: String(body.optionKey || '').trim(),
+        label: String(body.label || '').trim(),
+        costDeltaCents: body.costDeltaCents === undefined ? 0 : Number(body.costDeltaCents),
+        costScope: String(body.costScope || 'unit').trim(),
+        quantityValue: body.quantityValue === undefined || body.quantityValue === null ? null : Number(body.quantityValue),
+        marginPercent: body.marginPercent === undefined || body.marginPercent === null || body.marginPercent === '' ? null : Number(body.marginPercent),
+        isDefault: body.isDefault === true,
+        sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
+      };
+      const validationError = validateOptionFields(fields, group.input_type);
+      if (validationError) return json(res, 400, { error: validationError });
+      await client.query('BEGIN');
+      try {
+        if (fields.isDefault) {
+          await client.query('UPDATE public.partner_product_options SET is_default = FALSE, updated_at = NOW() WHERE group_id = $1', [groupId]);
+        }
+        const result = await client.query(
+          `INSERT INTO public.partner_product_options
+            (group_id, option_key, label, cost_delta_cents, cost_scope, quantity_value, margin_percent, is_default, sort_order)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           RETURNING *`,
+          [groupId, fields.optionKey, fields.label, fields.costDeltaCents, fields.costScope, fields.quantityValue, fields.marginPercent, fields.isDefault, fields.sortOrder],
+        );
+        await client.query('COMMIT');
+        const option = result.rows[0];
+        return json(res, 201, {
+          option: {
+            id: option.id, key: option.option_key, label: option.label,
+            costDeltaCents: Number(option.cost_delta_cents), costScope: option.cost_scope,
+            quantityValue: option.quantity_value === null ? null : Number(option.quantity_value),
+            marginPercent: option.margin_percent === null || option.margin_percent === undefined ? null : Number(option.margin_percent),
+            isDefault: Boolean(option.is_default), active: Boolean(option.active), sortOrder: Number(option.sort_order),
+          },
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe uma opção com esta chave neste grupo.' });
+        throw err;
+      }
+    }
+
+    const adminOptionMatch = url.pathname.match(/^\/api\/admin\/store\/options\/([^/]+)$/);
+    if (adminOptionMatch && req.method === 'PUT') {
+      const optionId = adminOptionMatch[1];
+      if (!UUID_PATTERN.test(optionId)) return json(res, 404, { error: 'Opção não encontrada.' });
+      const body = await readJson(req);
+      const currentResult = await client.query(
+        `SELECT o.*, g.input_type AS group_input_type FROM public.partner_product_options o
+         JOIN public.partner_product_option_groups g ON g.id = o.group_id WHERE o.id = $1`,
+        [optionId],
+      );
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Opção não encontrada.' });
+      const fields = {
+        optionKey: current.option_key,
+        label: body.label === undefined ? current.label : String(body.label || '').trim(),
+        costDeltaCents: body.costDeltaCents === undefined ? Number(current.cost_delta_cents) : Number(body.costDeltaCents),
+        costScope: body.costScope === undefined ? current.cost_scope : String(body.costScope || '').trim(),
+        quantityValue: body.quantityValue === undefined
+          ? (current.quantity_value === null ? null : Number(current.quantity_value))
+          : (body.quantityValue === null ? null : Number(body.quantityValue)),
+        marginPercent: body.marginPercent === undefined
+          ? (current.margin_percent === null || current.margin_percent === undefined ? null : Number(current.margin_percent))
+          : (body.marginPercent === null || body.marginPercent === '' ? null : Number(body.marginPercent)),
+        isDefault: body.isDefault === undefined ? Boolean(current.is_default) : body.isDefault === true,
+        active: body.active === undefined ? Boolean(current.active) : body.active === true,
+        sortOrder: body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder),
+      };
+      const validationError = validateOptionFields(fields, current.group_input_type);
+      if (validationError) return json(res, 400, { error: validationError });
+      await client.query('BEGIN');
+      try {
+        if (fields.isDefault) {
+          await client.query('UPDATE public.partner_product_options SET is_default = FALSE, updated_at = NOW() WHERE group_id = $1 AND id <> $2', [current.group_id, optionId]);
+        }
+        const result = await client.query(
+          `UPDATE public.partner_product_options
+           SET label = $2, cost_delta_cents = $3, cost_scope = $4, quantity_value = $5, margin_percent = $9, is_default = $6, active = $7, sort_order = $8, updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [optionId, fields.label, fields.costDeltaCents, fields.costScope, fields.quantityValue, fields.isDefault, fields.active, fields.sortOrder, fields.marginPercent],
+        );
+        await client.query('COMMIT');
+        const option = result.rows[0];
+        return json(res, 200, {
+          option: {
+            id: option.id, key: option.option_key, label: option.label,
+            costDeltaCents: Number(option.cost_delta_cents), costScope: option.cost_scope,
+            quantityValue: option.quantity_value === null ? null : Number(option.quantity_value),
+            marginPercent: option.margin_percent === null || option.margin_percent === undefined ? null : Number(option.margin_percent),
+            isDefault: Boolean(option.is_default), active: Boolean(option.active), sortOrder: Number(option.sort_order),
+          },
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
+    }
+
+    if (adminOptionMatch && req.method === 'DELETE') {
+      const optionId = adminOptionMatch[1];
+      if (!UUID_PATTERN.test(optionId)) return json(res, 404, { error: 'Opção não encontrada.' });
+      const result = await client.query('DELETE FROM public.partner_product_options WHERE id = $1 RETURNING id', [optionId]);
+      if (!result.rows[0]) return json(res, 404, { error: 'Opção não encontrada.' });
+      return json(res, 200, { deleted: true });
+    }
+
+    // ===== Loja V2 (Admin): segmentos =====
+    if (url.pathname === '/api/admin/store/segments' && req.method === 'GET') {
+      const result = await client.query('SELECT * FROM public.store_segments ORDER BY sort_order, label');
+      return json(res, 200, { segments: result.rows.map((row) => serializeStoreSegment(row, { admin: true })) });
+    }
+
+    if (url.pathname === '/api/admin/store/segments' && req.method === 'POST') {
+      const body = await readJson(req);
+      const fields = {
+        slug: String(body.slug || '').trim().toLowerCase(),
+        label: String(body.label || '').trim(),
+        heroTitle: String(body.heroTitle || '').trim(),
+        heroSubtitle: String(body.heroSubtitle || '').trim(),
+        accentColor: String(body.accentColor || '#7C3AED').trim(),
+        iconName: String(body.iconName || '').trim() || null,
+        demoPath: String(body.demoPath || '').trim() || null,
+        templateSlug: String(body.templateSlug || '').trim().toLowerCase() || null,
+        offerMonthlyCents: body.offerMonthlyCents === undefined || body.offerMonthlyCents === null ? null : Number(body.offerMonthlyCents),
+        offerActivationCents: body.offerActivationCents === undefined || body.offerActivationCents === null ? null : Number(body.offerActivationCents),
+        sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
+        active: body.active !== false,
+        texts: body.texts && typeof body.texts === 'object' && !Array.isArray(body.texts) ? body.texts : {},
+      };
+      const validationError = validateStoreSegmentFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      try {
+        const result = await client.query(
+          `INSERT INTO public.store_segments
+            (slug, label, hero_title, hero_subtitle, accent_color, icon_name, demo_path, template_slug, offer_monthly_cents, offer_activation_cents, sort_order, active, texts)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           RETURNING *`,
+          [fields.slug, fields.label, fields.heroTitle, fields.heroSubtitle, fields.accentColor, fields.iconName,
+            fields.demoPath, fields.templateSlug, fields.offerMonthlyCents, fields.offerActivationCents,
+            fields.sortOrder, fields.active, JSON.stringify(fields.texts)],
+        );
+        return json(res, 201, { segment: serializeStoreSegment(result.rows[0], { admin: true }) });
+      } catch (err) {
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe um segmento com este slug.' });
+        throw err;
+      }
+    }
+
+    const adminSegmentMatch = url.pathname.match(/^\/api\/admin\/store\/segments\/([^/]+)$/);
+    if (adminSegmentMatch && req.method === 'PUT') {
+      const segmentId = adminSegmentMatch[1];
+      if (!UUID_PATTERN.test(segmentId)) return json(res, 404, { error: 'Segmento não encontrado.' });
+      const body = await readJson(req);
+      const currentResult = await client.query('SELECT * FROM public.store_segments WHERE id = $1', [segmentId]);
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Segmento não encontrado.' });
+      const fields = {
+        slug: current.slug,
+        label: body.label === undefined ? current.label : String(body.label || '').trim(),
+        heroTitle: body.heroTitle === undefined ? current.hero_title : String(body.heroTitle || '').trim(),
+        heroSubtitle: body.heroSubtitle === undefined ? current.hero_subtitle : String(body.heroSubtitle || '').trim(),
+        accentColor: body.accentColor === undefined ? current.accent_color : String(body.accentColor || '').trim(),
+        iconName: body.iconName === undefined ? current.icon_name : (String(body.iconName || '').trim() || null),
+        demoPath: body.demoPath === undefined ? current.demo_path : (String(body.demoPath || '').trim() || null),
+        templateSlug: body.templateSlug === undefined ? current.template_slug : (String(body.templateSlug || '').trim().toLowerCase() || null),
+        offerMonthlyCents: body.offerMonthlyCents === undefined
+          ? (current.offer_monthly_cents === null ? null : Number(current.offer_monthly_cents))
+          : (body.offerMonthlyCents === null ? null : Number(body.offerMonthlyCents)),
+        offerActivationCents: body.offerActivationCents === undefined
+          ? (current.offer_activation_cents === null ? null : Number(current.offer_activation_cents))
+          : (body.offerActivationCents === null ? null : Number(body.offerActivationCents)),
+        sortOrder: body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder),
+        active: body.active === undefined ? Boolean(current.active) : body.active === true,
+        texts: body.texts === undefined ? current.texts : (body.texts && typeof body.texts === 'object' && !Array.isArray(body.texts) ? body.texts : {}),
+      };
+      const validationError = validateStoreSegmentFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      const result = await client.query(
+        `UPDATE public.store_segments
+         SET label = $2, hero_title = $3, hero_subtitle = $4, accent_color = $5, icon_name = $6, demo_path = $7,
+             template_slug = $8, offer_monthly_cents = $9, offer_activation_cents = $10, sort_order = $11,
+             active = $12, texts = $13, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [segmentId, fields.label, fields.heroTitle, fields.heroSubtitle, fields.accentColor, fields.iconName,
+          fields.demoPath, fields.templateSlug, fields.offerMonthlyCents, fields.offerActivationCents,
+          fields.sortOrder, fields.active, JSON.stringify(fields.texts)],
+      );
+      return json(res, 200, { segment: serializeStoreSegment(result.rows[0], { admin: true }) });
+    }
+
+    // ===== Loja V2 (Admin): add-ons =====
+    if (url.pathname === '/api/admin/store/addons' && req.method === 'GET') {
+      const result = await client.query(
+        `SELECT * FROM public.commercial_addons WHERE code LIKE 'addon-%' ORDER BY sort_order, name`,
+      );
+      return json(res, 200, { addons: result.rows.map((row) => serializeStoreAddon(row, { includeCost: true })) });
+    }
+
+    if (url.pathname === '/api/admin/store/addons' && req.method === 'POST') {
+      const body = await readJson(req);
+      const fields = {
+        code: String(body.code || '').trim().toLowerCase(),
+        name: String(body.name || '').trim(),
+        description: String(body.description || '').trim(),
+        amountCents: Number(body.amountCents),
+        costCents: body.costCents === undefined ? 0 : Number(body.costCents),
+        billingCycle: String(body.billingCycle || 'monthly').trim(),
+        iconName: String(body.iconName || '').trim() || null,
+        sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
+        active: body.active !== false,
+      };
+      const validationError = validateStoreAddonFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      try {
+        const segmentsResult = await client.query('SELECT slug FROM public.store_segments WHERE active = TRUE');
+        const result = await client.query(
+          `INSERT INTO public.commercial_addons
+            (code, name, description, amount_cents, billing_cycle, service_slug, active, cost_cents, icon_name, sort_order, eligible_segments)
+           VALUES ($1,$2,$3,$4,$5,'sites-prontos',$6,$7,$8,$9,$10)
+           RETURNING *`,
+          [fields.code, fields.name, fields.description, fields.amountCents, fields.billingCycle, fields.active,
+            fields.costCents, fields.iconName, fields.sortOrder, segmentsResult.rows.map((row) => row.slug)],
+        );
+        return json(res, 201, { addon: serializeStoreAddon(result.rows[0], { includeCost: true }) });
+      } catch (err) {
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe um add-on com este código.' });
+        throw err;
+      }
+    }
+
+    const adminAddonMatch = url.pathname.match(/^\/api\/admin\/store\/addons\/([^/]+)$/);
+    if (adminAddonMatch && req.method === 'PUT') {
+      const code = decodeURIComponent(adminAddonMatch[1]).trim().toLowerCase();
+      const body = await readJson(req);
+      const currentResult = await client.query('SELECT * FROM public.commercial_addons WHERE code = $1', [code]);
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Add-on não encontrado.' });
+      const fields = {
+        code: current.code,
+        name: body.name === undefined ? current.name : String(body.name || '').trim(),
+        description: body.description === undefined ? (current.description || '') : String(body.description || '').trim(),
+        amountCents: body.amountCents === undefined ? Number(current.amount_cents) : Number(body.amountCents),
+        costCents: body.costCents === undefined ? Number(current.cost_cents || 0) : Number(body.costCents),
+        billingCycle: body.billingCycle === undefined ? current.billing_cycle : String(body.billingCycle || '').trim(),
+        iconName: body.iconName === undefined ? current.icon_name : (String(body.iconName || '').trim() || null),
+        sortOrder: body.sortOrder === undefined ? Number(current.sort_order || 0) : Number(body.sortOrder),
+        active: body.active === undefined ? Boolean(current.active) : body.active === true,
+      };
+      const validationError = validateStoreAddonFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      const result = await client.query(
+        `UPDATE public.commercial_addons
+         SET name = $2, description = $3, amount_cents = $4, cost_cents = $5, billing_cycle = $6,
+             icon_name = $7, sort_order = $8, active = $9
+         WHERE code = $1
+         RETURNING *`,
+        [code, fields.name, fields.description, fields.amountCents, fields.costCents, fields.billingCycle,
+          fields.iconName, fields.sortOrder, fields.active],
+      );
+      return json(res, 200, { addon: serializeStoreAddon(result.rows[0], { includeCost: true }) });
+    }
+
+    // ===== Loja V2 (Admin): features dos planos =====
+    if (url.pathname === '/api/admin/store/plan-features' && req.method === 'GET') {
+      const result = await client.query('SELECT * FROM public.plan_features ORDER BY sort_order, feature_key, plan_id');
+      return json(res, 200, {
+        features: result.rows.map((row) => ({
+          id: row.id, planId: row.plan_id, featureKey: row.feature_key, label: row.label,
+          included: Boolean(row.included), note: row.note || null, sortOrder: Number(row.sort_order || 0),
+        })),
+      });
+    }
+
+    const adminPlanFeatureMatch = url.pathname.match(/^\/api\/admin\/store\/plan-features\/([^/]+)$/);
+    if (adminPlanFeatureMatch && req.method === 'PUT') {
+      const featureId = adminPlanFeatureMatch[1];
+      if (!UUID_PATTERN.test(featureId)) return json(res, 404, { error: 'Item do comparativo não encontrado.' });
+      const body = await readJson(req);
+      const currentResult = await client.query('SELECT * FROM public.plan_features WHERE id = $1', [featureId]);
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Item do comparativo não encontrado.' });
+      const label = body.label === undefined ? current.label : String(body.label || '').trim();
+      if (!label) return json(res, 400, { error: 'Informe o rótulo do item.' });
+      const sortOrder = body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder);
+      if (!Number.isInteger(sortOrder)) return json(res, 400, { error: 'Ordem de exibição inválida.' });
+      const result = await client.query(
+        `UPDATE public.plan_features
+         SET included = $2, note = $3, label = $4, sort_order = $5, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          featureId,
+          body.included === undefined ? Boolean(current.included) : body.included === true,
+          body.note === undefined ? current.note : (String(body.note || '').trim() || null),
+          label,
+          sortOrder,
+        ],
+      );
+      const row = result.rows[0];
+      return json(res, 200, {
+        feature: {
+          id: row.id, planId: row.plan_id, featureKey: row.feature_key, label: row.label,
+          included: Boolean(row.included), note: row.note || null, sortOrder: Number(row.sort_order || 0),
+        },
+      });
+    }
+
+    // ===== Loja V2 (Admin): modelos por segmento =====
+    if (url.pathname === '/api/admin/store/templates' && req.method === 'GET') {
+      const segment = String(url.searchParams.get('segment') || '').trim().toLowerCase();
+      const result = await client.query(
+        `SELECT * FROM public.site_templates
+         ${segment ? 'WHERE segment_slug = $1' : ''}
+         ORDER BY segment_slug, sort_order, name`,
+        segment ? [segment] : [],
+      );
+      return json(res, 200, { templates: result.rows.map((row) => serializeSiteTemplate(row, { admin: true })) });
+    }
+
+    if (url.pathname === '/api/admin/store/templates' && req.method === 'POST') {
+      const body = await readJson(req);
+      const fields = {
+        slug: String(body.slug || '').trim().toLowerCase(),
+        segmentSlug: String(body.segmentSlug || '').trim().toLowerCase(),
+        name: String(body.name || '').trim(),
+        description: String(body.description || '').trim(),
+        palette: body.palette && typeof body.palette === 'object' ? body.palette : {},
+        cardLayout: String(body.cardLayout || 'grade').trim(),
+        iconSet: String(body.iconSet || 'moderno').trim(),
+        heroStyle: String(body.heroStyle || 'foto').trim(),
+        coverPhotoUrl: String(body.coverPhotoUrl || '').trim(),
+        sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
+        active: body.active !== false,
+      };
+      const validationError = validateSiteTemplateFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      try {
+        const result = await client.query(
+          `INSERT INTO public.site_templates
+            (slug, segment_slug, name, description, palette, card_layout, icon_set, hero_style, cover_photo_url, sort_order, active)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           RETURNING *`,
+          [fields.slug, fields.segmentSlug, fields.name, fields.description, JSON.stringify(fields.palette),
+            fields.cardLayout, fields.iconSet, fields.heroStyle, fields.coverPhotoUrl, fields.sortOrder, fields.active],
+        );
+        return json(res, 201, { template: serializeSiteTemplate(result.rows[0], { admin: true }) });
+      } catch (err) {
+        if (String(err.code) === '23505') return json(res, 409, { error: 'Já existe um modelo com este slug.' });
+        throw err;
+      }
+    }
+
+    const adminTemplateMatch = url.pathname.match(/^\/api\/admin\/store\/templates\/([^/]+)$/);
+    if (adminTemplateMatch && req.method === 'PUT') {
+      const templateId = adminTemplateMatch[1];
+      if (!UUID_PATTERN.test(templateId)) return json(res, 404, { error: 'Modelo não encontrado.' });
+      const body = await readJson(req);
+      const currentResult = await client.query('SELECT * FROM public.site_templates WHERE id = $1', [templateId]);
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Modelo não encontrado.' });
+      const fields = {
+        slug: current.slug,
+        segmentSlug: body.segmentSlug === undefined ? current.segment_slug : String(body.segmentSlug || '').trim().toLowerCase(),
+        name: body.name === undefined ? current.name : String(body.name || '').trim(),
+        description: body.description === undefined ? current.description : String(body.description || '').trim(),
+        palette: body.palette === undefined ? current.palette : body.palette,
+        cardLayout: body.cardLayout === undefined ? current.card_layout : String(body.cardLayout || '').trim(),
+        iconSet: body.iconSet === undefined ? current.icon_set : String(body.iconSet || '').trim(),
+        heroStyle: body.heroStyle === undefined ? current.hero_style : String(body.heroStyle || '').trim(),
+        coverPhotoUrl: body.coverPhotoUrl === undefined ? current.cover_photo_url : String(body.coverPhotoUrl || '').trim(),
+        sortOrder: body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder),
+        active: body.active === undefined ? Boolean(current.active) : body.active === true,
+      };
+      const validationError = validateSiteTemplateFields(fields);
+      if (validationError) return json(res, 400, { error: validationError });
+      const result = await client.query(
+        `UPDATE public.site_templates
+         SET segment_slug = $2, name = $3, description = $4, palette = $5, card_layout = $6, icon_set = $7,
+             hero_style = $8, cover_photo_url = $9, sort_order = $10, active = $11, updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [templateId, fields.segmentSlug, fields.name, fields.description, JSON.stringify(fields.palette),
+          fields.cardLayout, fields.iconSet, fields.heroStyle, fields.coverPhotoUrl, fields.sortOrder, fields.active],
+      );
+      return json(res, 200, { template: serializeSiteTemplate(result.rows[0], { admin: true }) });
+    }
+
+    // ===== Modelos Premium: licença Personal na conta do cliente =====
+    // Fluxo pós-venda (Antonio, 20/12/2026): pagamento confirmado → criar a
+    // conta TemplateMonster com o e-mail do cliente (consentimento registrado
+    // no checkout) → cliente ativa e define a própria senha → comprar a
+    // licença Personal na conta dele (nº do pedido, data, custo real) →
+    // entregar o acesso (só o modelo) ou instalar e entregar (instalação).
+    // Nada é comprado antes da venda; a Nextia nunca guarda a senha do cliente.
+    const adminSupplierLicenseMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)\/license$/);
+    if (adminSupplierLicenseMatch && req.method === 'PUT') {
+      const orderId = decodeURIComponent(adminSupplierLicenseMatch[1]);
+      const body = await readJson(req);
+      const status = String(body.licenseStatus || '').trim();
+      if (!['pendente', 'conta_criada', 'comprada', 'entregue'].includes(status)) {
+        return json(res, 400, { error: 'Status da licença inválido (pendente, conta_criada, comprada ou entregue).' });
+      }
+      const orderRef = String(body.licenseOrderRef || '').trim().slice(0, 120);
+      const note = String(body.licenseNote || '').trim().slice(0, 500);
+      const tmAccountEmail = String(body.tmAccountEmail || '').trim().toLowerCase().slice(0, 200);
+      const licenseCostUsdCents = body.licenseCostUsdCents === undefined || body.licenseCostUsdCents === null ? null : Number(body.licenseCostUsdCents);
+      const licenseCostBrlCents = body.licenseCostBrlCents === undefined || body.licenseCostBrlCents === null ? null : Number(body.licenseCostBrlCents);
+      const licenseProjectName = String(body.licenseProjectName || '').trim().slice(0, 200);
+      if (tmAccountEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(tmAccountEmail)) {
+        return json(res, 400, { error: 'E-mail da conta TemplateMonster inválido.' });
+      }
+      if (licenseCostUsdCents !== null && (!Number.isInteger(licenseCostUsdCents) || licenseCostUsdCents < 0)) {
+        return json(res, 400, { error: 'Custo real da licença (US$) inválido.' });
+      }
+      if (licenseCostBrlCents !== null && (!Number.isInteger(licenseCostBrlCents) || licenseCostBrlCents < 0)) {
+        return json(res, 400, { error: 'Custo real da licença (R$) inválido.' });
+      }
+      const urlValidation = validateSupplierOrderUrl(body.supplierOrderUrl);
+      if (!urlValidation.ok) return json(res, 400, { error: urlValidation.error });
+      const currentResult = await client.query(
+        `SELECT so.*, pp.source AS product_source, pp.supplier, s.orders_area_url
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.suppliers s ON s.source = pp.source
+         WHERE so.id = $1`,
+        [orderId],
+      );
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Pedido ao fornecedor não encontrado.' });
+      if (status === 'conta_criada' && !tmAccountEmail && !current.tm_account_email) {
+        return json(res, 400, { error: 'Informe o e-mail usado na conta TemplateMonster do cliente.' });
+      }
+      if (status === 'comprada') {
+        if (!orderRef && !current.license_order_ref) {
+          return json(res, 400, { error: 'Informe o nº do pedido TemplateMonster para registrar a compra da licença.' });
+        }
+        if (!(licenseCostBrlCents > 0) && !(Number(current.license_cost_brl_cents) > 0)) {
+          return json(res, 400, { error: 'Informe o custo real pago pela licença (R$) para registrar a compra.' });
+        }
+      }
+      const supplierOrderUrl = urlValidation.url === undefined ? current.supplier_order_url : urlValidation.url;
+      const result = await client.query(
+        `UPDATE public.supplier_orders
+         SET license_status = $2,
+             license_order_ref = COALESCE(NULLIF($3, ''), license_order_ref),
+             license_note = NULLIF($4, ''),
+             license_purchased_at = CASE WHEN $2 = 'comprada' THEN COALESCE(license_purchased_at, NOW()) ELSE license_purchased_at END,
+             tm_account_email = COALESCE(NULLIF($5, ''), tm_account_email),
+             tm_account_status = CASE $2 WHEN 'conta_criada' THEN 'criada' WHEN 'comprada' THEN 'ativada' WHEN 'entregue' THEN 'ativada' ELSE tm_account_status END,
+             tm_account_created_at = CASE WHEN $2 = 'conta_criada' THEN COALESCE(tm_account_created_at, NOW()) ELSE tm_account_created_at END,
+             license_cost_usd_cents = COALESCE($6, license_cost_usd_cents),
+             license_cost_brl_cents = COALESCE($7, license_cost_brl_cents),
+             license_project_name = COALESCE(NULLIF($8, ''), license_project_name),
+             purchase_status = CASE $2 WHEN 'comprada' THEN 'comprado' WHEN 'entregue' THEN 'entregue' ELSE purchase_status END,
+             purchase_ref = COALESCE(NULLIF($3, ''), purchase_ref),
+             purchase_at = CASE WHEN $2 = 'comprada' THEN COALESCE(purchase_at, NOW()) ELSE purchase_at END,
+             supplier_order_url = $9,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [orderId, status, orderRef, note, tmAccountEmail, licenseCostUsdCents, licenseCostBrlCents, licenseProjectName, supplierOrderUrl],
+      );
+      return json(res, 200, { order: serializeSupplierOrder({ ...current, ...result.rows[0] }, { admin: true }) });
+    }
+
+    // ===== Domínios, fornecedores, versões do site e exportação =====
+    const serializeClientDomain = (row) => {
+      const expiresAt = row.expires_at || null;
+      const daysToExpire = expiresAt ? Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 86400000) : null;
+      return {
+        id: row.id, subdomain: row.subdomain, subdomainUrl: `https://${row.subdomain}.nextia.dev.br`,
+        customDomain: row.custom_domain || null, domainStatus: row.domain_status, sslStatus: row.ssl_status,
+        registrarRef: row.registrar_ref || null, priceCents: Number(row.price_cents || 0),
+        whoisStatus: row.whois_status || null, whoisCheckedAt: row.whois_checked_at || null,
+        whoisSource: row.whois_source || null, requestedAt: row.requested_at || null,
+        manualNotes: row.manual_notes || null,
+        manualTask: row.domain_status === 'aguardando_registro',
+        expiresAt, daysToExpire, renewalDue: daysToExpire !== null && daysToExpire <= 30,
+        dnsInstructions: row.custom_domain ? [
+          { type: 'CNAME', name: 'www', value: `${row.subdomain}.nextia.dev.br` },
+          { type: 'A', name: '@', value: 'Apontar para o servidor Nextia (instrução enviada após o registro)' },
+        ] : [],
+        createdAt: row.created_at, updatedAt: row.updated_at,
+      };
+    };
+
+    if (url.pathname === '/api/store/my-domain' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para ver seu domínio.' });
+      const result = await client.query(
+        'SELECT * FROM public.client_domains WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+        [sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      return json(res, 200, { domain: result.rows[0] ? serializeClientDomain(result.rows[0]) : null });
+    }
+
+    if (url.pathname === '/api/store/my-domain/check' && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para consultar domínios.' });
+      const body = await readJson(req);
+      const check = validateDomainName(body.domain);
+      if (!check.ok) return json(res, 400, { error: check.error });
+      const settings = await loadDomainSettings(client);
+      const priceCents = resolveDomainPriceCents(settings, check.tld) || check.priceCents;
+      const taken = await client.query(
+        'SELECT id FROM public.client_domains WHERE custom_domain = $1',
+        [check.domain],
+      ).catch(() => ({ rows: [] }));
+      const whois = await checkDomainWhois(check.domain);
+      const availability = resolveDomainAvailability({ whoisStatus: whois.status, takenInternally: Boolean(taken.rows[0]) });
+      return json(res, 200, {
+        domain: check.domain, tld: check.tld, priceCents,
+        availability,
+        available: availability === 'disponivel',
+        whoisStatus: whois.status, whoisSource: taken.rows[0] ? 'nextia' : whois.source,
+        whoisCheckedAt: whois.checkedAt,
+        etaBusinessDays: settings.etaBusinessDays,
+        note: domainAvailabilityNote(availability, settings.etaBusinessDays),
+      });
+    }
+
+    if (url.pathname === '/api/store/my-domain/order' && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para registrar seu domínio.' });
+      if (!requireVerifiedEmail(res, sessionProfile)) return;
+      const body = await readJson(req);
+      const check = validateDomainName(body.domain);
+      if (!check.ok) return json(res, 400, { error: check.error });
+      const mpConfig = mercadoPagoConfig();
+      if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
+      const settings = await loadDomainSettings(client);
+      check.priceCents = resolveDomainPriceCents(settings, check.tld) || check.priceCents;
+      const taken = await client.query('SELECT id FROM public.client_domains WHERE custom_domain = $1', [check.domain]).catch(() => ({ rows: [] }));
+      if (taken.rows[0]) return json(res, 409, { error: 'Este domínio já está em uso na Nextia.' });
+      // Sem registrador automático: a consulta RDAP barra o que já está
+      // registrado; o registro em si é manual, feito pelo Antonio após o
+      // pagamento. "Indefinido" não barra — a conferência manual decide.
+      const whois = await checkDomainWhois(check.domain);
+      if (whois.status === 'registrado') {
+        return json(res, 409, { error: 'Este domínio já está registrado (consulta WHOIS/RDAP). Tente outra variação do nome.' });
+      }
+      let domainRow = (await client.query(
+        'SELECT * FROM public.client_domains WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1', [sessionProfile.id],
+      ).catch(() => ({ rows: [] }))).rows[0];
+      if (!domainRow) {
+        const base = slugifySubdomain(sessionProfile.businessName || sessionProfile.name || check.domain.split('.')[0]);
+        let subdomain = base;
+        for (let attempt = 0; attempt < 5 && !domainRow; attempt += 1) {
+          const inserted = await client.query(
+            `INSERT INTO public.client_domains (user_id, subdomain, domain_status, ssl_status)
+             VALUES ($1,$2,'subdominio_ativo','automatico') ON CONFLICT (subdomain) DO NOTHING RETURNING *`,
+            [sessionProfile.id, subdomain],
+          ).catch(() => ({ rows: [] }));
+          domainRow = inserted.rows[0] || null;
+          subdomain = `${base}-${attempt + 2}`;
+        }
+        if (!domainRow) return json(res, 500, { error: 'Não foi possível reservar seu subdomínio agora.' });
+      }
+      const commercialOrderId = randomUUID();
+      const invoiceId = randomUUID();
+      const isRenewal = domainRow.custom_domain === check.domain;
+      await client.query('BEGIN');
+      try {
+        await client.query(
+          `INSERT INTO public.commercial_orders
+            (id, user_id, item_type, item_id, item_name, amount_cents, subtotal_cents, total_cents, currency, recurring, status, customer_notes)
+           VALUES ($1,$2,'domain',$3,$4,$5,$5,$5,'BRL',FALSE,'payment_pending',$6)`,
+          [commercialOrderId, sessionProfile.id, `domain:${check.domain}`,
+            isRenewal ? `Renovação de domínio — ${check.domain}` : `Registro de domínio — ${check.domain}`,
+            check.priceCents, isRenewal ? 'Renovação anual de domínio' : 'Registro anual de domínio (manual, em nome do cliente)'],
+        );
+        await client.query(
+          `INSERT INTO public.invoices
+            (id, user_id, order_id, invoice_number, description, subtotal_cents, total_cents, currency, status, type, due_date)
+           VALUES ($1,$2,$3,$4,$5,$6,$6,'BRL','pending','dominio',NOW() + INTERVAL '1 day')`,
+          [invoiceId, sessionProfile.id, commercialOrderId, `FAT-${commercialOrderId.slice(0, 8).toUpperCase()}`,
+            `Domínio ${check.domain} (1 ano)`, check.priceCents],
+        );
+        await client.query(
+          `UPDATE public.client_domains
+           SET custom_domain = $2, price_cents = $3, whois_status = $4, whois_checked_at = $5,
+               whois_source = $6, requested_at = NOW(), updated_at = NOW()
+           WHERE id = $1`,
+          [domainRow.id, check.domain, check.priceCents, whois.status, whois.checkedAt, whois.source],
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
+      let checkoutUrl = null;
+      let preferenceId = null;
+      try {
+        const baseUrl = appBaseUrl(req);
+        const returnUrl = `${baseUrl}/painel/meu-site`;
+        const providerResponse = await fetchWithTimeout('https://api.mercadopago.com/checkout/preferences', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${mpConfig.accessToken}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': `domain-order-${commercialOrderId}`,
+          },
+          body: JSON.stringify({
+            items: [{ id: `domain:${check.domain}`, title: `Nextia — Domínio ${check.domain} (1 ano)`.slice(0, 120), quantity: 1, unit_price: check.priceCents / 100, currency_id: 'BRL' }],
+            payer: { email: sessionProfile.email },
+            external_reference: `order:${commercialOrderId}`,
+            back_urls: { success: `${returnUrl}?status=success`, failure: `${returnUrl}?status=failure`, pending: `${returnUrl}?status=pending` },
+            auto_return: 'approved',
+            notification_url: `${baseUrl}/api/commerce/webhook`,
+          }),
+        });
+        const providerData = await providerResponse.json().catch(() => ({}));
+        if (providerResponse.ok && pickCheckoutUrl(providerData, mpConfig.sandbox)) {
+          checkoutUrl = pickCheckoutUrl(providerData, mpConfig.sandbox);
+          preferenceId = String(providerData.id);
+        }
+      } catch (err) {
+        console.error('[Domain MP Preference Error]', err.message || err);
+      }
+      if (!checkoutUrl) {
+        await client.query(`UPDATE public.commercial_orders SET status = 'failed', updated_at = NOW() WHERE id = $1`, [commercialOrderId]).catch(() => {});
+        return json(res, 502, { error: 'Não foi possível iniciar o pagamento agora. Tente novamente em instantes.' });
+      }
+      await client.query(
+        `UPDATE public.commercial_orders SET provider_reference = $2, checkout_url = $3, updated_at = NOW() WHERE id = $1`,
+        [commercialOrderId, preferenceId, checkoutUrl],
+      ).catch(() => {});
+      return json(res, 201, { checkoutUrl, orderId: commercialOrderId, domain: check.domain, priceCents: check.priceCents, renewal: isRenewal, etaBusinessDays: settings.etaBusinessDays, whoisStatus: whois.status, note: `Após o pagamento, o registro é feito pela equipe Nextia em seu nome, em até ${settings.etaBusinessDays} dia(s) útil(eis).` });
+    }
+
+    if (url.pathname === '/api/admin/store/domains' && req.method === 'GET') {
+      const result = await client.query(
+        `SELECT cd.*, p.name AS user_name, p.email AS user_email
+         FROM public.client_domains cd
+         LEFT JOIN public.profiles p ON p.id = cd.user_id
+         ORDER BY cd.updated_at DESC LIMIT 200`,
+      ).catch(() => ({ rows: [] }));
+      return json(res, 200, {
+        domains: result.rows.map((row) => ({
+          ...serializeClientDomain(row),
+          userId: row.user_id, userName: row.user_name || null, userEmail: row.user_email || null,
+          renewalNoticeSentAt: row.renewal_notice_sent_at || null,
+        })),
+      });
+    }
+
+    const adminDomainMatch = url.pathname.match(/^\/api\/admin\/store\/domains\/([^/]+)$/);
+    if (adminDomainMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const status = String(body.domainStatus || '').trim();
+      if (!['subdominio_ativo', 'aguardando_registro', 'registrando', 'dns_propagando', 'ativo', 'erro'].includes(status)) {
+        return json(res, 400, { error: 'Status de domínio inválido.' });
+      }
+      const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
+      if (body.expiresAt && Number.isNaN(expiresAt.getTime())) return json(res, 400, { error: 'Data de vencimento inválida.' });
+      const result = await client.query(
+        `UPDATE public.client_domains
+         SET domain_status = $2, registrar_ref = COALESCE(NULLIF($3, ''), registrar_ref),
+             ssl_status = COALESCE(NULLIF($4, ''), ssl_status),
+             expires_at = COALESCE($5, expires_at),
+             manual_notes = COALESCE(NULLIF($6, ''), manual_notes), updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [adminDomainMatch[1], status, String(body.registrarRef || '').trim(), String(body.sslStatus || '').trim(), expiresAt, String(body.manualNotes || '').trim().slice(0, 1000)],
+      ).catch(() => ({ rows: [] }));
+      if (!result.rows[0]) return json(res, 404, { error: 'Domínio não encontrado.' });
+      return json(res, 200, { domain: serializeClientDomain(result.rows[0]) });
+    }
+
+    // Preços de referência e prazo do registro manual de domínios.
+    if (url.pathname === '/api/admin/store/domain-settings' && req.method === 'GET') {
+      const settings = await loadDomainSettings(client);
+      return json(res, 200, { settings });
+    }
+
+    if (url.pathname === '/api/admin/store/domain-settings' && req.method === 'PUT') {
+      const body = await readJson(req);
+      const current = await loadDomainSettings(client);
+      const prices = { ...current.pricesCents };
+      if (body.pricesCents && typeof body.pricesCents === 'object') {
+        for (const [tld, value] of Object.entries(body.pricesCents)) {
+          if (!(tld in DOMAIN_TLD_PRICES_CENTS)) return json(res, 400, { error: `Extensão não suportada: ${tld}.` });
+          const cents = Math.round(Number(value));
+          if (!Number.isInteger(cents) || cents <= 0) return json(res, 400, { error: `Preço inválido para .${tld}. Informe um valor maior que zero.` });
+          prices[tld] = cents;
+        }
+      }
+      const etaBusinessDays = body.etaBusinessDays === undefined
+        ? current.etaBusinessDays
+        : Math.round(Number(body.etaBusinessDays));
+      if (!Number.isInteger(etaBusinessDays) || etaBusinessDays < 0 || etaBusinessDays > 60) {
+        return json(res, 400, { error: 'Prazo estimado inválido (0 a 60 dias úteis).' });
+      }
+      const result = await client.query(
+        `INSERT INTO public.domain_settings (id, prices_cents, eta_business_days)
+         VALUES (1, $1::jsonb, $2)
+         ON CONFLICT (id) DO UPDATE SET prices_cents = EXCLUDED.prices_cents,
+           eta_business_days = EXCLUDED.eta_business_days, updated_at = NOW()
+         RETURNING prices_cents, eta_business_days`,
+        [JSON.stringify(prices), etaBusinessDays],
+      ).catch(() => ({ rows: [] }));
+      if (!result.rows[0]) return json(res, 500, { error: 'Não foi possível salvar a configuração de domínios.' });
+      return json(res, 200, { settings: { pricesCents: prices, etaBusinessDays } });
+    }
+
+    if (url.pathname === '/api/admin/store/suppliers' && req.method === 'GET') {
+      const result = await client.query('SELECT * FROM public.suppliers ORDER BY active DESC, name').catch(() => ({ rows: [] }));
+      return json(res, 200, { suppliers: result.rows.map((row) => ({ id: row.id, name: row.name, source: row.source, currency: row.currency, avgLeadDays: Number(row.avg_lead_days || 0), active: Boolean(row.active), notes: row.notes || '', ordersAreaUrl: supplierOrdersAreaUrl(row.source, row.orders_area_url) })) });
+    }
+
+    if (url.pathname === '/api/admin/store/suppliers' && req.method === 'POST') {
+      const body = await readJson(req);
+      const name = String(body.name || '').trim().slice(0, 120);
+      const source = String(body.source || '').trim().toLowerCase().slice(0, 60);
+      const currency = String(body.currency || 'BRL').trim().toUpperCase();
+      if (!name || !source) return json(res, 400, { error: 'Informe nome e fonte do fornecedor.' });
+      if (!['BRL', 'USD'].includes(currency)) return json(res, 400, { error: 'Moeda inválida (BRL ou USD).' });
+      const result = await client.query(
+        `INSERT INTO public.suppliers (name, source, currency, avg_lead_days, active, notes)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [name, source, currency, Math.max(0, Number(body.avgLeadDays) || 0), body.active !== false, String(body.notes || '').trim().slice(0, 500) || null],
+      ).catch((err) => { if (String(err.code) === '23505') return { duplicate: true }; throw err; });
+      if (result.duplicate) return json(res, 409, { error: 'Já existe um fornecedor com esta fonte.' });
+      const row = result.rows[0];
+      return json(res, 201, { supplier: { id: row.id, name: row.name, source: row.source, currency: row.currency, avgLeadDays: Number(row.avg_lead_days || 0), active: Boolean(row.active), notes: row.notes || '' } });
+    }
+
+    const adminSupplierMatch = url.pathname.match(/^\/api\/admin\/store\/suppliers\/([^/]+)$/);
+    if (adminSupplierMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const currency = body.currency === undefined ? null : String(body.currency).trim().toUpperCase();
+      if (currency && !['BRL', 'USD'].includes(currency)) return json(res, 400, { error: 'Moeda inválida (BRL ou USD).' });
+      const areaValidation = validateSupplierOrderUrl(body.ordersAreaUrl);
+      if (!areaValidation.ok) return json(res, 400, { error: areaValidation.error.replace('do pedido no fornecedor', 'da área de pedidos do fornecedor') });
+      const result = await client.query(
+        `UPDATE public.suppliers
+         SET name = COALESCE(NULLIF($2, ''), name), currency = COALESCE($3, currency),
+             avg_lead_days = COALESCE($4, avg_lead_days), active = COALESCE($5, active),
+             notes = COALESCE($6, notes),
+             orders_area_url = CASE WHEN $7::boolean THEN $8 ELSE orders_area_url END,
+             updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [adminSupplierMatch[1], String(body.name || '').trim(), currency,
+          body.avgLeadDays === undefined ? null : Math.max(0, Number(body.avgLeadDays) || 0),
+          body.active === undefined ? null : body.active === true,
+          body.notes === undefined ? null : String(body.notes || '').trim().slice(0, 500),
+          areaValidation.url !== undefined, areaValidation.url ?? null],
+      ).catch(() => ({ rows: [] }));
+      if (!result.rows[0]) return json(res, 404, { error: 'Fornecedor não encontrado.' });
+      const row = result.rows[0];
+      return json(res, 200, { supplier: { id: row.id, name: row.name, source: row.source, currency: row.currency, avgLeadDays: Number(row.avg_lead_days || 0), active: Boolean(row.active), notes: row.notes || '', ordersAreaUrl: supplierOrdersAreaUrl(row.source, row.orders_area_url) } });
+    }
+
+    // Etapa de compra no fornecedor (todos os fornecedores, método unificado):
+    // após a venda, o Admin compra sob demanda e registra referência/data.
+    const adminPurchaseMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)\/purchase$/);
+    if (adminPurchaseMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const status = String(body.purchaseStatus || '').trim();
+      if (!['pendente', 'comprado', 'entregue'].includes(status)) {
+        return json(res, 400, { error: 'Status de compra inválido (pendente, comprado ou entregue).' });
+      }
+      const ref = String(body.purchaseRef || '').trim().slice(0, 120);
+      const note = String(body.purchaseNote || '').trim().slice(0, 500);
+      if (status === 'comprado' && !ref) return json(res, 400, { error: 'Informe a referência do pedido no fornecedor.' });
+      const urlValidation = validateSupplierOrderUrl(body.supplierOrderUrl);
+      if (!urlValidation.ok) return json(res, 400, { error: urlValidation.error });
+      const currentResult = await client.query(
+        `SELECT so.*, pp.source AS product_source, pp.supplier, s.orders_area_url
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.suppliers s ON s.source = pp.source
+         WHERE so.id = $1`,
+        [adminPurchaseMatch[1]],
+      ).catch(() => ({ rows: [] }));
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Pedido ao fornecedor não encontrado.' });
+      const supplierOrderUrl = urlValidation.url === undefined ? current.supplier_order_url : urlValidation.url;
+      const result = await client.query(
+        `UPDATE public.supplier_orders
+         SET purchase_status = $2, purchase_ref = NULLIF($3, ''), purchase_note = NULLIF($4, ''),
+             purchase_at = CASE WHEN $2 = 'comprado' THEN COALESCE(purchase_at, NOW()) ELSE purchase_at END,
+             supplier_order_url = $5,
+             license_status = CASE WHEN license_status IS NOT NULL THEN (CASE $2 WHEN 'comprado' THEN 'comprada' ELSE $2 END) ELSE license_status END,
+             license_order_ref = CASE WHEN license_status IS NOT NULL THEN NULLIF($3, '') ELSE license_order_ref END,
+             license_purchased_at = CASE WHEN license_status IS NOT NULL AND $2 = 'comprado' THEN COALESCE(license_purchased_at, NOW()) ELSE license_purchased_at END,
+             license_note = CASE WHEN license_status IS NOT NULL THEN NULLIF($4, '') ELSE license_note END,
+             updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [adminPurchaseMatch[1], status, ref, note, supplierOrderUrl],
+      ).catch(() => ({ rows: [] }));
+      if (!result.rows[0]) return json(res, 404, { error: 'Pedido ao fornecedor não encontrado.' });
+      return json(res, 200, { order: serializeSupplierOrder({ ...current, ...result.rows[0] }, { admin: true }) });
+    }
+
+    if (url.pathname === '/api/store/my-site/versions' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para ver as versões do seu site.' });
+      const result = await client.query(
+        'SELECT id, source_type, created_at FROM public.site_content_snapshots WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20',
+        [sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      return json(res, 200, { versions: result.rows.map((row) => ({ id: row.id, sourceType: row.source_type, createdAt: row.created_at })) });
+    }
+
+    const restoreMatch = url.pathname.match(/^\/api\/store\/my-site\/versions\/([^/]+)\/restore$/);
+    if (restoreMatch && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para restaurar uma versão.' });
+      const snapshotResult = await client.query(
+        'SELECT * FROM public.site_content_snapshots WHERE id = $1 AND user_id = $2',
+        [restoreMatch[1], sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      const snapshot = snapshotResult.rows[0];
+      if (!snapshot) return json(res, 404, { error: 'Versão não encontrada.' });
+      const resolved = await resolveClientSite(client, sessionProfile.id).catch(() => null);
+      if (!resolved) return json(res, 404, { error: 'Você ainda não tem um site para restaurar.', code: 'NO_SITE' });
+      await client.query(
+        `INSERT INTO public.site_content_snapshots (user_id, source_type, source_id, content)
+         VALUES ($1,$2,$3,$4)`,
+        [sessionProfile.id, resolved.siteInstance ? 'site_instance' : 'preview', String(resolved.siteInstance?.id || resolved.preview.id || ''), JSON.stringify(resolved.preview.content || {})],
+      ).catch(() => {});
+      await client.query(
+        `UPDATE public.acquisition_preview_projects
+         SET content = $2, revision = revision + 1, updated_at = NOW()
+         WHERE id = $1`,
+        [resolved.preview.id, JSON.stringify(snapshot.content || {})],
+      );
+      const refreshed = await resolveClientSite(client, sessionProfile.id).catch(() => resolved);
+      return json(res, 200, { site: await serializeClientSite(client, refreshed) });
+    }
+
+    if (url.pathname === '/api/store/my-site/export' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para exportar seus dados.' });
+      const resolved = await resolveClientSite(client, sessionProfile.id).catch(() => null);
+      const ordersResult = await client.query(
+        `SELECT so.public_code, so.product_name_snapshot, so.status, so.payment_status, so.created_at
+         FROM public.supplier_orders so WHERE so.user_id = $1 ORDER BY so.created_at DESC LIMIT 100`,
+        [sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      const domainResult = await client.query(
+        'SELECT subdomain, custom_domain, domain_status, expires_at FROM public.client_domains WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+        [sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      return json(res, 200, {
+        export: {
+          exportedAt: new Date().toISOString(),
+          site: resolved ? await serializeClientSite(client, resolved) : null,
+          orders: ordersResult.rows.map((row) => ({ code: row.public_code, product: row.product_name_snapshot, status: row.status, paymentStatus: row.payment_status, createdAt: row.created_at })),
+          domain: domainResult.rows[0] ? serializeClientDomain(domainResult.rows[0]) : null,
+          note: 'Exportação dos seus dados da Nextia (conteúdo do site, pedidos e domínio). Guarde este arquivo: ele é a sua cópia em caso de cancelamento.',
+        },
+      });
+    }
+
+    const adminSupplierArtMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)\/art$/);
+    if (adminSupplierArtMatch && req.method === 'GET') {
+      const orderId = adminSupplierArtMatch[1];
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
+      const result = await client.query(
+        'SELECT art_filename, art_mime, art_data_base64 FROM public.supplier_orders WHERE id = $1',
+        [orderId],
+      );
+      const order = result.rows[0];
+      if (!order) return json(res, 404, { error: 'Pedido não encontrado.' });
+      if (!order.art_data_base64) return json(res, 404, { error: 'Este pedido não tem arte enviada pelo cliente.' });
+      const fileBuffer = Buffer.from(String(order.art_data_base64), 'base64');
+      const safeFilename = String(order.art_filename || 'arte').replace(/["\r\n]/g, '').slice(0, 200) || 'arte';
+      res.writeHead(200, {
+        ...securityHeaders(),
+        'Content-Type': STORE_ART_MIME_TYPES.includes(order.art_mime) ? order.art_mime : 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="${safeFilename}"`,
+        'Content-Length': fileBuffer.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(fileBuffer);
+    }
+
+    if (url.pathname === '/api/admin/store/reports' && req.method === 'GET') {
+      const days = Math.min(90, Math.max(1, Number(url.searchParams.get('days')) || 30));
+      const segmentFilter = String(url.searchParams.get('segment') || '').trim().toLowerCase();
+      const segmentByUser = new Map();
+      const previewsResult = await client.query(
+        `SELECT DISTINCT ON (owner_user_id) owner_user_id, segment_slug
+         FROM public.acquisition_preview_projects
+         WHERE owner_user_id IS NOT NULL
+         ORDER BY owner_user_id, created_at DESC`,
+      ).catch(() => ({ rows: [] }));
+      for (const row of previewsResult.rows) segmentByUser.set(row.owner_user_id, row.segment_slug);
+
+      const eventsResult = await client.query(
+        `SELECT user_id, event_type, COUNT(*)::int AS total FROM public.site_events
+         WHERE user_id IS NOT NULL AND created_at >= NOW() - ($1 || ' days')::interval
+         GROUP BY user_id, event_type`,
+        [days],
+      );
+      const revenueResult = await client.query(
+        `SELECT user_id, COALESCE(SUM(total_cents), 0)::int AS revenue_cents, COUNT(*)::int AS orders
+         FROM public.commercial_orders
+         WHERE status IN ('paid', 'active') AND created_at >= NOW() - ($1 || ' days')::interval
+         GROUP BY user_id`,
+        [days],
+      );
+      const profilesResult = await client.query(
+        `SELECT id, name, email FROM public.profiles
+         WHERE id = ANY($1)`,
+        [[...new Set([...eventsResult.rows.map((row) => row.user_id), ...revenueResult.rows.map((row) => row.user_id)])]],
+      ).catch(() => ({ rows: [] }));
+      const profileById = new Map(profilesResult.rows.map((row) => [row.id, row]));
+      const addonsResult = await client.query(
+        `SELECT user_id, COUNT(*)::int AS total FROM public.client_addons WHERE status = 'active' GROUP BY user_id`,
+      ).catch(() => ({ rows: [] }));
+      const addonsByUser = new Map(addonsResult.rows.map((row) => [row.user_id, Number(row.total)]));
+      const contractsResult = await client.query(
+        `SELECT DISTINCT ON (user_id) user_id, monthly_amount_cents
+         FROM public.commercial_plan_contracts
+         WHERE status NOT IN ('failed', 'cancelled')
+         ORDER BY user_id, created_at DESC`,
+      ).catch(() => ({ rows: [] }));
+      const monthlyByUser = new Map(contractsResult.rows.map((row) => [row.user_id, Number(row.monthly_amount_cents)]));
+
+      const emptyCounts = () => ({ visitas: 0, agendamentos: 0, pedidos: 0, contatos: 0, whatsappClicks: 0, revenueCents: 0 });
+      const byUser = new Map();
+      const ensureUser = (userId) => {
+        if (!byUser.has(userId)) byUser.set(userId, emptyCounts());
+        return byUser.get(userId);
+      };
+      const eventField = { visita: 'visitas', agendamento: 'agendamentos', pedido: 'pedidos', contato: 'contatos', whatsapp_click: 'whatsappClicks' };
+      for (const row of eventsResult.rows) {
+        const field = eventField[row.event_type];
+        if (field) ensureUser(row.user_id)[field] += Number(row.total);
+      }
+      for (const row of revenueResult.rows) ensureUser(row.user_id).revenueCents += Number(row.revenue_cents);
+
+      const totals = emptyCounts();
+      const bySegmentMap = new Map();
+      const byClient = [];
+      for (const [userId, counts] of byUser.entries()) {
+        const segmentSlug = segmentByUser.get(userId) || null;
+        if (segmentFilter && segmentSlug !== segmentFilter) continue;
+        for (const key of Object.keys(totals)) totals[key] += counts[key];
+        const segmentKey = segmentSlug || 'sem-segmento';
+        if (!bySegmentMap.has(segmentKey)) bySegmentMap.set(segmentKey, { segmentSlug: segmentKey, clients: 0, ...emptyCounts() });
+        const segmentTotals = bySegmentMap.get(segmentKey);
+        segmentTotals.clients += 1;
+        for (const key of Object.keys(emptyCounts())) segmentTotals[key] += counts[key];
+        const profile = profileById.get(userId) || {};
+        byClient.push({
+          userId,
+          name: profile.name || '',
+          email: profile.email || null,
+          segmentSlug,
+          visitas: counts.visitas,
+          agendamentos: counts.agendamentos,
+          pedidos: counts.pedidos,
+          contatos: counts.contatos,
+          addonsActive: addonsByUser.get(userId) || 0,
+          monthlyCents: monthlyByUser.get(userId) || 0,
+          revenueCents: counts.revenueCents,
+        });
+      }
+      byClient.sort((a, b) => b.revenueCents - a.revenueCents);
+      return json(res, 200, {
+        periodDays: days,
+        totals,
+        bySegment: [...bySegmentMap.values()].sort((a, b) => b.revenueCents - a.revenueCents),
+        byClient: byClient.slice(0, 50),
+      });
+    }
+
+    if (url.pathname === '/api/admin/store/client-addons' && req.method === 'GET') {
+      const userId = String(url.searchParams.get('userId') || '').trim();
+      const email = String(url.searchParams.get('email') || '').trim().toLowerCase();
+      if (!userId && !email) return json(res, 400, { error: 'Informe userId ou email do cliente.' });
+      const profileResult = userId
+        ? await client.query('SELECT id, name, email FROM public.profiles WHERE id = $1', [userId])
+        : await client.query('SELECT id, name, email FROM public.profiles WHERE lower(email) = $1', [email]);
+      const profile = profileResult.rows[0];
+      if (!profile) return json(res, 404, { error: 'Cliente não encontrado.' });
+      const addonsResult = await client.query(
+        'SELECT * FROM public.client_addons WHERE user_id = $1 ORDER BY created_at DESC',
+        [profile.id],
+      );
+      const contractResult = await client.query(
+        `SELECT * FROM public.commercial_plan_contracts
+         WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled')
+         ORDER BY created_at DESC LIMIT 1`,
+        [profile.id],
+      );
+      const contract = contractResult.rows[0] || null;
+      return json(res, 200, {
+        client: { id: profile.id, name: profile.name || '', email: profile.email || null },
+        addons: addonsResult.rows.map((row) => serializeClientAddon(row, { admin: true })),
+        contract: contract ? {
+          id: contract.id,
+          planId: contract.plan_id,
+          planName: contract.plan_name,
+          monthlyAmountCents: Number(contract.monthly_amount_cents),
+          planPeriodAmountCents: contract.plan_period_amount_cents === null ? null : Number(contract.plan_period_amount_cents),
+          billingCycle: contract.billing_cycle,
+          status: contract.status,
+          subscriptionId: contract.subscription_id || null,
+        } : null,
+      });
+    }
+
+    const adminClientAddonActionMatch = url.pathname.match(/^\/api\/admin\/store\/client-addons\/([^/]+)\/(pause|resume|cancel)$/);
+    if (adminClientAddonActionMatch && req.method === 'POST') {
+      const addonId = adminClientAddonActionMatch[1];
+      if (!UUID_PATTERN.test(addonId)) return json(res, 404, { error: 'Add-on não encontrado.' });
+      await client.query('BEGIN');
+      try {
+        const changed = await changeClientAddonStatus(client, addonId, adminClientAddonActionMatch[2]);
+        await client.query('COMMIT');
+        const mpSync = changed.contract
+          ? await syncContractSubscriptionAmount(changed.contract, changed.monthlyCents)
+          : 'sem_assinatura';
+        return json(res, 200, {
+          addon: serializeClientAddon(changed.addon, { admin: true }),
+          contractMonthlyCents: changed.monthlyCents,
+          mpSync,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        if (err.statusCode) return json(res, err.statusCode, { error: err.message, code: err.code || 'ADDON_ACTION_FAILED' });
+        throw err;
+      }
     }
 
     if (url.pathname === '/api/commerce/webhook' && req.method === 'POST') {
@@ -6750,6 +10938,9 @@ createServer(async (req, res) => {
     if (isSitePlatformApiPath(url.pathname)) {
       return await handleSitePlatformApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
     }
+    if (isLojaVirtualApiPath(url.pathname)) {
+      return await handleLojaVirtualApi(req, res, url, { dbClient, getSessionProfile, json, readJson, mercadoPagoConfig, fetchWithTimeout, appBaseUrl, pickCheckoutUrl });
+    }
     if (isWhatsAppManagementApiPath(url.pathname)) {
       return await handleWhatsAppManagementApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
     }
@@ -6783,7 +10974,7 @@ createServer(async (req, res) => {
     if (isContentApiPath(url.pathname)) {
       return await handleContentApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
     }
-    if (url.pathname.startsWith('/api/catalog/') || url.pathname.startsWith('/api/admin/catalog') || url.pathname.startsWith('/api/admin/commerce') || url.pathname.startsWith('/api/commerce/')) {
+    if (url.pathname.startsWith('/api/catalog/') || url.pathname.startsWith('/api/admin/catalog') || url.pathname.startsWith('/api/admin/commerce') || url.pathname.startsWith('/api/commerce/') || url.pathname.startsWith('/api/store/') || url.pathname.startsWith('/api/admin/store')) {
       return await handleCatalogApi(req, res, url);
     }
     if (
@@ -6890,6 +11081,7 @@ createServer(async (req, res) => {
         await client.connect();
         await ensureAppSchema(client);
         await ensureCommercialCatalogSchema(client);
+        await ensureStoreSchema(client);
         await ensureAutomationSchema(client);
         await ensureCustomerSuccessSchema(client);
         await ensureContentSchema(client);

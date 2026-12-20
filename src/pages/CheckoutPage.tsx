@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, ArrowLeft, Check, CreditCard, Globe, Loader2, Lock, Sparkles, UserCheck } from 'lucide-react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import Seo from '../components/seo/Seo';
+import AddonSelector from '../components/store/AddonSelector';
 import { useServiceCatalog } from '../hooks/useServiceCatalog';
 import { useCommercialPlans } from '../hooks/useCommercialPlans';
+import { readChosenTemplate } from '../hooks/useStoreProducts';
 import { useAuth } from '../context/AuthContext';
 import { ALL_OPTIONAL_FEATURES, type OptionalFeature } from '../data/templates';
 
@@ -41,6 +43,11 @@ interface CommercePreview {
 }
 
 const DIGITAL_SLUGS = ['sites', 'sites-prontos', 'landing-pages', 'lojas-virtuais', 'sistemas', 'nextia-bio'];
+
+// Serviços em que a seção de add-ons da loja aparece no checkout.
+const ADDON_SERVICE_SLUGS = ['sites-prontos', 'sites', 'lojas-virtuais', 'landing-pages'];
+// Códigos de domínio são tratados à parte (campo de domínio), nunca como add-on.
+const DOMAIN_ADDON_CODES = ['domain-registration', 'domain-connect'];
 
 export default function CheckoutPage() {
   const [params] = useSearchParams();
@@ -107,7 +114,7 @@ export default function CheckoutPage() {
       .finally(() => setLoadingDraft(false));
   }, [linkedQuoteId, user]);
 
-  const service = useMemo(() => services.find((item) => item.slug === params.get('service')), [params, services]);
+  const service = useMemo(() => services.find((item: { slug: string }) => item.slug === params.get('service')), [params, services]);
   const plan = useMemo(() => plans.find((item) => item.id === params.get('plan') && item.price > 0), [params, plans]);
 
   const selection = useMemo(() => {
@@ -228,18 +235,39 @@ export default function CheckoutPage() {
     : domain.trim().length >= 4;
   const [notes, setNotes] = useState('');
   const [accepted, setAccepted] = useState(false);
+  // Add-ons da loja: pré-marcados com os codes de ?options= (sem os de domínio).
+  const [selectedAddonCodes, setSelectedAddonCodes] = useState<string[]>(() =>
+    Array.from(new Set((params.get('options') || '').split(',').map((code) => code.trim()).filter(Boolean))).filter(
+      (code) => !DOMAIN_ADDON_CODES.includes(code),
+    ),
+  );
+  const chosenTemplate = useMemo(() => readChosenTemplate(), []);
   const [loading, setLoading] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const returnStatus = params.get('status');
 
-  const createPreview = async () => {
-    if (!selection) throw new Error('Seleção comercial inválida.');
-    if (linkedQuote) return linkedQuote;
-    const serviceSlug = selection.kind === 'draft'
+  // Slug comercial efetivo (mesma regra do preview) e visibilidade dos add-ons.
+  const effectiveServiceSlug = selection
+    ? selection.kind === 'draft'
       ? (draft?.service_slug || 'lojas-virtuais')
       : selection.kind === 'plan'
         ? (params.get('service') || 'sites-prontos')
-        : selection.slug;
+        : selection.slug
+    : '';
+  const showAddonSection = Boolean(
+    selection &&
+      !linkedQuote &&
+      selection.kind !== 'draft' &&
+      selection.kind !== 'proposal' &&
+      (ADDON_SERVICE_SLUGS.includes(effectiveServiceSlug) || params.get('plan') || selection.kind === 'plan'),
+  );
+  const mergedAddonCodes = Array.from(new Set(selectedAddonCodes)).filter((code) => !DOMAIN_ADDON_CODES.includes(code));
+  const addonCodesKey = mergedAddonCodes.join(',');
+
+  const createPreview = async () => {
+    if (!selection) throw new Error('Seleção comercial inválida.');
+    if (linkedQuote) return linkedQuote;
+    const serviceSlug = effectiveServiceSlug;
     if (!serviceSlug) throw new Error('Escolha o serviço relacionado a este plano antes de continuar.');
     const response = await fetch('/api/commerce/preview', {
       method: 'POST',
@@ -249,9 +277,9 @@ export default function CheckoutPage() {
         serviceSlug,
         billingCycle: params.get('billing') === 'annual' ? 'annual' : 'monthly',
         planId: selection.kind === 'draft' ? draft?.plan_id : selection.kind === 'plan' ? selection.id : params.get('plan'),
-        templateId: selection.kind === 'draft' ? draft?.model_id : params.get('template'),
+        templateId: selection.kind === 'draft' ? draft?.model_id : params.get('template') || chosenTemplate?.templateSlug,
         draftId: selection.kind === 'draft' ? selection.id : undefined,
-        addonCodes: selection.kind === 'draft' ? undefined : (params.get('options') || '').split(',').map((code) => code.trim()).filter(Boolean),
+        addonCodes: selection.kind === 'draft' ? undefined : mergedAddonCodes,
         domain: isDigital && domainReady ? { name: effectiveDomain, mode: domainMode === 'subdomain' ? 'connect' : domainMode } : undefined,
         demoProjectKey: demoProjectKey || undefined,
         funnelSessionKey: funnelSessionKey || undefined,
@@ -303,7 +331,7 @@ export default function CheckoutPage() {
     };
     // createPreview is intentionally driven by primitive commercial selections.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [demoProjectKey, domain, domainMode, draft?.id, funnelAccessToken, funnelSessionKey, isDigital, linkedQuoteId, selection?.id, selection?.kind, subdomainSlug]);
+  }, [addonCodesKey, demoProjectKey, domain, domainMode, draft?.id, funnelAccessToken, funnelSessionKey, isDigital, linkedQuoteId, selection?.id, selection?.kind, subdomainSlug]);
 
   if (loadingDraft) {
     return (
@@ -373,7 +401,7 @@ export default function CheckoutPage() {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
-        body: JSON.stringify({ quoteId: activePreview.quoteId, notes }),
+        body: JSON.stringify({ quoteId: activePreview.quoteId, notes, addonCodes: selection?.kind === 'draft' ? undefined : mergedAddonCodes }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Não foi possível iniciar a contratação.');
@@ -457,6 +485,25 @@ export default function CheckoutPage() {
                     </li>
                   ))}
                 </ul>
+              </div>
+            )}
+
+            {/* Modelo escolhido na vitrine (segue para a criação do site) */}
+            {chosenTemplate && selection!.kind !== 'draft' && (
+              <p className="mt-6 rounded-lg border border-violet-200 bg-violet-50 p-4 text-base font-semibold text-violet-900">
+                Modelo escolhido: <strong>{chosenTemplate.templateSlug}</strong> — seu site nasce com este visual.
+              </p>
+            )}
+
+            {/* Add-ons da loja (sites/planos): o servidor recalcula o preview */}
+            {showAddonSection && (
+              <div className="mt-6">
+                <AddonSelector
+                  selectedCodes={selectedAddonCodes}
+                  onChange={setSelectedAddonCodes}
+                  baseMonthlyCents={Math.round((selection!.price || 0) * 100)}
+                  baseActivationCents={Math.round((selection!.activationFee || 0) * 100)}
+                />
               </div>
             )}
 
@@ -624,7 +671,7 @@ export default function CheckoutPage() {
             </div>
 
             <ul className="mt-6 space-y-3">
-              {selection!.benefits.slice(0, 4).map((item) => (
+              {selection!.benefits.slice(0, 4).map((item: string) => (
                 <li key={item} className="flex gap-2 text-base">
                   <Check className="mt-0.5 h-5 w-5 shrink-0 text-[#35B7FF]" />
                   {item}

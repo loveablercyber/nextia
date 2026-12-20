@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nextia-public-v2';
+const CACHE_NAME = 'nextia-public-v3';
 const CORE = ['/offline.html', '/manifest.webmanifest', '/favicon.svg', '/pwa/icon-192.png'];
 const PRIVATE_PREFIXES = ['/api/', '/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/suporte/ticket'];
 
@@ -20,7 +20,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (/\.(?:js|css|png|webp|svg|woff2?)$/i.test(url.pathname)) {
+  if (/\.(?:js|css|png|jpe?g|webp|svg|woff2?)$/i.test(url.pathname)) {
     event.respondWith(caches.match(request).then((cached) => cached || fetch(request).then((response) => {
       if (response.ok) {
         const cacheCopy = response.clone();

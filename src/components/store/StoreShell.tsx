@@ -1,0 +1,145 @@
+import type { ReactNode } from 'react';
+import { Link, useLocation } from 'react-router-dom';
+import { CircleHelp, Crown, Home, LayoutGrid, UserRound, Zap } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
+import { getWhatsAppLink } from '../../utils/whatsapp';
+
+export type StoreNavKey = 'inicio' | 'servicos' | 'loja' | 'ajuda' | 'perfil';
+
+const BOTTOM_NAV: { key: StoreNavKey; label: string; to: string; icon: typeof Home }[] = [
+  { key: 'inicio', label: 'Início', to: '/', icon: Home },
+  { key: 'servicos', label: 'Meus Serviços', to: '/painel/meus-servicos', icon: LayoutGrid },
+  { key: 'loja', label: 'Minha Loja', to: '/loja', icon: Crown },
+  { key: 'ajuda', label: 'Ajuda', to: '/ajuda', icon: CircleHelp },
+  { key: 'perfil', label: 'Perfil', to: '/painel', icon: UserRound },
+];
+
+const DESKTOP_LINKS: [string, string][] = [
+  ['Loja', '/loja'],
+  ['Planos', '/planos'],
+  ['Soluções', '/solucoes'],
+  ['Cases', '/cases'],
+  ['Ajuda', '/ajuda'],
+];
+
+interface StoreShellProps {
+  children: ReactNode;
+  activeNav?: StoreNavKey;
+  /** Esconde a navegação inferior (páginas com barra de CTA fixa, ex.: detalhe/pedido). */
+  hideBottomNav?: boolean;
+  /** Esconde o rodapé (detalhe do item usa folha própria). */
+  hideFooter?: boolean;
+}
+
+export default function StoreShell({ children, activeNav, hideBottomNav = false, hideFooter = false }: StoreShellProps) {
+  const { user } = useAuth();
+  const { pathname } = useLocation();
+  const current: StoreNavKey =
+    activeNav ||
+    (pathname === '/' ? 'inicio' : pathname.startsWith('/loja') ? 'loja' : pathname === '/ajuda' ? 'ajuda' : pathname.startsWith('/painel') ? 'perfil' : 'loja');
+
+  return (
+    <div className="flex min-h-screen w-full flex-col overflow-x-clip bg-[#FBF9FF] font-sans text-[#1D0B3D]">
+      {/* Nas páginas da loja, a Nia flutuante sobe acima da navegação inferior/CTAs no mobile (widget intacto). */}
+      <style>{`@media (max-width: 1023px) { [data-visual-agent-widget] { bottom: calc(88px + env(safe-area-inset-bottom)) !important; } }`}</style>
+      {/* Header roxo full-bleed (100% da largura) */}
+      <header className="w-full bg-gradient-to-r from-[#3b0a8f] via-[#6d28d9] to-[#9333ea] text-white">
+        <div className="flex w-full items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-10">
+          <Link to="/" className="flex min-h-11 items-center gap-2" aria-label="Nextia — início da loja">
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/15">
+              <Zap className="h-6 w-6 text-white" aria-hidden="true" />
+            </span>
+            <span className="text-2xl font-black tracking-tight">Nextia</span>
+          </Link>
+          <nav className="hidden items-center gap-1 lg:flex" aria-label="Navegação da loja">
+            {DESKTOP_LINKS.map(([label, to]) => (
+              <Link key={to} to={to} className="flex min-h-11 items-center rounded-full px-4 text-base font-bold text-white/90 transition hover:bg-white/15 hover:text-white">
+                {label}
+              </Link>
+            ))}
+          </nav>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/crie-seu-site"
+              className="hidden min-h-11 items-center rounded-full bg-white px-4 text-base font-black text-[#6d28d9] transition hover:bg-violet-50 sm:inline-flex"
+            >
+              Teste grátis 7 dias
+            </Link>
+            <Link
+              to={user ? '/painel' : '/login'}
+              className="inline-flex min-h-11 items-center rounded-full border border-white/40 px-4 text-base font-bold text-white transition hover:bg-white/15"
+            >
+              {user ? 'Meu painel' : 'Entrar'}
+            </Link>
+          </div>
+        </div>
+      </header>
+
+      {/* Conteúdo em largura total; padding inferior reserva espaço p/ navegação inferior e Nia */}
+      <main className={`w-full flex-1 ${hideBottomNav ? '' : 'pb-24 lg:pb-10'}`}>{children}</main>
+
+      {!hideFooter && (
+        <footer className="w-full border-t border-violet-100 bg-white">
+          <div className="grid w-full gap-8 px-4 py-10 sm:px-6 md:grid-cols-3 lg:px-10">
+            <div>
+              <p className="text-xl font-black text-[#2A1454]">Nextia</p>
+              <p className="mt-2 max-w-sm text-base leading-6 text-slate-600">
+                Sua loja de serviços prontos para o seu negócio: site que agenda sozinho, presença no Google e produtos para divulgar sua marca.
+              </p>
+            </div>
+            <nav aria-label="Links institucionais">
+              <p className="text-base font-black uppercase tracking-wide text-[#7b2ff7]">A Nextia</p>
+              <ul className="mt-3 space-y-2 text-base font-semibold text-slate-700">
+                <li><Link to="/planos" className="hover:text-[#7b2ff7]">Planos e preços</Link></li>
+                <li><Link to="/solucoes/saloes" className="hover:text-[#7b2ff7]">Soluções para salões</Link></li>
+                <li><Link to="/bauru/saloes/criacao-de-sites" className="hover:text-[#7b2ff7]">Sites para salões em Bauru</Link></li>
+                <li><Link to="/portfolio/carolsol" className="hover:text-[#7b2ff7]">Case CarolSol</Link></li>
+                <li><Link to="/ajuda" className="hover:text-[#7b2ff7]">Ajuda</Link></li>
+              </ul>
+            </nav>
+            <div>
+              <p className="text-base font-black uppercase tracking-wide text-[#7b2ff7]">Fale com a gente</p>
+              <ul className="mt-3 space-y-2 text-base font-semibold text-slate-700">
+                <li>
+                  <a href={getWhatsAppLink('geral')} target="_blank" rel="noreferrer" className="hover:text-[#7b2ff7]">
+                    WhatsApp: (14) 99640-5496
+                  </a>
+                </li>
+                <li><Link to="/termos" className="hover:text-[#7b2ff7]">Termos de uso</Link></li>
+                <li><Link to="/privacidade" className="hover:text-[#7b2ff7]">Privacidade</Link></li>
+              </ul>
+            </div>
+          </div>
+        </footer>
+      )}
+
+      {/* Navegação inferior mobile — largura total */}
+      {!hideBottomNav && (
+        <nav
+          className="fixed inset-x-0 bottom-0 z-40 w-full border-t border-violet-100 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
+          aria-label="Navegação principal da loja"
+        >
+          <ul className="grid w-full grid-cols-5">
+            {BOTTOM_NAV.map((entry) => {
+              const Icon = entry.icon;
+              const active = entry.key === current;
+              return (
+                <li key={entry.key}>
+                  <Link
+                    to={entry.to}
+                    aria-current={active ? 'page' : undefined}
+                    className={`flex min-h-16 flex-col items-center justify-center gap-0.5 px-1 text-[13px] font-bold ${active ? 'text-[#7b2ff7]' : 'text-slate-500'}`}
+                  >
+                    <Icon className="h-6 w-6" aria-hidden="true" />
+                    <span className="leading-tight">{entry.label}</span>
+                    {active && <span className="h-1 w-8 rounded-full bg-[#7b2ff7]" aria-hidden="true" />}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
+      )}
+    </div>
+  );
+}

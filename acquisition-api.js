@@ -106,10 +106,24 @@ export async function handleAcquisitionApi(req, res, url, deps) {
     const publicDemoMatch = url.pathname.match(/^\/api\/acquisition\/demos\/([0-9a-f-]{36})$/i);
     if (publicDemoMatch && req.method === 'GET') {
       await client.query("UPDATE public.acquisition_preview_projects SET demo_status='expired',updated_at=NOW() WHERE share_key=$1 AND demo_status='active' AND expires_at<=NOW()", [publicDemoMatch[1]]);
-      const result = await client.query(`SELECT p.segment_slug,p.template_slug,p.business_name,p.theme,p.content,p.revision,p.expires_at
+      const result = await client.query(`SELECT p.segment_slug,p.template_slug,p.business_name,p.theme,p.content,p.revision,p.expires_at,p.owner_user_id
         FROM public.acquisition_preview_projects p WHERE p.share_key=$1 AND p.demo_status='active' AND p.expires_at>NOW()`, [publicDemoMatch[1]]);
       if (!result.rows[0]) return json(res, 404, { error: 'Demonstração não encontrada ou expirada.', code: 'DEMO_EXPIRED' });
-      return json(res, 200, { preview: result.rows[0] });
+      // Métrica própria da loja (relatórios do cliente): visita à demo.
+      // Best-effort: nunca bloqueia a resposta da demonstração.
+      try {
+        const eventsTable = await client.query("SELECT to_regclass('public.site_events') AS reg");
+        if (eventsTable.rows[0]?.reg) {
+          await client.query(
+            `INSERT INTO public.site_events (site_key, user_id, event_type, metadata) VALUES ($1,$2,'visita',$3)`,
+            [publicDemoMatch[1], result.rows[0].owner_user_id || null, JSON.stringify({ source: 'demo' })],
+          );
+        }
+      } catch (eventError) {
+        console.error('[Site Events] Falha ao registrar visita da demo:', eventError.message || eventError);
+      }
+      const { owner_user_id: _ownerUserId, ...preview } = result.rows[0];
+      return json(res, 200, { preview });
     }
 
     if (url.pathname === '/api/acquisition/my-demo' && req.method === 'GET') {

@@ -3,7 +3,8 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard, Users, MessageSquare, CreditCard,
   Zap, Menu, ChevronRight, Bell, ExternalLink,
-  FileText, Briefcase, HelpCircle, UserCog, Database, BarChart3, ChevronDown, Settings, Workflow, Bot, KeyRound, ClipboardList
+  FileText, Briefcase, HelpCircle, UserCog, Database, BarChart3, ChevronDown, Settings, Workflow, Bot, KeyRound, ClipboardList,
+  ShoppingBag, Truck
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useAuth } from '../../context/AuthContext';
@@ -35,6 +36,15 @@ const essentialNavItems: NavItem[] = [
 ];
 
 const moreToolsNavItems: NavItem[] = [
+  { to: '/admin/loja/produtos', icon: ShoppingBag, label: 'Catálogo da Loja' },
+  { to: '/admin/loja/pedidos-fornecedor', icon: Truck, label: 'Pedidos de Fornecedor' },
+  { to: '/admin/loja/segmentos', icon: LayoutDashboard, label: 'Segmentos da Loja' },
+  { to: '/admin/loja/modelos', icon: FileText, label: 'Modelos da Loja' },
+  { to: '/admin/loja/addons', icon: Zap, label: 'Add-ons da Loja' },
+  { to: '/admin/loja/relatorios', icon: BarChart3, label: 'Relatórios da Loja' },
+  { to: '/admin/loja-virtual', icon: BarChart3, label: 'Loja Virtual (taxas e saques)' },
+  { to: '/admin/loja/modelos-premium', icon: BarChart3, label: 'Modelos Premium (licenças)' },
+  { to: '/admin/loja/dominios', icon: BarChart3, label: 'Domínios dos clientes' },
   { to: '/admin/catalogo', icon: FileText, label: 'Catálogo Comercial' },
   { to: '/admin/planos', icon: CreditCard, label: 'Planos Digitais' },
   { to: '/admin/modelos', icon: FileText, label: 'Modelos de Sites' },

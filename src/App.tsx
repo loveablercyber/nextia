@@ -2,7 +2,7 @@ import { BrowserRouter, Routes, Route, useLocation, Navigate, useParams } from '
 import { useEffect, Suspense, lazy } from 'react';
 import { captureAttribution } from './lib/leadAttribution';
 import Layout from './components/layout/Layout';
-import HomePage from './pages/HomePage';
+import StoreHomePage from './pages/store/StoreHomePage';
 import Seo from './components/seo/Seo';
 import { AppErrorBoundary } from './components/common/AppErrorBoundary';
 
@@ -137,6 +137,26 @@ const AdminAiPage = lazy(() => import('./pages/automation/AdminAiPage'));
 const AdminVisualAgentPage = lazy(() => import('./pages/automation/AdminVisualAgentPage'));
 const AdminWhatsAppPage = lazy(() => import('./pages/automation/AdminWhatsAppPage'));
 const VisualAgentWidget = lazy(() => import('./features/avatar/VisualAgentWidget'));
+const StoreItemPage = lazy(() => import('./pages/store/StoreItemPage'));
+const TemplatePreviewPage = lazy(() => import('./pages/store/TemplatePreviewPage'));
+const ProductOrderPage = lazy(() => import('./pages/store/ProductOrderPage'));
+const HelpPage = lazy(() => import('./pages/store/HelpPage'));
+const MyServicesPage = lazy(() => import('./pages/dashboard/MyServicesPage'));
+const MySitePage = lazy(() => import('./pages/dashboard/MySitePage'));
+const AdminStoreProductsPage = lazy(() => import('./pages/admin/AdminStoreProductsPage'));
+const AdminSupplierOrdersPage = lazy(() => import('./pages/admin/AdminSupplierOrdersPage'));
+const AdminStoreSegmentsPage = lazy(() => import('./pages/admin/AdminStoreSegmentsPage'));
+const AdminStoreAddonsPage = lazy(() => import('./pages/admin/AdminStoreAddonsPage'));
+const AdminStoreTemplatesPage = lazy(() => import('./pages/admin/AdminStoreTemplatesPage'));
+const AdminStoreReportsPage = lazy(() => import('./pages/admin/AdminStoreReportsPage'));
+const LojaVirtualHomePage = lazy(() => import('./pages/loja-virtual/LojaVirtualHomePage'));
+const StorefrontPage = lazy(() => import('./pages/loja-virtual/StorefrontPage'));
+const StoreProductPage = lazy(() => import('./pages/loja-virtual/StoreProductPage'));
+const CartCheckoutPage = lazy(() => import('./pages/loja-virtual/CartCheckoutPage'));
+const CustomerAreaPage = lazy(() => import('./pages/loja-virtual/CustomerAreaPage'));
+const OwnerPanelPage = lazy(() => import('./pages/loja-virtual/OwnerPanelPage'));
+const AdminLojaVirtualPage = lazy(() => import('./pages/admin/AdminLojaVirtualPage'));
+const AdminPremiumModelsPage = lazy(() => import('./pages/admin/AdminPremiumModelsPage'));
 const MarketingPopupWidget = lazy(() => import('./components/marketing/MarketingPopup'));
 
 // Support & Tickets Pages
@@ -202,6 +222,8 @@ const staticSeo: Record<string, { title: string; description: string }> = {
   '/termos': { title: 'Termos de Uso', description: 'Termos de uso dos serviços e canais digitais da Nextia.' },
   '/privacidade': { title: 'Política de Privacidade', description: 'Política de privacidade e tratamento de dados pessoais da Nextia.' },
   '/cookies': { title: 'Política de Cookies', description: 'Informações sobre o uso de cookies nos canais digitais da Nextia.' },
+  '/loja': { title: 'Loja Nextia — serviços prontos para o seu negócio', description: 'Site que agenda sozinho, Google Meu Negócio, logo, cartões, uniformes e suporte técnico. Ative em minutos, com teste grátis de 7 dias nos serviços digitais.' },
+  '/ajuda': { title: 'Ajuda', description: 'Fale com a Nia, acompanhe seu pedido e tire dúvidas sobre teste grátis, pagamento, entrega e troca.' },
 };
 
 function StaticRouteSeo() {
@@ -270,11 +292,22 @@ function PartnerContainer() {
 function AppRoutes() {
   const { pathname } = useLocation();
   const isPrivate = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/verificar-email', '/suporte/ticket'].some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
-  const hasLayout = !noLayoutPages.includes(pathname) && !pathname.startsWith('/painel') && !pathname.startsWith('/admin') && !pathname.startsWith('/demo') && !pathname.startsWith('/demonstracao') && !pathname.startsWith('/parceiro') && !pathname.startsWith('/tecnico') && !pathname.startsWith('/bio');
+  const isStorePage = pathname === '/' || pathname === '/loja' || pathname.startsWith('/loja/') || pathname === '/ajuda' || pathname === '/loja-virtual' || pathname.startsWith('/loja-virtual/');
+  const hasLayout = !isStorePage && !noLayoutPages.includes(pathname) && !pathname.startsWith('/painel') && !pathname.startsWith('/admin') && !pathname.startsWith('/demo') && !pathname.startsWith('/demonstracao') && !pathname.startsWith('/parceiro') && !pathname.startsWith('/tecnico') && !pathname.startsWith('/bio');
 
   const content = (
     <Routes>
-      <Route path="/" element={<HomePage />} />
+      <Route path="/" element={<StoreHomePage />} />
+      <Route path="/loja" element={<StoreHomePage />} />
+      <Route path="/loja/modelos/:slug" element={<TemplatePreviewPage />} />
+      <Route path="/loja/:slug/pedir" element={<ProductOrderPage />} />
+      <Route path="/loja/:slug" element={<StoreItemPage />} />
+      <Route path="/loja-virtual" element={<LojaVirtualHomePage />} />
+      <Route path="/loja-virtual/pedidos" element={<CustomerAreaPage />} />
+      <Route path="/loja-virtual/:storeSlug/produto/:productSlug" element={<StoreProductPage />} />
+      <Route path="/loja-virtual/:storeSlug/carrinho" element={<CartCheckoutPage />} />
+      <Route path="/loja-virtual/:storeSlug" element={<StorefrontPage />} />
+      <Route path="/ajuda" element={<HelpPage />} />
       <Route path="/sites-prontos" element={<Navigate to="/modelos" replace />} />
       <Route path="/modelos" element={<TemplatesPage />} />
       <Route path="/sites" element={<ServicePage />} />
@@ -345,6 +378,18 @@ function AppRoutes() {
       <Route path="/tecnico/os/:ticketId" element={<ProtectedRoute requireRole="technician"><TechnicianServiceOrderPage /></ProtectedRoute>} />
 
       {/* Dashboard Subroutes */}
+      <Route
+        path="/painel/meus-servicos"
+        element={<DashboardContainer title="Meus Serviços"><MyServicesPage /></DashboardContainer>}
+      />
+      <Route
+        path="/painel/meu-site"
+        element={<DashboardContainer title="Meu site"><MySitePage /></DashboardContainer>}
+      />
+      <Route
+        path="/painel/minha-loja"
+        element={<DashboardContainer title="Minha loja"><OwnerPanelPage /></DashboardContainer>}
+      />
       <Route
         path="/painel/servicos"
         element={<DashboardContainer title="Serviços contratados"><ServicesPage /></DashboardContainer>}
@@ -575,6 +620,42 @@ function AppRoutes() {
       <Route path="/admin/customer-success" element={<AdminContainer title="Recorrência e Customer Success"><AdminCustomerSuccessPage /></AdminContainer>} />
       <Route path="/admin/conteudos" element={<AdminContainer title="Conteúdo e SEO"><AdminContentPage /></AdminContainer>} />
       <Route path="/admin/aquisicao" element={<AdminContainer title="Aquisição e campanhas"><AdminAcquisitionPage /></AdminContainer>} />
+      <Route
+        path="/admin/loja/produtos"
+        element={<AdminContainer title="Loja — Produtos parceiros"><AdminStoreProductsPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/pedidos-fornecedor"
+        element={<AdminContainer title="Loja — Pedidos ao fornecedor"><AdminSupplierOrdersPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/segmentos"
+        element={<AdminContainer title="Loja — Segmentos"><AdminStoreSegmentsPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/addons"
+        element={<AdminContainer title="Loja — Add-ons"><AdminStoreAddonsPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/modelos"
+        element={<AdminContainer title="Loja — Modelos"><AdminStoreTemplatesPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/relatorios"
+        element={<AdminContainer title="Loja — Relatórios"><AdminStoreReportsPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja-virtual"
+        element={<AdminContainer title="Loja Virtual — Taxas, saques e relatórios"><AdminLojaVirtualPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/modelos-premium"
+        element={<AdminContainer title="Loja — Modelos Premium"><AdminPremiumModelsPage /></AdminContainer>}
+      />
+      <Route
+        path="/admin/loja/dominios"
+        element={<AdminContainer title="Loja — Domínios"><AdminDomainsPage /></AdminContainer>}
+      />
       <Route
         path="/admin/catalogo"
         element={

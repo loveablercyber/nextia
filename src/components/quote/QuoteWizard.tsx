@@ -38,10 +38,17 @@ export default function QuoteWizard() {
   const selectedService = searchParams.get('servico');
   const selectedAddon = searchParams.get('addon');
   const embeddedInClientPanel = location.pathname.startsWith('/painel/');
+  // Briefing de serviço único (logo/Google) preenchido na loja: acompanha o pedido.
+  let oneOffBriefing = '';
+  try {
+    oneOffBriefing = window.sessionStorage.getItem('nextia.oneoff.briefing') || '';
+  } catch {
+    oneOffBriefing = '';
+  }
   const prefill: Partial<QuoteFormData> = {
     ...(selectedService ? {
       projectType: serviceProjectTypes[selectedService] || 'personalizado',
-      notes: `Interesse no serviço: ${selectedService}${selectedAddon ? ` · recurso adicional: ${selectedAddon}` : ''}`,
+      notes: `Interesse no serviço: ${selectedService}${selectedAddon ? ` · recurso adicional: ${selectedAddon}` : ''}${oneOffBriefing ? ` · ${oneOffBriefing}` : ''}`,
     } : {}),
     ...(selectedPlan && planPrefills[selectedPlan] ? planPrefills[selectedPlan] : {}),
     ...(user ? { name: user.name || '', email: user.email || '', whatsapp: user.phone || '', company: user.company || '' } : {}),
