@@ -95,6 +95,14 @@ check('efeito: agenda ligada pelo add-on', rows[0]?.enabled === true && rows[0]?
 rows = await q(`SELECT status, configuration->>'label' AS label FROM public.site_addons WHERE site_id=$1 AND addon_code='addon-agendamento'`, [site.id]);
 check('efeito registrado em site_addons', rows[0]?.status === 'active' && rows[0]?.label?.includes('Agenda online ligada'));
 
+// Contrato aceita o plano 'salao' (CHECK corrigido na 0057).
+const contract = (await q(
+  `INSERT INTO public.commercial_plan_contracts(user_id, plan_id, plan_name, monthly_amount_cents, activation_amount_cents, status)
+   VALUES ($1,'salao','Site de Salão',4900,19700,'active') RETURNING id`,
+  [user.id],
+))[0];
+check('contrato aceita plano salao', Boolean(contract.id));
+
 await q(`UPDATE public.site_modules SET enabled=FALSE, source='addon', updated_at=NOW() WHERE site_id=$1 AND module_code='booking'`, [site.id]);
 await q(`UPDATE public.site_addons SET status='suspended', updated_at=NOW() WHERE site_id=$1 AND addon_code='addon-agendamento'`, [site.id]);
 rows = await q(`SELECT enabled FROM public.site_modules WHERE site_id=$1 AND module_code='booking'`, [site.id]);

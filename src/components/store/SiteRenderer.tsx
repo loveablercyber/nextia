@@ -413,11 +413,22 @@ export default function SiteRenderer({ template, segment, content, compact = fal
 
   function renderHero() {
     if (template.heroStyle === 'foto') {
+      if (compact) {
+        return (
+          <div className="relative">
+            <img src={cover} alt="" className="h-40 w-full object-cover" />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent" aria-hidden="true" />
+            <div className={`absolute inset-x-0 bottom-0 text-white ${pad}`}>{heroContent()}</div>
+          </div>
+        );
+      }
+      // Conteúdo em fluxo (não absoluto): em telas estreitas o título e os
+      // botões crescem sem vazar por cima da foto nem serem cortados.
       return (
-        <div className="relative">
-          <img src={cover} alt="" className={`w-full object-cover ${compact ? 'h-40' : 'h-72 sm:h-96'}`} />
+        <div className="relative flex min-h-[26rem] items-end sm:min-h-96">
+          <img src={cover} alt="" className="absolute inset-0 h-full w-full object-cover" />
           <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent" aria-hidden="true" />
-          <div className={`absolute inset-x-0 bottom-0 text-white ${pad}`}>{heroContent()}</div>
+          <div className={`relative w-full pt-28 text-white ${pad}`}>{heroContent()}</div>
         </div>
       );
     }

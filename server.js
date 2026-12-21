@@ -3820,6 +3820,19 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
       [templateId]
     );
     template = tRes.rows[0];
+    if (!template) {
+      // Modelo da loja (site_templates): é o modelo visual escolhido na
+      // vitrine/demonstração. Não tem preço próprio — quem precifica é o
+      // plano; o slug fica registrado no pedido/ativação.
+      const storeTemplateRes = await client.query(
+        `SELECT slug, name, segment_slug FROM public.site_templates WHERE slug = $1 AND active = TRUE`,
+        [templateId]
+      ).catch(() => ({ rows: [] }));
+      const storeTemplate = storeTemplateRes.rows[0];
+      if (storeTemplate) {
+        template = { id: storeTemplate.slug, slug: storeTemplate.slug, name: storeTemplate.name, service_slug: service.slug, price_cents: 0, activation_fee_cents: 0, storeTemplate: true, segmentSlug: storeTemplate.segment_slug };
+      }
+    }
     if (!template) throw httpError(400, 'Modelo inexistente ou indisponível.', 'TEMPLATE_NOT_FOUND');
     if (!['lojas-virtuais', 'sites-prontos', 'sites', 'landing-pages'].includes(service.slug)) {
       throw httpError(400, 'Este serviço não aceita modelo visual.', 'INCOMPATIBLE_TEMPLATE');
@@ -3832,7 +3845,7 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
   const oneTimeItems = [];
   const monthlyItems = [];
 
-  const useTemplatePricing = Boolean(template && (!plan || plan.id === 'pro'));
+  const useTemplatePricing = Boolean(template && !template.storeTemplate && (!plan || plan.id === 'pro'));
   const baseActivation = useTemplatePricing
     ? template.activation_fee_cents
     : plan

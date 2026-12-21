@@ -2606,4 +2606,10 @@ check('add-ons: efeito real no site (módulos ligados, solicitação registrada,
   assert.ok(panelSrc.includes('addon.effect.label'), 'painel mostra o efeito do add-on');
 });
 
+check('checkout aceita o modelo da loja (site_templates) sem preço próprio', () => {
+  assert.ok(serverSrc.includes('Modelo da loja (site_templates)'), 'preview resolve modelo da loja');
+  assert.ok(serverSrc.includes('storeTemplate: true'), 'modelo da loja marcado');
+  assert.ok(serverSrc.includes('!template.storeTemplate'), 'preço continua sendo o do plano');
+});
+
 console.log(`\n${passed} testes passaram.`);
