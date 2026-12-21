@@ -1867,7 +1867,13 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
     return emptyResult({ quantity: quantity || 0, areaM2, summary, unavailable: matrixUnavailable });
   }
 
-  for (const { option } of appliedOptions) {
+  for (const { group, option } of appliedOptions) {
+    // Na matriz, opções de dimensão/quantidade não têm delta: o custo é o
+    // da combinação exata. Deltas legados gravados nessas opções (seed
+    // antigo) são ignorados — senão o Margin Guard inflaria o preço acima
+    // do preço público da combinação (defeito achado no staging 21/12/2026).
+    if (pricingMode === 'matrix'
+      && (matrixDimKeys.includes(storeV2GroupKey(group)) || storeV2GroupType(group) === 'quantity_select')) continue;
     const delta = storeV2OptionDelta(option);
     if (storeV2OptionScope(option) === 'total') totalDeltasCents += delta;
     else unitDeltasCents += delta;

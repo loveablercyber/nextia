@@ -77,6 +77,14 @@ check('todo grupo de arte tem opção padrão', rows[0].groups_total === rows[0]
 rows = await q(`SELECT column_name FROM information_schema.columns WHERE table_name = 'supplier_orders' AND column_name = 'art_briefing'`);
 check('coluna art_briefing existe', rows.length === 1);
 
+rows = await q(`
+  SELECT COUNT(*)::int AS n FROM public.partner_product_options o
+  JOIN public.partner_product_option_groups g ON g.id = o.group_id
+  JOIN public.partner_products p ON p.id = g.product_id
+  WHERE p.pricing_mode = 'matrix' AND o.cost_delta_cents <> 0
+    AND (g.input_type = 'quantity_select' OR g.group_key = ANY (string_to_array(COALESCE(p.matrix_group_key, ''), '+')))`);
+check('deltas legados de dimensão/quantidade zerados na matriz', rows[0].n === 0, JSON.stringify(rows[0]));
+
 // Edição do Admin (rótulo próprio) + reaplicação da cadeia: preservada.
 await db.exec(`
   UPDATE public.partner_product_options SET label = 'Minha arte (editado no Admin)'

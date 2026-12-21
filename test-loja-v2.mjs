@@ -575,6 +575,25 @@ check('matriz: combinação indisponível não tem total nem linhas de preço', 
   assert.equal(mini100.saleCents, 0);
 });
 
+check('matriz: delta legado em opção de quantidade/dimensão é ignorado (staging 21/12)', () => {
+  // O seed antigo gravou deltas nas opções de quantidade dos cartões
+  // (q500: 2600). Na matriz eles não podem inflar custo nem o Margin Guard:
+  // 250g frente + 500 un. continua R$ 89,90, não R$ 91,25.
+  const legacyGroups = cartoesGroups.map((group) => ({
+    ...group,
+    options: group.options.map((option) => (
+      group.key === 'quantidade' && option.key === 'q500' ? { ...option, costDeltaCents: 2600 }
+        : group.key === 'papel' && option.key === 'couche-250-4x0' ? { ...option, costDeltaCents: 900 }
+          : option
+    )),
+  }));
+  const quote = computeStoreQuote(cartoesProduct, legacyGroups, { papel: 'couche-250-4x0', quantidade: 'q500', arte: 'upload' }, {});
+  assert.equal(quote.ok, true, quote.errors.join('; '));
+  assert.equal(quote.costCents, 4700);
+  assert.equal(quote.saleCents, 8990);
+  assert.equal(breakdownSum(quote), 8990);
+});
+
 check('matriz com arte criada: total = combinação + aditivo exibido na opção', () => {
   const prices = buildMatrixSalePrices(flyerGroups, 71, {
     pricingMode: 'matrix', costMatrix: flyerProduct.costMatrix, matrixGroupKey: 'tamanho', saleRounding: '90', minMarginPercent: 25,

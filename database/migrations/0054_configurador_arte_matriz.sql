@@ -56,6 +56,23 @@ FROM public.partner_product_option_groups g
 WHERE g.input_type = 'art'
 ON CONFLICT (group_id, option_key) DO NOTHING;
 
+-- ===== Matriz: deltas legados de dimensão/quantidade zerados =====
+-- O seed antigo (0037) gravou deltas de custo nas opções de quantidade dos
+-- cartões; na matriz o custo é o da combinação exata e delta nessas opções
+-- não tem significado (o motor também os ignora). Zera para o Admin não
+-- mostrar valores que não valem.
+UPDATE public.partner_product_options o
+SET cost_delta_cents = 0, updated_at = NOW()
+FROM public.partner_product_option_groups g
+JOIN public.partner_products p ON p.id = g.product_id
+WHERE o.group_id = g.id
+  AND p.pricing_mode = 'matrix'
+  AND o.cost_delta_cents <> 0
+  AND (
+    g.input_type = 'quantity_select'
+    OR g.group_key = ANY (string_to_array(COALESCE(p.matrix_group_key, ''), '+'))
+  );
+
 -- ===== Padrão do grupo de arte: upload quando nenhum padrão existe =====
 UPDATE public.partner_product_options o
 SET is_default = TRUE, updated_at = NOW()
