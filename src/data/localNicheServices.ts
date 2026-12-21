@@ -1309,7 +1309,7 @@ export const LOCAL_NICHE_SERVICES: Record<string, LocalNicheServiceData> = {
       ctaPrimaryText: 'Quero minha prévia gratuita',
       ctaPrimaryLink: '/crie-seu-site',
       ctaSecondaryText: 'Ver a demonstração do salão',
-      whatsappMessage: 'Olá! Tenho um salão em Bauru e quero a prévia gratuita do site com agendamento online de R$ 49/mês + R$ 197 de ativação.',
+      whatsappMessage: 'Olá, Nextia! Tenho um salão em Bauru e quero a prévia gratuita do site com agendamento online de R$ 49/mês + R$ 197 de ativação.',
       highlights: ['Agendamento Online com Sinal via Pix', 'R$ 49/mês + R$ 197 de Ativação', 'Prévia Gratuita em 24h', 'Lembrete Automático no WhatsApp']
     },
     problems: {

@@ -1108,7 +1108,7 @@ export const SEGMENTS: Record<string, SegmentData> = {
       'Nextia 360 para Salões',
       'Outro / Quero conversar',
     ],
-    whatsappMessage: 'Olá! Tenho um salão/estética e quero saber mais sobre o site com agendamento online de R$ 49/mês + R$ 197 de ativação. Pode me mandar a prévia gratuita?',
+    whatsappMessage: 'Olá, Nextia! Tenho um salão/estética e quero saber mais sobre o site com agendamento online de R$ 49/mês + R$ 197 de ativação. Pode me mandar a prévia gratuita?',
     relatedSegments: ['clinicas', 'lojas', 'contabilidade'],
     proof: {
       title: 'Case real de beleza: CarolSol',

@@ -30,13 +30,13 @@ describe('Etapa 10 business rules', () => {
     expect(mapProviderSubscriptionStatus('unknown')).toBeNull();
   });
 
-  it('calculates MRR only from active monthly BRL subscriptions', () => {
+  it('calculates MRR from active BRL subscriptions (annual divided by 12)', () => {
     expect(calculateMrrCents([
       { status: 'active', billing_cycle: 'monthly', currency: 'BRL', monthly_amount_cents: 9900 },
       { status: 'past_due', billing_cycle: 'monthly', currency: 'BRL', monthly_amount_cents: 9900 },
       { status: 'active', billing_cycle: 'annual', currency: 'BRL', monthly_amount_cents: 9900 },
       { status: 'active', billing_cycle: 'monthly', currency: 'USD', monthly_amount_cents: 9900 },
-    ])).toBe(9900);
+     ])).toBe(10725); // MRR inclui anual/12 (9900 + 9900/12 = 10725)
   });
 
   it('derives customer state from real commercial facts', () => {

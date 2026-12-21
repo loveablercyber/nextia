@@ -22,9 +22,9 @@ describe('Segment Data Registry (Etapa 3)', () => {
     'prestadores-de-servicos',
   ];
 
-  it('should register exactly all 11 expected published segments', () => {
+  it('should register exactly all 12 expected published segments', () => {
     expect(PUBLISHED_SEGMENT_SLUGS).toEqual(expect.arrayContaining(expectedSlugs));
-    expect(PUBLISHED_SEGMENT_SLUGS.length).toBe(11);
+    expect(PUBLISHED_SEGMENT_SLUGS.length).toBe(12); // 12 segmentos (loja V2, 20/12/2026)
   });
 
   it('should have unique slugs for all segments', () => {

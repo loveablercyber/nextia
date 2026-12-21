@@ -27,9 +27,9 @@ describe('Local Niche Service Data Registry (Etapa 4)', () => {
     'lead_demand',
   ];
 
-  it('should register exactly all 7 expected published pages in the first batch', () => {
+  it('should register exactly all 8 expected published pages', () => {
     expect(PUBLISHED_LOCAL_NICHE_SLUGS).toEqual(expect.arrayContaining(expectedFirstBatch));
-    expect(PUBLISHED_LOCAL_NICHE_SLUGS.length).toBe(7);
+    expect(PUBLISHED_LOCAL_NICHE_SLUGS.length).toBe(8); // + página Bauru salões (19/12/2026)
   });
 
   it('should have unique composite slugs for all entries', () => {
@@ -120,7 +120,7 @@ describe('Local Niche Service Data Registry (Etapa 4)', () => {
 
   it('should return all published entries via getAllPublishedLocalNicheServices', () => {
     const all = getAllPublishedLocalNicheServices();
-    expect(all.length).toBe(7);
+    expect(all.length).toBe(8);
     for (const entry of all) {
       expect(entry.status).toBe('published');
     }
