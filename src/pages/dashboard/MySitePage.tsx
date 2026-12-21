@@ -848,7 +848,7 @@ export default function MySitePage() {
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-3">
             <Link
-              to="/crie-seu-site"
+              to="/loja/testar"
               className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#1677FF] px-5 font-bold text-white hover:bg-blue-600"
             >
               <Sparkles className="h-5 w-5" /> Criar site grátis

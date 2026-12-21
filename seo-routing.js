@@ -1,4 +1,4 @@
-const PRIVATE_PREFIXES = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/verificar-email', '/suporte/ticket', '/demo', '/demonstracao'];
+const PRIVATE_PREFIXES = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/verificar-email', '/suporte/ticket', '/demo', '/demonstracao', '/loja/testar'];
 
 export function normalizeSeoPath(value) {
   const raw = String(value || '/').split('?')[0].split('#')[0] || '/';

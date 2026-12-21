@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Check, ChevronDown, Minus, Zap } from 'lucide-react';
 import { formatBRL, type PlansDetail, type StoreTemplate } from '../../data/storeCatalog';
-import { beginTemplateDemo, saveChosenTemplate, usePlansDetail } from '../../hooks/useStoreProducts';
+import { beginTemplateDemo, saveChosenTemplate, storeDemoHref, usePlansDetail } from '../../hooks/useStoreProducts';
 
 interface PlanComparisonProps {
   /** Comparativo vindo de fora; quando ausente, busca em /api/store/plans-detail. */
@@ -37,16 +37,21 @@ export default function PlanComparison({ detail: detailProp, selectedAddonCodes 
       navigate(beginTemplateDemo(chosenTemplate, selectedAddonCodes));
       return;
     }
-    navigate('/crie-seu-site');
+    navigate(storeDemoHref({ segmentSlug, addonCodes: selectedAddonCodes }));
   }
 
   function handleContract(planId: string) {
     if (chosenTemplate) saveChosenTemplate(chosenTemplate, selectedAddonCodes);
     if (planId === 'salao') {
-      // A oferta de salões (R$ 49 + R$ 197) não é um plano do checkout: ela é
-      // contratada pelo funil de demonstração, que já carrega segmento,
-      // modelo e add-ons pré-marcados via sessionStorage.
-      navigate('/crie-seu-site');
+      // Oferta de salões (R$ 49 + R$ 197): contratação pelo fluxo interno da
+      // loja (demonstração com o modelo escolhido → checkout interno).
+      navigate(storeDemoHref({
+        segmentSlug,
+        templateSlug: chosenTemplate?.slug,
+        planId: 'salao',
+        addonCodes: selectedAddonCodes,
+        mode: 'contratar',
+      }));
       return;
     }
     navigate(checkoutHref(planId, selectedAddonCodes, chosenTemplate));

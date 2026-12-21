@@ -10,7 +10,7 @@ const SHORTCUTS = [
     icon: Rocket,
     title: 'Montar minha demonstração grátis',
     text: 'Veja seu site funcionando com o nome do seu negócio, sem pagar nada.',
-    to: '/crie-seu-site',
+    to: '/loja/testar',
     external: false,
   },
   {

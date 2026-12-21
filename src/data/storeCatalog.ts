@@ -152,8 +152,8 @@ export const digitalServices: StoreItem[] = [
       'Serviços e preços sempre visíveis para a cliente',
       'Opção de sinal via Pix para reduzir faltas',
     ],
-    activateHref: '/crie-seu-site',
-    trialHref: '/crie-seu-site',
+    activateHref: '/loja/testar?modo=contratar&servico=salao-agendamento&segmento=saloes&plano=salao',
+    trialHref: '/loja/testar?servico=salao-agendamento&segmento=saloes&plano=salao',
     detailsHref: '/solucoes/saloes',
     showCarolSolCase: true,
     recurring: true,
@@ -204,8 +204,8 @@ export const digitalServices: StoreItem[] = [
       'Formulário de contato e botão de WhatsApp',
       'Teste grátis por 7 dias antes de contratar',
     ],
-    activateHref: '/crie-seu-site',
-    trialHref: '/crie-seu-site',
+    activateHref: '/loja/testar?modo=contratar&servico=site-start&plano=start',
+    trialHref: '/loja/testar?servico=site-start&plano=start',
     detailsHref: '/planos',
     recurring: true,
     sortOrder: 3,
@@ -230,8 +230,8 @@ export const digitalServices: StoreItem[] = [
       'Domínio gratuito no 1º ano',
       'Teste grátis por 7 dias antes de contratar',
     ],
-    activateHref: '/crie-seu-site',
-    trialHref: '/crie-seu-site',
+    activateHref: '/loja/testar?modo=contratar&servico=site-pro&plano=pro',
+    trialHref: '/loja/testar?servico=site-pro&plano=pro',
     detailsHref: '/planos',
     recurring: true,
     sortOrder: 4,
@@ -256,8 +256,8 @@ export const digitalServices: StoreItem[] = [
       'Automação básica de leads',
       'Teste grátis por 7 dias antes de contratar',
     ],
-    activateHref: '/crie-seu-site',
-    trialHref: '/crie-seu-site',
+    activateHref: '/loja/testar?modo=contratar&servico=site-business&plano=business',
+    trialHref: '/loja/testar?servico=site-business&plano=business',
     detailsHref: '/planos',
     recurring: true,
     sortOrder: 5,
@@ -945,7 +945,7 @@ export const FALLBACK_ADDONS: StoreAddon[] = [
 // --- Comparativo de planos (fallback local) --------------------------------
 // Preços: oferta salões (segments.ts) + src/data/plans.ts. Matriz coerente
 // com planComparison de plans.ts; a coluna 'salao' é a oferta do nicho
-// (site com agendamento), contratada pelo funil /crie-seu-site.
+// (site com agendamento), contratada pelo fluxo interno da loja (/loja/testar).
 
 const fv = (included: boolean, note?: string): PlansDetailFeatureValue => ({ included, note });
 

@@ -1048,6 +1048,11 @@
       "from": "/cidade/bauru/imobiliarias/criacao-de-sites",
       "to": "/bauru/imobiliarias/criacao-de-sites",
       "status": 301
+    },
+    {
+      "from": "/cases/carolsol",
+      "to": "/portfolio/carolsol",
+      "status": 301
     }
   ]
 }

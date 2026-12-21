@@ -3,6 +3,8 @@ import { Link, useLocation } from 'react-router-dom';
 import { CircleHelp, Crown, Home, LayoutGrid, UserRound, Zap } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { getWhatsAppLink } from '../../utils/whatsapp';
+import { readStoredSegmentSlug } from '../../data/storeCatalog';
+import { storeDemoHref } from '../../hooks/useStoreProducts';
 
 export type StoreNavKey = 'inicio' | 'servicos' | 'loja' | 'ajuda' | 'perfil';
 
@@ -60,7 +62,7 @@ export default function StoreShell({ children, activeNav, hideBottomNav = false,
           </nav>
           <div className="flex items-center gap-2">
             <Link
-              to="/crie-seu-site"
+              to={storeDemoHref({ segmentSlug: readStoredSegmentSlug() })}
               className="hidden min-h-11 items-center rounded-full bg-white px-4 text-base font-black text-[#6d28d9] transition hover:bg-violet-50 sm:inline-flex"
             >
               Teste grátis 7 dias

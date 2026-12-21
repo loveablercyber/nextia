@@ -3058,7 +3058,7 @@ function serializeOwnServiceOrder(row, { admin = false } = {}) {
     delivery: row.delivery || null,
     adjustmentsUsed: Number(row.adjustments_used || 0),
     adjustmentsIncluded: Number(row.adjustments_included ?? 2),
-    adjustmentNotes: Array.isArray(row.adjustment_notes) ? row.adjustment_notes : [],
+    adjustmentNotes: Array.isArray(row.adjustment_notes) ? row.adjustment_notes.map((e) => ({ note: e?.note || e?.comment || '', comment: e?.comment || e?.note || '', at: e?.at || null })) : [],
     rating: row.rating === null || row.rating === undefined ? null : Number(row.rating),
     ratingComment: row.rating_comment || null,
     timeline: ownServiceTimeline(row),
@@ -3089,7 +3089,7 @@ function serializeOwnServiceCycle(row) {
     preview: row.preview || null,
     delivery: row.delivery || null,
     adjustmentsUsed: Number(row.adjustments_used || 0),
-    adjustmentNotes: Array.isArray(row.adjustment_notes) ? row.adjustment_notes : [],
+    adjustmentNotes: Array.isArray(row.adjustment_notes) ? row.adjustment_notes.map((e) => ({ note: e?.note || e?.comment || '', comment: e?.comment || e?.note || '', at: e?.at || null })) : [],
     paymentStatus: row.payment_status,
     deliveredAt: row.delivered_at || null,
     createdAt: row.created_at,
@@ -3703,12 +3703,35 @@ async function calculateCommercialSelection(client, { serviceSlug, planId, templ
 
   let plan = null;
   if (planId) {
-    const pRes = await client.query(
-      `SELECT id, name, monthly_amount_cents AS monthly, activation_amount_cents AS activation, annual_monthly_amount_cents FROM public.commercial_plans WHERE id = $1 AND active = TRUE`,
-      [String(planId).toLowerCase()]
-    );
-    plan = pRes.rows[0];
-    if (!plan) throw httpError(400, 'Plano inexistente ou indisponível.', 'PLAN_NOT_FOUND');
+    const normalizedPlanId = String(planId).toLowerCase();
+    if (normalizedPlanId === 'salao') {
+      // Oferta do nicho salões (R$ 49/mês + R$ 197): não é plano do catálogo
+      // comercial; é resolvida da oferta do segmento para a demonstração
+      // interna da loja ativar no checkout existente.
+      if (service.slug !== 'sites-prontos') throw httpError(400, 'Plano inexistente ou indisponível.', 'PLAN_NOT_FOUND');
+      const salaoRes = await client.query(
+        `SELECT id, name, monthly_amount_cents AS monthly, activation_amount_cents AS activation, annual_monthly_amount_cents FROM public.commercial_plans WHERE id = 'salao' AND active = TRUE`,
+      );
+      if (salaoRes.rows[0]) {
+        plan = salaoRes.rows[0];
+      } else {
+        const offer = (await client.query("SELECT offer_monthly_cents, offer_activation_cents FROM public.store_segments WHERE slug='saloes' LIMIT 1").catch(() => ({ rows: [] }))).rows[0];
+        plan = {
+          id: 'salao',
+          name: 'Site de Salão',
+          monthly: Number(offer?.offer_monthly_cents) || 4900,
+          activation: Number(offer?.offer_activation_cents) || 19700,
+          annual_monthly_amount_cents: null,
+        };
+      }
+    } else {
+      const pRes = await client.query(
+        `SELECT id, name, monthly_amount_cents AS monthly, activation_amount_cents AS activation, annual_monthly_amount_cents FROM public.commercial_plans WHERE id = $1 AND active = TRUE`,
+        [normalizedPlanId]
+      );
+      plan = pRes.rows[0];
+      if (!plan) throw httpError(400, 'Plano inexistente ou indisponível.', 'PLAN_NOT_FOUND');
+    }
   }
 
   let template = null;
@@ -5782,6 +5805,7 @@ async function handleCatalogApi(req, res, url) {
                 margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key,
                 source, segment, install_fee_cents, install_fee_percent, cost_usd_cents, usd_brl_rate
          FROM public.partner_products WHERE active = TRUE
+           AND NOT EXISTS (SELECT 1 FROM public.suppliers s WHERE lower(s.name) = lower(partner_products.supplier) AND s.active = FALSE)
          ORDER BY sort_order, name`,
       );
       const groupsByProduct = await loadStoreOptionGroups(client, result.rows.map((row) => row.id));
@@ -5806,7 +5830,8 @@ async function handleCatalogApi(req, res, url) {
                 delivery_days, production_days, kind, recurring, badge, sort_order, pricing_mode,
                 margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key,
                 source, segment, install_fee_cents, install_fee_percent, cost_usd_cents, usd_brl_rate
-         FROM public.partner_products WHERE slug = $1 AND active = TRUE`,
+         FROM public.partner_products WHERE slug = $1 AND active = TRUE
+           AND NOT EXISTS (SELECT 1 FROM public.suppliers s WHERE lower(s.name) = lower(partner_products.supplier) AND s.active = FALSE)`,
         [slug],
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Produto não encontrado.' });
@@ -5829,7 +5854,9 @@ async function handleCatalogApi(req, res, url) {
       const productSlug = String(body.productSlug || '').trim().toLowerCase();
       if (!productSlug) return json(res, 400, { error: 'Informe o produto desejado.' });
       const productResult = await client.query(
-        'SELECT * FROM public.partner_products WHERE slug = $1 AND active = TRUE',
+        `SELECT * FROM public.partner_products WHERE slug = $1 AND active = TRUE
+           AND NOT EXISTS (SELECT 1 FROM public.suppliers s WHERE lower(s.name) = lower(partner_products.supplier) AND s.active = FALSE)`,
+
         [productSlug],
       );
       const product = productResult.rows[0];
@@ -5899,7 +5926,9 @@ async function handleCatalogApi(req, res, url) {
       if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
 
       const productResult = await client.query(
-        'SELECT * FROM public.partner_products WHERE slug = $1 AND active = TRUE',
+        `SELECT * FROM public.partner_products WHERE slug = $1 AND active = TRUE
+           AND NOT EXISTS (SELECT 1 FROM public.suppliers s WHERE lower(s.name) = lower(partner_products.supplier) AND s.active = FALSE)`,
+
         [productSlug],
       );
       const product = productResult.rows[0];
@@ -6479,7 +6508,7 @@ async function handleCatalogApi(req, res, url) {
             await client.query('ROLLBACK');
             return json(res, 409, { error: `Você já usou os ${adjustmentsIncluded} ajustes incluídos neste ciclo. Fale com a Nextia para ajustes adicionais.` });
           }
-          const comment = String(body.comment || '').trim().slice(0, 2000);
+          const comment = String(body.comment || body.note || '').trim().slice(0, 2000);
           if (!comment) {
             await client.query('ROLLBACK');
             return json(res, 400, { error: 'Conte o que você quer ajustar.' });
@@ -6518,7 +6547,7 @@ async function handleCatalogApi(req, res, url) {
           await client.query('ROLLBACK');
           return json(res, 409, { error: `Você já usou os ${adjustmentsIncluded} ajustes incluídos. Fale com a Nextia para ajustes adicionais.` });
         }
-        const comment = String(body.comment || '').trim().slice(0, 2000);
+        const comment = String(body.comment || body.note || '').trim().slice(0, 2000);
         if (!comment) {
           await client.query('ROLLBACK');
           return json(res, 400, { error: 'Conte o que você quer ajustar.' });
@@ -6591,9 +6620,16 @@ async function handleCatalogApi(req, res, url) {
         `SELECT id, name, monthly_amount_cents, activation_amount_cents
          FROM public.commercial_plans WHERE active = TRUE ORDER BY sort_order, name`,
       );
+      const salaoRow = plansResult.rows.find((plan) => plan.id === 'salao');
       const columns = [
-        { id: 'salao', name: 'Site de Salão', monthlyCents: 4900, activationCents: 19700, badge: 'Oferta do segmento' },
-        ...plansResult.rows.map((plan) => ({
+        {
+          id: 'salao',
+          name: salaoRow?.name || 'Site de Salão',
+          monthlyCents: Number(salaoRow?.monthly_amount_cents) || 4900,
+          activationCents: Number(salaoRow?.activation_amount_cents) || 19700,
+          badge: 'Oferta do segmento',
+        },
+        ...plansResult.rows.filter((plan) => plan.id !== 'salao').map((plan) => ({
           id: plan.id,
           name: plan.name,
           monthlyCents: Number(plan.monthly_amount_cents),

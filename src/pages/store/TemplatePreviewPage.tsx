@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Loader2, Zap } from 'lucide-react';
 import SiteRenderer from '../../components/store/SiteRenderer';
 import { findFallbackSegment, type StoreTemplate } from '../../data/storeCatalog';
-import { beginTemplateDemo, fetchTemplate, fetchTemplates, saveChosenTemplate } from '../../hooks/useStoreProducts';
+import { beginTemplateDemo, fetchTemplate, fetchTemplates, saveChosenTemplate, storeDemoHref } from '../../hooks/useStoreProducts';
 
 // Rota a registrar na integração (App.tsx é de outra frente):
 //   <Route path="/loja/modelos/:slug" element={<TemplatePreviewPage />} />
@@ -65,9 +65,10 @@ export default function TemplatePreviewPage() {
   function handleContract() {
     if (!template) return;
     saveChosenTemplate(template);
-    if (template.segmentSlug === 'saloes') {
-      // Oferta de salões: contratação pelo funil de demonstração (sem plano salão no checkout).
-      navigate('/crie-seu-site');
+    if (['saloes', 'barbearia', 'unhas-design'].includes(template.segmentSlug)) {
+      // Oferta de salões: contratação pelo fluxo interno da loja
+      // (demonstração com este modelo → checkout interno).
+      navigate(storeDemoHref({ segmentSlug: template.segmentSlug, templateSlug: template.slug, planId: 'salao', mode: 'contratar' }));
       return;
     }
     navigate(`/checkout?service=sites-prontos&plan=pro&template=${encodeURIComponent(template.slug)}`);

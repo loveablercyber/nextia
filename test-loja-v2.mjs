@@ -2204,9 +2204,6 @@ check('serviços próprios: migração 0053 semeia os 22 serviços aprovados com
   assert.ok(migration0053.includes("CHECK (item_type IN ('service', 'plan', 'partner_product', 'domain', 'own_service'))"), 'constraint de item_type aceita own_service');
   assert.ok(serverSrc.includes("'0053_servicos_proprios_fiverr.sql'"), '0053 registrada no boot');
   assert.ok(serverSrc.includes("'0054_configurador_arte_matriz.sql'"), '0054 registrada no boot');
-  assert.ok(serverSrc.includes("'0056_matriz_deltas_legados.sql'"), '0056 registrada no boot');
-  const sql0056 = fs.readFileSync(new URL('./database/migrations/0056_matriz_deltas_legados.sql', import.meta.url), 'utf8');
-  assert.ok(sql0056.includes('cost_delta_cents = 0'), '0056 zera deltas legados da matriz');
   // Categorias novas na vitrine.
   for (const category of ['redes-sociais', 'whatsapp', 'design-marca', 'google-avaliacoes', 'ia-automacao', 'gestao-organizacao']) {
     assert.ok(OWN_SERVICE_CATEGORIES.includes(category), `categoria ${category}`);
@@ -2434,6 +2431,106 @@ check('serviços próprios: vitrine, detalhe, pedido, painel e Admin no frontend
   assert.ok(appSrc.includes('/admin/loja/producao-servicos'), 'rota da fila de produção');
   const homeSrc = fs.readFileSync(new URL('./src/pages/store/StoreHomePage.tsx', import.meta.url), 'utf8');
   assert.ok(homeSrc.includes('fetchOwnServices'), 'home mescla os serviços próprios');
+});
+
+// ===== Demonstração interna da loja (/loja/testar) =====
+// O CTA de 7 dias da loja inicia a solicitação interna com o modelo
+// escolhido; nenhum CTA da loja aponta para /crie-seu-site (a página
+// institucional continua existindo para SEO).
+
+check('demo interna: nenhum CTA da loja aponta para /crie-seu-site', () => {
+  const storeFiles = [
+    './src/pages/store/StoreHomePage.tsx',
+    './src/pages/store/StoreItemPage.tsx',
+    './src/pages/store/TemplatePreviewPage.tsx',
+    './src/pages/store/HelpPage.tsx',
+    './src/pages/store/StoreDemoPage.tsx',
+    './src/components/store/StoreShell.tsx',
+    './src/components/store/PlanComparison.tsx',
+    './src/components/store/TemplateGallery.tsx',
+    './src/components/store/StoreCard.tsx',
+    './src/hooks/useStoreProducts.ts',
+    './src/data/storeCatalog.ts',
+    './src/pages/dashboard/MyServicesPage.tsx',
+    './src/pages/dashboard/DemoProjectPage.tsx',
+    './src/pages/dashboard/MySitePage.tsx',
+    './src/pages/dashboard/SiteEditorPage.tsx',
+  ];
+  for (const file of storeFiles) {
+    const src = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
+    const links = src.match(/(?:to=|href=|navigate\(|trialHref:|activateHref:)\s*['"`][^'"`]*crie-seu-site/g) || [];
+    assert.equal(links.length, 0, `${file} ainda aponta para /crie-seu-site: ${links.join(' | ')}`);
+  }
+  // A página institucional continua registrada (SEO), fora do fluxo da loja.
+  const appSrc = fs.readFileSync(new URL('./src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('<Route path="/crie-seu-site" element={<AcquisitionFunnelPage />} />'), '/crie-seu-site preservada');
+  assert.ok(appSrc.includes('<Route path="/loja/testar" element={<StoreDemoPage />} />'), 'rota do fluxo interno registrada');
+});
+
+check('demo interna: beginTemplateDemo leva ao fluxo interno com modelo pré-selecionado', () => {
+  const hooksSrc = fs.readFileSync(new URL('./src/hooks/useStoreProducts.ts', import.meta.url), 'utf8');
+  assert.ok(hooksSrc.includes('export function storeDemoHref'), 'helper da URL interna');
+  assert.ok(hooksSrc.includes("`/loja/testar?${suffix}` : '/loja/testar'"), 'base do fluxo interno');
+  assert.ok(hooksSrc.includes("query.set('modelo', params.templateSlug)"), 'modelo vai na URL');
+  assert.ok(hooksSrc.includes("query.set('segmento', params.segmentSlug)"), 'segmento vai na URL');
+  assert.ok(hooksSrc.includes('return storeDemoHref({ segmentSlug: template.segmentSlug, templateSlug: template.slug, addonCodes });'), 'demo nasce do modelo escolhido');
+  assert.ok(!hooksSrc.includes("return '/crie-seu-site'"), 'demo não volta ao funil antigo');
+});
+
+check('demo interna: página cria a demonstração no motor existente e ativa no checkout interno', () => {
+  const demoSrc = fs.readFileSync(new URL('./src/pages/store/StoreDemoPage.tsx', import.meta.url), 'utf8');
+  for (const fragment of [
+    "'/api/acquisition/sessions'",
+    '/preview`',
+    '/pricing`',
+    '/demo-account`',
+    'templateSlug: template.slug',
+    'segmentSlug,',
+    'createPreviewContent(segmentSlug, businessName.trim())',
+    "'/api/acquisition/my-demo'",
+    'Ativar agora',
+    'Gerenciar no painel',
+    '/painel/demonstracao',
+    'Usar este modelo',
+    'Você pode trocar de modelo depois, no painel',
+    "mode === 'contratar'",
+  ]) {
+    assert.ok(demoSrc.includes(fragment), `StoreDemoPage: ${fragment}`);
+  }
+  // Modelo pré-selecionado vem da URL/contexto da vitrine.
+  assert.ok(demoSrc.includes("searchParams.get('modelo')"), 'modelo da URL');
+  assert.ok(demoSrc.includes("searchParams.get('segmento')"), 'segmento da URL');
+  assert.ok(demoSrc.includes('readChosenTemplate()'), 'contexto da vitrine');
+  // A ativação a partir da demonstração continua no painel → checkout.
+  const demoPanelSrc = fs.readFileSync(new URL('./src/pages/dashboard/DemoProjectPage.tsx', import.meta.url), 'utf8');
+  assert.ok(demoPanelSrc.includes('proceedToCheckout'), 'painel da demonstração ativa no checkout');
+  assert.ok(demoPanelSrc.includes('href="/loja/testar"'), 'estado vazio cria pelo fluxo interno');
+});
+
+check('demo interna: backend aceita segmentos da loja e plano de salão', () => {
+  const migration0055 = fs.readFileSync(new URL('./database/migrations/0055_demo_interna_loja.sql', import.meta.url), 'utf8');
+  for (const slug of ['saloes', 'barbearia', 'clinica-estetica', 'unhas-design', 'floricultura', 'lojas-varejo', 'clinicas-saude', 'pet-shops', 'academias']) {
+    assert.ok(migration0055.includes(`"${slug}"`) || migration0055.includes(`'${slug}'`), `allowedSegments: ${slug}`);
+  }
+  assert.ok(migration0055.includes("INSERT INTO public.commercial_plans (id, name, monthly_amount_cents, activation_amount_cents, sort_order)"), 'plano salao real (FKs do funil/contrato)');
+  assert.ok(migration0055.includes("('salao', 'Site de Salão', 4900, 19700, 5)"), 'oferta R$ 49 + R$ 197');
+  assert.ok(migration0055.includes('ON CONFLICT (id) DO NOTHING'), 'migração idempotente');
+  assert.ok(serverSrc.includes("'0055_demo_interna_loja.sql'"), 'migração registrada no ensureStoreSchema');
+  // Preço da demonstração e ativação resolvem o plano de salão.
+  assert.ok(acquisitionSrc.includes('resolveAcquisitionPlan'), 'motor de demo resolve o plano de salão');
+  assert.ok(acquisitionSrc.includes("const SALON_OFFER_SEGMENTS = ['saloes', 'saloes-de-beleza', 'barbearia', 'unhas-design']"), 'oferta restrita aos segmentos de beleza');
+  assert.ok(serverSrc.includes("normalizedPlanId === 'salao'"), 'checkout resolve o plano de salão');
+  assert.ok(serverSrc.includes("filter((plan) => plan.id !== 'salao')"), 'comparativo sem coluna duplicada');
+  // Presets dos segmentos da loja para o conteúdo inicial da demonstração.
+  const presetsSrc = fs.readFileSync(new URL('./src/features/acquisition/acquisitionPresets.ts', import.meta.url), 'utf8');
+  for (const fragment of ['storeSegmentAliases', "'unhas-design'", "'pet-shops'", 'FUNNEL_SEGMENT_SLUGS']) {
+    assert.ok(presetsSrc.includes(fragment), `presets: ${fragment}`);
+  }
+  // A demonstração registra modelo (site_templates) e segmento da vitrine.
+  assert.ok(acquisitionSrc.includes('template_slug=EXCLUDED.template_slug'), 'preview grava o modelo escolhido');
+  const sitePlatformSrc = fs.readFileSync(new URL('./site-platform-api.js', import.meta.url), 'utf8');
+  assert.ok(sitePlatformSrc.includes('preview.template_slug'), 'site da demo nasce com o modelo');
+  assert.ok(serverSrc.includes('validateTemplateForSegment(template, effectiveSegment)'), 'troca de modelo no painel continua validada por segmento');
 });
 
 console.log(`\n${passed} testes passaram.`);

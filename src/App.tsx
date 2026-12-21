@@ -139,6 +139,7 @@ const AdminWhatsAppPage = lazy(() => import('./pages/automation/AdminWhatsAppPag
 const VisualAgentWidget = lazy(() => import('./features/avatar/VisualAgentWidget'));
 const StoreItemPage = lazy(() => import('./pages/store/StoreItemPage'));
 const TemplatePreviewPage = lazy(() => import('./pages/store/TemplatePreviewPage'));
+const StoreDemoPage = lazy(() => import('./pages/store/StoreDemoPage'));
 const ProductOrderPage = lazy(() => import('./pages/store/ProductOrderPage'));
 const OwnServiceOrderPage = lazy(() => import('./pages/store/OwnServiceOrderPage'));
 const AdminOwnServicesPage = lazy(() => import('./pages/admin/AdminOwnServicesPage'));
@@ -221,6 +222,7 @@ const staticSeo: Record<string, { title: string; description: string }> = {
   '/contato': { title: 'Contato', description: 'Entre em contato com a Nextia para falar sobre tecnologia, suporte ou um novo projeto.' },
   '/orcamento': { title: 'Solicitar Orçamento', description: 'Informe as necessidades do projeto para receber uma avaliação comercial da Nextia.' },
   '/crie-seu-site': { title: 'Crie uma prévia personalizada do seu site', description: 'Escolha seu segmento e veja uma prévia navegável do seu site antes de contratar.' },
+  '/loja/testar': { title: 'Teste grátis por 7 dias | Nextia', description: 'Crie a demonstração do seu site com o modelo escolhido e teste grátis por 7 dias.' },
   '/parceiros': { title: 'Programa de Parceiros', description: 'Indique clientes para a Nextia e ganhe comissão recorrente todos os meses. Cadastro gratuito, painel exclusivo e saque via Pix.' },
   '/termos': { title: 'Termos de Uso', description: 'Termos de uso dos serviços e canais digitais da Nextia.' },
   '/privacidade': { title: 'Política de Privacidade', description: 'Política de privacidade e tratamento de dados pessoais da Nextia.' },
@@ -302,6 +304,7 @@ function AppRoutes() {
     <Routes>
       <Route path="/" element={<StoreHomePage />} />
       <Route path="/loja" element={<StoreHomePage />} />
+      <Route path="/loja/testar" element={<StoreDemoPage />} />
       <Route path="/loja/modelos/:slug" element={<TemplatePreviewPage />} />
       <Route path="/loja/:slug/pedir" element={<ProductOrderPage />} />
       <Route path="/loja/:slug/pedir-servico" element={<OwnServiceOrderPage />} />

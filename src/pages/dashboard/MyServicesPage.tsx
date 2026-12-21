@@ -659,7 +659,7 @@ export default function MyServicesPage() {
           ) : (
             <>
               <Link
-                to="/crie-seu-site"
+                to="/loja/testar"
                 className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#1677FF] px-5 font-bold text-white hover:bg-blue-600"
               >
                 <Sparkles className="h-5 w-5" /> Criar site grátis
@@ -752,7 +752,7 @@ export default function MyServicesPage() {
                 <ShoppingBag className="h-5 w-5" /> Conhecer a loja
               </Link>
               <Link
-                to="/crie-seu-site"
+                to="/loja/testar"
                 className="inline-flex min-h-12 items-center gap-2 rounded-xl border px-5 font-bold hover:bg-slate-50"
               >
                 Criar demonstração grátis

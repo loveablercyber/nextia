@@ -64,7 +64,35 @@ export const segmentPresets: Record<string, SegmentPreset> = {
   },
 };
 
-export const segmentOptions = Object.values(segmentPresets).map((preset) => [preset.slug, preset.name, preset.description] as const);
+// Segmentos da loja (store_segments): a demonstração interna registra o
+// segmento da vitrine como ele é; o conteúdo inicial reaproveita o preset
+// mais próximo, com nome próprio. O funil institucional continua oferecendo
+// só os segmentos originais (segmentOptions abaixo).
+const storeSegmentAliases: Record<string, { from: string; name: string; description: string }> = {
+  saloes: { from: 'saloes-de-beleza', name: 'Salões de Beleza', description: 'Portfólio, serviços e agenda' },
+  barbearia: { from: 'saloes-de-beleza', name: 'Barbearias', description: 'Serviços, preços e agendamento' },
+  'unhas-design': { from: 'saloes-de-beleza', name: 'Unhas e Design', description: 'Serviços, galeria e agenda' },
+  'clinica-estetica': { from: 'clinicas', name: 'Clínicas de Estética', description: 'Tratamentos, preços e agendamento' },
+  'clinicas-saude': { from: 'clinicas', name: 'Clínicas de Saúde', description: 'Especialidades, equipe e agendamento' },
+  floricultura: { from: 'lojas', name: 'Floriculturas', description: 'Arranjos, encomendas e entrega' },
+  'lojas-varejo': { from: 'lojas', name: 'Lojas', description: 'Produtos, atendimento e localização' },
+  'pet-shops': { from: 'lojas', name: 'Pet Shops', description: 'Produtos, banho e tosa e atendimento' },
+  academias: { from: 'prestadores-de-servicos', name: 'Academias', description: 'Planos, horários e matrícula' },
+};
+
+for (const [slug, alias] of Object.entries(storeSegmentAliases)) {
+  const base = segmentPresets[alias.from];
+  if (base && !segmentPresets[slug]) {
+    segmentPresets[slug] = { ...base, slug, name: alias.name, description: alias.description };
+  }
+}
+
+const FUNNEL_SEGMENT_SLUGS = ['contabilidade', 'advocacia', 'clinicas', 'restaurantes', 'hoteis', 'saloes-de-beleza', 'prestadores-de-servicos', 'lojas'];
+
+export const segmentOptions = FUNNEL_SEGMENT_SLUGS
+  .map((slug) => segmentPresets[slug])
+  .filter(Boolean)
+  .map((preset) => [preset.slug, preset.name, preset.description] as const);
 
 export function createPreviewContent(segment: string, businessName: string): PreviewContent {
   const preset = segmentPresets[segment] || segmentPresets['prestadores-de-servicos'];

@@ -140,9 +140,9 @@ export function mapApiProduct(product: ApiStoreProduct): StoreItem {
     priceCents: product.salePriceCents,
     badge: product.badge,
     benefits: [],
-    // Modelos premium (kind 'servico') seguem o funil de demonstração existente.
-    activateHref: isService ? '/crie-seu-site' : undefined,
-    trialHref: isService ? '/crie-seu-site' : undefined,
+    // Serviços da loja usam o fluxo interno de demonstração/contratação.
+    activateHref: isService ? '/loja/testar?modo=contratar' : undefined,
+    trialHref: isService ? '/loja/testar' : undefined,
     deliveryDays: product.deliveryDays,
     productionDays: product.productionDays,
     deliveryByCep: product.deliveryByCep,
@@ -476,13 +476,13 @@ export function clearOrderDraft(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Modelo escolhido → demo (funil) e checkout.
+// Modelo escolhido → demonstração interna da loja (/loja/testar) e checkout.
 //
-// O AcquisitionFunnelPage não lê query params; ele lê o sessionStorage
-// 'nextia-funnel-template' (ajuste mínimo feito no funil) e envia
-// templateSlug + theme.primaryColor=palette.primary ao criar o preview.
-// O checkout lê 'nextia-chosen-template' para incluir o templateId no preview
-// de preços quando o parâmetro ?template= não vem na URL.
+// O CTA de 7 dias da loja inicia a solicitação interna com o modelo já
+// pré-selecionado (query params + sessionStorage 'nextia-chosen-template',
+// que o checkout lê para incluir o modelo no preview de preços). A página
+// institucional /crie-seu-site continua existindo para SEO, mas nenhum CTA
+// da loja aponta para ela.
 // ---------------------------------------------------------------------------
 
 export const FUNNEL_TEMPLATE_KEY = 'nextia-funnel-template';
@@ -493,6 +493,28 @@ export interface ChosenTemplateContext {
   templateSlug: string;
   palette: StoreTemplate['palette'];
   addonCodes?: string[];
+}
+
+export interface StoreDemoParams {
+  segmentSlug?: string;
+  templateSlug?: string;
+  planId?: string;
+  serviceSlug?: string;
+  addonCodes?: string[];
+  mode?: 'demo' | 'contratar';
+}
+
+/** URL do fluxo interno de demonstração/contratação da loja. */
+export function storeDemoHref(params: StoreDemoParams = {}): string {
+  const query = new URLSearchParams();
+  if (params.segmentSlug) query.set('segmento', params.segmentSlug);
+  if (params.templateSlug) query.set('modelo', params.templateSlug);
+  if (params.planId) query.set('plano', params.planId);
+  if (params.serviceSlug) query.set('servico', params.serviceSlug);
+  if (params.addonCodes && params.addonCodes.length > 0) query.set('addons', params.addonCodes.join(','));
+  if (params.mode === 'contratar') query.set('modo', 'contratar');
+  const suffix = query.toString();
+  return suffix ? `/loja/testar?${suffix}` : '/loja/testar';
 }
 
 export function beginTemplateDemo(template: StoreTemplate, addonCodes?: string[]): string {
@@ -506,9 +528,9 @@ export function beginTemplateDemo(template: StoreTemplate, addonCodes?: string[]
     window.sessionStorage.setItem(FUNNEL_TEMPLATE_KEY, JSON.stringify(context));
     window.sessionStorage.setItem(CHOSEN_TEMPLATE_KEY, JSON.stringify(context));
   } catch {
-    // segue para o funil mesmo sem persistência (usuário escolhe lá dentro)
+    // segue para o fluxo interno mesmo sem persistência (os params levam o modelo)
   }
-  return '/crie-seu-site';
+  return storeDemoHref({ segmentSlug: template.segmentSlug, templateSlug: template.slug, addonCodes });
 }
 
 export function saveChosenTemplate(template: StoreTemplate, addonCodes?: string[]): void {

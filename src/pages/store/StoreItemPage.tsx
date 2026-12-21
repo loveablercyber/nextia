@@ -65,6 +65,7 @@ import {
   readOrderDraft,
   saveChosenTemplate,
   saveOrderDraft,
+  storeDemoHref,
   usePlansDetail,
   useStoreProduct,
   useStoreSegments,
@@ -398,16 +399,23 @@ export default function StoreItemPage() {
 
   function handleTrial() {
     if (chosenTemplate) navigate(beginTemplateDemo(chosenTemplate, selectedAddons));
-    else navigate('/crie-seu-site');
+    else navigate(storeDemoHref({ segmentSlug: segment?.slug, serviceSlug: slug, planId: selectedPlanId, addonCodes: selectedAddons }));
   }
 
   function handleContract() {
     if (chosenTemplate) saveChosenTemplate(chosenTemplate, selectedAddons);
     if (selectedPlanId === 'salao') {
-      // Oferta de salões (R$ 49 + R$ 197): o checkout não tem plano "salao";
-      // a contratação segue pelo funil, que pré-seleciona segmento, modelo e
-      // add-ons a partir do sessionStorage gravado acima.
-      navigate('/crie-seu-site');
+      // Oferta de salões (R$ 49 + R$ 197): contratação pelo fluxo interno da
+      // loja — cria a demonstração com o modelo escolhido e segue para o
+      // checkout interno (resumo + add-ons + Mercado Pago).
+      navigate(storeDemoHref({
+        segmentSlug: segment?.slug,
+        templateSlug: chosenTemplate?.slug,
+        planId: 'salao',
+        serviceSlug: slug,
+        addonCodes: selectedAddons,
+        mode: 'contratar',
+      }));
       return;
     }
     const params = new URLSearchParams({ service: 'sites-prontos', plan: selectedPlanId });

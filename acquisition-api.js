@@ -32,6 +32,30 @@ function tokenFrom(req) { return clean(req.headers['x-funnel-token'] || String(r
 function publicKeyFrom(pathname) { return pathname.match(/\/sessions\/([0-9a-f-]{36})(?:\/|$)/i)?.[1] || ''; }
 function error(statusCode, message, code = 'INVALID_REQUEST') { const value = new Error(message); value.statusCode = statusCode; value.code = code; return value; }
 
+// Oferta do nicho salões (R$ 49/mês + R$ 197): não é um plano do catálogo
+// comercial, é a oferta do segmento — resolvida a partir de store_segments
+// (com o valor fechado como reserva) para a demonstração interna da loja
+// contratar no mesmo motor, sem passar pelo funil antigo.
+const SALON_OFFER_SEGMENTS = ['saloes', 'saloes-de-beleza', 'barbearia', 'unhas-design'];
+
+async function resolveAcquisitionPlan(client, planId, segmentSlug) {
+  if (planId === 'salao') {
+    if (!SALON_OFFER_SEGMENTS.includes(segmentSlug)) {
+      throw error(400, 'A oferta de salões vale para salões, barbearias e unhas. Escolha outro plano.', 'INVALID_PLAN');
+    }
+    const row = (await client.query('SELECT id,name,monthly_amount_cents,activation_amount_cents FROM public.commercial_plans WHERE id=$1 AND active=TRUE', ['salao'])).rows[0];
+    if (row) return row;
+    const offer = (await client.query("SELECT offer_monthly_cents, offer_activation_cents FROM public.store_segments WHERE slug='saloes' LIMIT 1").catch(() => ({ rows: [] }))).rows[0];
+    return {
+      id: 'salao',
+      name: 'Site de Salão',
+      monthly_amount_cents: Number(offer?.offer_monthly_cents) || 4900,
+      activation_amount_cents: Number(offer?.offer_activation_cents) || 19700,
+    };
+  }
+  return (await client.query('SELECT id,name,monthly_amount_cents,activation_amount_cents FROM public.commercial_plans WHERE id=$1 AND active=TRUE', [planId])).rows[0] || null;
+}
+
 function cleanServices(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 8).map((item) => typeof item === 'string'
@@ -162,7 +186,7 @@ export async function handleAcquisitionApi(req, res, url, deps) {
         WHERE p.owner_user_id=$1 ORDER BY p.created_at DESC LIMIT 1 FOR UPDATE OF p,s`, [profile.id])).rows[0];
       if (!record) return json(res, 404, { error: 'Demonstração não encontrada.' });
       if (!['active', 'expired'].includes(record.demo_status)) return json(res, 409, { error: 'Esta demonstração não aceita novas configurações.', code: 'DEMO_NOT_CONFIGURABLE' });
-      const plan = (await client.query('SELECT id,name,activation_amount_cents,monthly_amount_cents FROM public.commercial_plans WHERE id=$1 AND active=TRUE', [record.selected_plan_id])).rows[0];
+      const plan = await resolveAcquisitionPlan(client, record.selected_plan_id, record.segment_slug);
       if (!plan) return json(res, 409, { error: 'Plano da demonstração indisponível.' });
       const addonRows = codes.length ? (await client.query(`SELECT code,name,description,amount_cents,billing_cycle FROM public.commercial_addons
         WHERE active=TRUE AND code=ANY($1) AND (service_slug IS NULL OR service_slug='sites-prontos') AND $2=ANY(eligible_segments)`, [codes,record.segment_slug])).rows : [];
@@ -244,10 +268,10 @@ export async function handleAcquisitionApi(req, res, url, deps) {
       const pricing = (await client.query('SELECT * FROM public.acquisition_pricing_rules WHERE campaign_id=$1 AND active=TRUE LIMIT 1', [session.campaign_id])).rows[0];
       if (!pricing) throw error(409, 'Preço da campanha não configurado.');
       const planId = clean(body.planId, 30);
-      const plan = (await client.query('SELECT id,name,monthly_amount_cents,activation_amount_cents FROM public.commercial_plans WHERE id=$1 AND active=TRUE', [planId])).rows[0];
-      if (!plan) throw error(400, 'Escolha um plano válido.', 'INVALID_PLAN');
       const preview = (await client.query('SELECT segment_slug FROM public.acquisition_preview_projects WHERE session_id=$1', [session.id])).rows[0];
       if (!preview) throw error(409, 'Crie a prévia antes de selecionar o plano.', 'PREVIEW_REQUIRED');
+      const plan = await resolveAcquisitionPlan(client, planId, preview.segment_slug);
+      if (!plan) throw error(400, 'Escolha um plano válido.', 'INVALID_PLAN');
       const addons = Array.isArray(body.addonCodes) ? [...new Set(body.addonCodes.map((item) => clean(item, 80)).filter(Boolean))].slice(0, 12) : [];
       const addonRows = addons.length ? (await client.query(`SELECT code,name,description,amount_cents,billing_cycle FROM public.commercial_addons
         WHERE active=TRUE AND code=ANY($1) AND (service_slug IS NULL OR service_slug='sites-prontos')
@@ -271,7 +295,7 @@ export async function handleAcquisitionApi(req, res, url, deps) {
       if (!session.selected_plan_id) throw error(409, 'Escolha um plano antes de criar a demonstração.', 'PLAN_REQUIRED');
       const preview = (await client.query('SELECT * FROM public.acquisition_preview_projects WHERE session_id=$1 FOR UPDATE', [session.id])).rows[0];
       if (!preview) throw error(409, 'Crie a prévia antes de continuar.', 'PREVIEW_REQUIRED');
-      const plan = (await client.query('SELECT * FROM public.commercial_plans WHERE id=$1 AND active=TRUE', [session.selected_plan_id])).rows[0];
+      const plan = await resolveAcquisitionPlan(client, session.selected_plan_id, preview.segment_slug);
       if (!plan) throw error(409, 'O plano selecionado não está disponível.', 'PLAN_UNAVAILABLE');
       const currentProfile = await getSessionProfile(req, client);
       const existing = (await client.query('SELECT id,email FROM public.profiles WHERE lower(email)=lower($1)', [contactEmail])).rows[0];

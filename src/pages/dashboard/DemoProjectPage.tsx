@@ -71,7 +71,7 @@ export default function DemoProjectPage() {
   }
 
   if(demo===undefined) return <div className="grid min-h-60 place-items-center"><Loader2 className="h-7 w-7 animate-spin text-indigo-600"/></div>;
-  if(!demo) return <div className="rounded-3xl border border-gray-100 bg-white p-8 text-center"><h1 className="text-xl font-black">Nenhuma demonstração vinculada</h1><p className="mt-2 text-sm text-gray-500">Crie uma prévia para experimentar seu modelo antes de contratar.</p><a href="/crie-seu-site" className="mt-5 inline-flex rounded-xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white">Criar prévia</a></div>;
+  if(!demo) return <div className="rounded-3xl border border-gray-100 bg-white p-8 text-center"><h1 className="text-xl font-black">Nenhuma demonstração vinculada</h1><p className="mt-2 text-sm text-gray-500">Crie uma prévia para experimentar seu modelo antes de contratar.</p><a href="/loja/testar" className="mt-5 inline-flex rounded-xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white">Criar prévia</a></div>;
   const days=Math.max(0,Math.ceil((new Date(demo.expires_at).getTime()-Date.now())/86400000));
 
   return <div className="space-y-5">

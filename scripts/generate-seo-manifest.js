@@ -63,6 +63,10 @@ for (const entry of storeEntries) {
 }
 manifest.entries = [...byPath.values()].sort((a, b) => normalizePath(a.path).localeCompare(normalizePath(b.path), 'pt-BR'));
 if (!Array.isArray(manifest.redirects)) manifest.redirects = [];
+// Alias histórico do case CarolSol (links antigos apontavam /cases/carolsol).
+if (!manifest.redirects.some((r) => normalizePath(r.from) === '/cases/carolsol')) {
+  manifest.redirects.push({ from: '/cases/carolsol', to: '/portfolio/carolsol', status: 301 });
+}
 
 writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 console.log(`[seo] Manifesto atualizado: ${manifest.entries.length} entradas (loja: /, /loja, /ajuda).`);

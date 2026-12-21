@@ -42,7 +42,7 @@ import {
   type StoreTemplate,
 } from '../../data/storeCatalog';
 import { useCommercialPlans } from '../../hooks/useCommercialPlans';
-import { beginTemplateDemo, fetchOwnServices, useStoreProducts, useStoreSegments } from '../../hooks/useStoreProducts';
+import { beginTemplateDemo, fetchOwnServices, storeDemoHref, useStoreProducts, useStoreSegments } from '../../hooks/useStoreProducts';
 import type { StoreItem } from '../../data/storeCatalog';
 
 const SEGMENT_ICONS: Record<string, LucideIcon> = {
@@ -136,7 +136,7 @@ export default function StoreHomePage() {
     if (!segment) return;
     const template = mainTemplateFor(segment);
     if (template) navigate(beginTemplateDemo(template));
-    else navigate('/crie-seu-site');
+    else navigate(storeDemoHref({ segmentSlug: segment.slug }));
   }
 
   if (!segment) {
