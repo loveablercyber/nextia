@@ -17,6 +17,8 @@ const migration0049 = fs.readFileSync(new URL('./database/migrations/0049_domini
 const migration0051 = fs.readFileSync(new URL('./database/migrations/0051_link_pedido_fornecedor.sql', import.meta.url), 'utf8');
 const migration0052 = fs.readFileSync(new URL('./database/migrations/0052_link_produto_fornecedor.sql', import.meta.url), 'utf8');
 const migration0053 = fs.readFileSync(new URL('./database/migrations/0053_servicos_proprios_fiverr.sql', import.meta.url), 'utf8');
+const migration0054 = fs.readFileSync(new URL('./database/migrations/0054_configurador_arte_matriz.sql', import.meta.url), 'utf8');
+const configuratorSrc = fs.readFileSync(new URL('./src/components/store/ProductConfigurator.tsx', import.meta.url), 'utf8');
 
 function extract(src, startMarker, endMarker) {
   const start = src.indexOf(startMarker);
@@ -36,6 +38,8 @@ const v2 = new Function(`
     roundSaleTo90, matrixSaleCents,
     computePlanPeriodBaseCents, extractSelectionAddons, sanitizeStoreSelections, quoteSummaryShort,
     saleDeltaCents, serializeOptionGroups, validateOptionGroupFields, validateOptionFields,
+    buildMatrixSalePrices, matrixAdditiveSaleCents, normalizeArtMode, sanitizeArtBriefing,
+    summaryMatchesSelections, buildStoredSelections,
     serializeStoreSegment, validateStoreSegmentFields, serializeStoreAddon, validateStoreAddonFields,
     serializeClientAddon, buildPlansDetail, validateTemplatePalette, serializeSiteTemplate,
     validateSiteTemplateFields, validateTemplateForSegment, resolveSiteSource,
@@ -56,6 +60,8 @@ const {
   roundSaleTo90, matrixSaleCents,
   computePlanPeriodBaseCents, extractSelectionAddons, sanitizeStoreSelections, quoteSummaryShort,
   saleDeltaCents, serializeOptionGroups, validateOptionGroupFields, validateOptionFields,
+  buildMatrixSalePrices, matrixAdditiveSaleCents, normalizeArtMode, sanitizeArtBriefing,
+  summaryMatchesSelections, buildStoredSelections,
   serializeStoreSegment, validateStoreSegmentFields, serializeStoreAddon, validateStoreAddonFields,
   serializeClientAddon, buildPlansDetail, validateTemplatePalette, serializeSiteTemplate,
   validateSiteTemplateFields, validateTemplateForSegment, resolveSiteSource,
@@ -109,9 +115,9 @@ const uniformeGroups = [
   { key: 'posicao-logo', label: 'Posição da logo', inputType: 'select', required: true, sortOrder: 60, options: [
     opt('peito-esquerdo', 'Peito esquerdo', 0, { isDefault: true }), opt('costas', 'Costas', 400), opt('peito-e-costas', 'Peito e costas', 700)] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 70, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('logo-do-site', 'Usar a logo do meu site', 0, { costScope: 'total' }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2000, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('logo-do-site', 'Usar a logo do meu site Nextia (já cadastrada)', 0, { costScope: 'total' }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2000, { costScope: 'total' })] },
 ];
 
 // Fixtures que espelham as migrações 0042 + 0043 (custos AtualCard
@@ -156,8 +162,8 @@ const cartoesGroups = [
     opt('q500', '500 un.', 0, { costScope: 'total', quantityValue: 500, marginPercent: 91, isDefault: true }),
     opt('q1000', '1.000 un.', 0, { costScope: 'total', quantityValue: 1000, marginPercent: 81 })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 60, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2000, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2000, { costScope: 'total' })] },
 ];
 
 const flyerProduct = {
@@ -180,8 +186,8 @@ const flyerGroups = [
     opt('q500', '500 un.', 0, { costScope: 'total', quantityValue: 500, isDefault: true }),
     opt('q1000', '1.000 un.', 0, { costScope: 'total', quantityValue: 1000 })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 50, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2000, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2000, { costScope: 'total' })] },
 ];
 
 const sulfiteProduct = {
@@ -199,8 +205,8 @@ const sulfiteGroups = [
     opt('q500', '500 un.', 0, { costScope: 'total', quantityValue: 500, isDefault: true }),
     opt('q1000', '1.000 un. (só A4)', 0, { costScope: 'total', quantityValue: 1000 })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 30, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2000, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2000, { costScope: 'total' })] },
 ];
 
 const adesivosProduct = {
@@ -218,8 +224,8 @@ const adesivosGroups = [
     opt('q100', '100 un.', 0, { costScope: 'total', quantityValue: 100, isDefault: true }),
     opt('q500', '500 un.', 0, { costScope: 'total', quantityValue: 500 })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 30, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 1500, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 1500, { costScope: 'total' })] },
 ];
 
 const bannerProduct = {
@@ -234,8 +240,8 @@ const bannerGroups = [
     opt('lona-440', 'Lona 440g (mais resistente)', 700, { marginPercent: 66 }),
     opt('lona-440-ilhos', 'Lona 440g com ilhós metálicos', 2000, { marginPercent: 66 })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 40, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2500, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2500, { costScope: 'total' })] },
 ];
 
 const bastaoProduct = {
@@ -249,8 +255,8 @@ const bastaoGroups = [
     opt('60x90', '60 × 90 cm', 3900, { marginPercent: 71 })] },
   { key: 'quantidade', label: 'Quantidade', inputType: 'quantity', required: true, sortOrder: 20, minValue: 1, maxValue: 20, options: [] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 30, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2500, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2500, { costScope: 'total' })] },
 ];
 
 function breakdownSum(quote) {
@@ -278,7 +284,7 @@ check('uniforme polo GG bordado peito-e-costas qty 10 arte criada: custo/venda/b
   assert.equal(byLabel['Tamanho: GG'], 5610); // 300*10*1.87
   assert.equal(byLabel['Personalização: Bordado'], 11220); // 600*10*1.87
   assert.equal(byLabel['Posição da logo: Peito e costas'], 13090); // 700*10*1.87
-  assert.equal(byLabel['Arte: Criar arte com a minha logo'], 3740); // 2000*1.87
+  assert.equal(byLabel['Arte: Criar a arte para mim'], 3740); // 2000*1.87
   assert.equal(quote.summary.length, 7);
   assert.ok(quote.summary.some((item) => item.groupKey === 'quantidade' && item.label === '10 un.'));
 });
@@ -322,10 +328,16 @@ check('cartões matriz com arte criada soma o custo da arte e mantém o guard', 
   }, {});
   assert.equal(quote.ok, true, quote.errors.join('; '));
   assert.equal(quote.costCents, 11700); // 9700 + 2000 (arte)
-  assert.equal(quote.saleCents, 22390); // 11700 * 1.91 = 22347 -> ,90
+  // Matriz: parte da combinação (9700 × 1,91 -> 18590) + arte aditiva
+  // (2000 × 1,85 = 3700, margem do produto) = 22290 — o mesmo valor que o
+  // configurador exibe na opção, sem delta relativo ao padrão.
+  assert.equal(quote.saleCents, 22290);
   assert.equal(breakdownSum(quote), quote.saleCents);
   const byLabel = Object.fromEntries(quote.breakdown.map((line) => [line.label, line.amountCents]));
-  assert.equal(byLabel['Arte: Criar arte com a minha logo'], 3820); // 2000 * 1.91
+  assert.equal(byLabel['Arte: Criar a arte para mim'], 3700); // 2000 * 1.85
+  assert.equal(quote.breakdown[0].amountCents, 18590);
+  assert.ok(quote.breakdown[0].label.includes('Couchê 300g · frente e verso'));
+  assert.ok(quote.breakdown[0].label.includes('500 un.'));
 });
 
 check('cartões 0043: fosca, fosca+UV, reciclato e mini com custos logados', () => {
@@ -476,21 +488,178 @@ check('Margin Guard com custo real do uniforme (R$ 66) bloqueia venda abaixo do 
   assert.ok(quote.saleCents > 5990, 'venda provisória de R$ 59,90 não sobrevive ao custo real');
 });
 
-check('serializeOptionGroups matriz composta: deltas públicos exatos a partir do padrão', () => {
+check('serializeOptionGroups matriz: dimensão/quantidade sem delta; arte com delta aditivo', () => {
   const serialized = serializeOptionGroups(cartoesGroups, 85, {
     pricing: { pricingMode: 'matrix', costMatrix: cartoesProduct.costMatrix, matrixGroupKey: 'tamanho+papel', saleRounding: '90', minMarginPercent: 25 },
   });
-  const papel = Object.fromEntries(serialized.find((g) => g.key === 'papel').options.map((o) => [o.key, o.saleDeltaCents]));
-  assert.equal(papel['couche-250-4x0'], 0);
-  assert.equal(papel['couche-250-4x4'], 3900); // 12890 - 8990
-  assert.equal(papel['couche-300-4x0'], 4200); // 13190 - 8990
-  assert.equal(papel['couche-300-4x4'], 9600); // 18590 - 8990
-  const qty = Object.fromEntries(serialized.find((g) => g.key === 'quantidade').options.map((o) => [o.key, o.saleDeltaCents]));
-  assert.equal(qty.q100, -3000); // 5990 - 8990
-  assert.equal(qty.q250, -1400); // 7590 - 8990
-  assert.equal(qty.q500, 0);
-  assert.equal(qty.q1000, 3000); // 11990 - 8990
+  // Antonio (21/12/2026): nada de "- R$ 138,00" — opção de matriz não tem
+  // delta; o preço final da combinação vai em matrixPrices.
+  for (const groupKey of ['tamanho', 'papel', 'quantidade']) {
+    for (const option of serialized.find((g) => g.key === groupKey).options) {
+      assert.equal(option.saleDeltaCents, 0, `${groupKey}/${option.key} sem delta`);
+    }
+  }
+  const arte = Object.fromEntries(serialized.find((g) => g.key === 'arte').options.map((o) => [o.key, o.saleDeltaCents]));
+  assert.equal(arte.upload, 0);
+  assert.equal(arte['criar-com-minha-logo'], 3700); // ceil(2000 × 1,85)
+  assert.equal(matrixAdditiveSaleCents(2000, null, 85, 25), 3700);
   assert.equal(matrixSaleCents(4700, 91, 25, '90'), 8990);
+});
+
+check('buildMatrixSalePrices: preço exato por combinação, ausente = indisponível', () => {
+  const cartoes = buildMatrixSalePrices(cartoesGroups, 85, {
+    pricingMode: 'matrix', costMatrix: cartoesProduct.costMatrix, matrixGroupKey: 'tamanho+papel', saleRounding: '90', minMarginPercent: 25,
+  });
+  assert.deepEqual(cartoes.dimGroupKeys, ['tamanho', 'papel']);
+  assert.equal(cartoes.quantityGroupKey, 'quantidade');
+  assert.equal(cartoes.prices['padrao|couche-250-4x0|q500'], 8990);
+  assert.equal(cartoes.prices['padrao|couche-250-4x0|q100'], 5990);
+  assert.equal(cartoes.prices['padrao|couche-300-4x4|q500'], 18590);
+  assert.equal(cartoes.prices['mini|kraft-240-1x0|q200'], 3590);
+  assert.equal(cartoes.prices['padrao|couche-250-fosca-4x0|q100'], undefined); // fosca não existe em 100 un.
+  assert.equal(cartoes.prices['mini|couche-250-4x0|q500'], undefined); // mini só kraft/fosca
+  // Cada preço público bate com a cotação do servidor da mesma combinação.
+  for (const [key, price] of Object.entries(cartoes.prices)) {
+    const [tamanho, papel, quantidade] = key.split('|');
+    const quote = computeStoreQuote(cartoesProduct, cartoesGroups, { tamanho, papel, quantidade, arte: 'upload' }, {});
+    assert.equal(quote.ok, true, key);
+    assert.equal(quote.saleCents, price, `preço público = cotação (${key})`);
+  }
+  assert.equal(buildMatrixSalePrices(cartoesGroups, 85, { pricingMode: 'fixed' }), null);
+});
+
+check('panfletos (exemplo do Antonio): A5 frente e verso + 250 un. = R$ 290,90, sem deltas', () => {
+  const quote = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a5-4x4', quantidade: 'q250', arte: 'upload' }, {});
+  assert.equal(quote.ok, true, quote.errors.join('; '));
+  assert.equal(quote.saleCents, 29090);
+  assert.equal(breakdownSum(quote), 29090);
+  assert.equal(quote.breakdown.length, 1);
+  assert.ok(quote.breakdown[0].label.includes('A5 (15×21 cm) · frente e verso'));
+  assert.ok(quote.breakdown[0].label.includes('250 un.'));
+  const prices = buildMatrixSalePrices(flyerGroups, 71, {
+    pricingMode: 'matrix', costMatrix: flyerProduct.costMatrix, matrixGroupKey: 'tamanho', saleRounding: '90', minMarginPercent: 25,
+  });
+  assert.equal(prices.prices['a5-4x4|q250'], 29090);
+  assert.equal(prices.prices['a6|q100'], 4190);
+  assert.equal(prices.prices['a6|q250'], 9590);
+  assert.equal(prices.prices['a6|q500'], 17990);
+  assert.equal(prices.prices['a6|q1000'], 23790);
+  assert.equal(prices.prices['a5-4x4|q500'], 41590);
+});
+
+check('matriz: troca de seleção recalcula da combinação atual, sem resíduo', () => {
+  const a6 = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a6', quantidade: 'q500', arte: 'upload' }, {});
+  assert.equal(a6.saleCents, 17990);
+  const a5 = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a5-4x4', quantidade: 'q250', arte: 'upload' }, {});
+  assert.equal(a5.saleCents, 29090); // não 17990 + 23600 − 8400
+  const back = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a6', quantidade: 'q500', arte: 'upload' }, {});
+  assert.equal(back.saleCents, 17990);
+  // Item desmarcado nunca entra: resumo só com a combinação atual.
+  assert.deepEqual(
+    a5.summary.map((line) => `${line.groupKey}:${line.optionKey}`),
+    ['tamanho:a5-4x4', 'quantidade:q250', 'arte:upload'],
+  );
+});
+
+check('matriz: combinação indisponível não tem total nem linhas de preço', () => {
+  const quote = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a5-4x4', quantidade: 'q100', arte: 'upload' }, {});
+  assert.equal(quote.ok, false);
+  assert.equal(quote.unavailable, true);
+  assert.equal(quote.saleCents, 0);
+  assert.deepEqual(quote.breakdown, []);
+  assert.ok(quote.errors.some((error) => error.includes('não está disponível')));
+  // O resumo ainda identifica a combinação escolhida (orientação de troca).
+  assert.ok(quote.summary.some((line) => line.groupKey === 'tamanho' && line.optionKey === 'a5-4x4'));
+  const mini100 = computeStoreQuote(cartoesProduct, cartoesGroups, { tamanho: 'mini', papel: 'kraft-240-1x0', quantidade: 'q100', arte: 'upload' }, {});
+  assert.equal(mini100.unavailable, true);
+  assert.equal(mini100.saleCents, 0);
+});
+
+check('matriz com arte criada: total = combinação + aditivo exibido na opção', () => {
+  const prices = buildMatrixSalePrices(flyerGroups, 71, {
+    pricingMode: 'matrix', costMatrix: flyerProduct.costMatrix, matrixGroupKey: 'tamanho', saleRounding: '90', minMarginPercent: 25,
+  });
+  const serialized = serializeOptionGroups(flyerGroups, 71, {
+    pricing: { pricingMode: 'matrix', costMatrix: flyerProduct.costMatrix, matrixGroupKey: 'tamanho', saleRounding: '90', minMarginPercent: 25 },
+  });
+  const artDelta = serialized.find((g) => g.key === 'arte').options.find((o) => o.key === 'criar-com-minha-logo').saleDeltaCents;
+  assert.equal(artDelta, 3420); // ceil(2000 × 1,71)
+  const quote = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a5-4x4', quantidade: 'q250', arte: 'criar-com-minha-logo' }, {});
+  assert.equal(quote.saleCents, prices.prices['a5-4x4|q250'] + artDelta);
+  assert.equal(breakdownSum(quote), quote.saleCents);
+});
+
+check('arte: 2 opções claras + logo do site só com elegibilidade', () => {
+  const artGroup = flyerGroups.find((group) => group.inputType === 'art');
+  const artGroupComSite = {
+    ...artGroup,
+    options: [...artGroup.options, opt('logo-do-site', 'Usar a logo do meu site Nextia (já cadastrada)', 0, { costScope: 'total' })],
+  };
+  // Upload exige arquivo válido.
+  assert.equal(validateArtSelection({ mode: 'upload' }, artGroup).ok, false);
+  assert.equal(validateArtSelection({ mode: 'upload', fileName: 'arte.png', mime: 'image/png', dataBase64: 'aGVsbG8=' }, artGroup).ok, true);
+  // Criar a arte: sem logo e sem briefing não passa; com briefing passa; com logo passa.
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo' }, artGroup).ok, false);
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo', businessName: 'Salão da Maria', colors: 'rosa e dourado', textInfo: 'Agende pelo WhatsApp' }, artGroup).ok, true);
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo', textInfo: 'Cortes a partir de R$ 40' }, artGroup).ok, true);
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo', fileName: 'logo.svg', mime: 'image/svg+xml', dataBase64: 'aGVsbG8=' }, artGroup).ok, true);
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo', fileName: 'logo.exe', mime: 'application/octet-stream', dataBase64: 'aGVsbG8=' }, artGroup).ok, false);
+  // Logo do site: só com site Nextia + logo cadastrada.
+  assert.equal(validateArtSelection({ mode: 'logo-do-site' }, artGroupComSite, { siteLogoEligible: false }).ok, false);
+  assert.equal(validateArtSelection({ mode: 'logo-do-site' }, artGroupComSite, { siteLogoEligible: true }).ok, true);
+  // Chaves antigas do cliente são normalizadas.
+  assert.equal(normalizeArtMode('site-logo'), 'logo-do-site');
+  assert.equal(normalizeArtMode('create-with-logo'), 'criar-com-minha-logo');
+  assert.equal(validateArtSelection({ mode: 'create-with-logo', businessName: 'Loja X' }, artGroup).ok, true);
+  // Briefing saneado e limitado.
+  assert.deepEqual(
+    sanitizeArtBriefing({ businessName: '  Salão da Maria  ', colors: 'rosa', textInfo: 'Agende já' }),
+    { businessName: 'Salão da Maria', colors: 'rosa', textInfo: 'Agende já' },
+  );
+  assert.equal(sanitizeArtBriefing({}), null);
+  assert.equal(sanitizeArtBriefing({ businessName: 'x'.repeat(200) }).businessName.length, 120);
+});
+
+check('resumo = pedido: seleções gravadas derivam do resumo da cotação', () => {
+  const quote = computeStoreQuote(flyerProduct, flyerGroups, { tamanho: 'a5-4x4', quantidade: 'q250', arte: 'criar-com-minha-logo' }, {});
+  const stored = buildStoredSelections(quote, {});
+  assert.deepEqual(stored, { tamanho: 'a5-4x4', quantidade: 'q250', arte: 'criar-com-minha-logo', quantity: 250 });
+  assert.equal(summaryMatchesSelections(quote.summary, stored), true);
+  assert.equal(summaryMatchesSelections(quote.summary, { ...stored, quantidade: 'q500' }), false);
+  // Defaults resolvidos entram no pedido (nada de seleção vazia divergente).
+  const defaults = computeStoreQuote(cartoesProduct, cartoesGroups, {}, {});
+  const storedDefaults = buildStoredSelections(defaults, {});
+  assert.equal(storedDefaults.tamanho, 'padrao');
+  assert.equal(storedDefaults.papel, 'couche-250-4x0');
+  assert.equal(storedDefaults.quantidade, 'q500');
+  assert.equal(storedDefaults.arte, 'upload');
+  assert.equal(summaryMatchesSelections(defaults.summary, storedDefaults), true);
+});
+
+check('migração 0054: briefing da arte, rótulos claros e logo-do-site em todo grupo de arte', () => {
+  assert.ok(migration0054.includes('ADD COLUMN IF NOT EXISTS art_briefing JSONB'), 'coluna art_briefing');
+  assert.ok(migration0054.includes("label = 'Enviar minha arte pronta'"), 'rótulo upload');
+  assert.ok(migration0054.includes("label = 'Criar a arte para mim'"), 'rótulo criar');
+  assert.ok(migration0054.includes("label = 'Usar a logo do meu site Nextia (já cadastrada)'"), 'rótulo logo do site');
+  assert.ok(migration0054.includes('ON CONFLICT (group_id, option_key) DO NOTHING'), 'inserção idempotente');
+  // Servidor grava arquivo também no modo criar e rejeita divergência de total.
+  assert.ok(serverSrc.includes('artFileData'), 'arquivo gravado nos modos upload e criar');
+  assert.ok(serverSrc.includes('expectedTotalCents'), 'trava de divergência resumo × pedido');
+  assert.ok(serverSrc.includes('buildStoredSelections(quote'), 'pedido grava seleções do resumo do servidor');
+  assert.ok(serverSrc.includes('clientSiteLogoUrl'), 'elegibilidade da logo verificada no servidor');
+});
+
+check('configurador (contrato no código): matriz sem deltas, indisponível sem total, arte clara', () => {
+  assert.ok(configuratorSrc.includes('matrixComboPrice'), 'preço da combinação por opção');
+  assert.ok(configuratorSrc.includes('indisponível nesta combinação'), 'opção indisponível rotulada');
+  assert.ok(configuratorSrc.includes('Esta combinação não está disponível'), 'aviso sem total');
+  assert.ok(configuratorSrc.includes('availableQuantities'), 'orientação com quantidades disponíveis');
+  assert.ok(configuratorSrc.includes('Enviar minha logo (opcional)'), 'logo opcional ao criar arte');
+  assert.ok(configuratorSrc.includes('Nome do negócio') && configuratorSrc.includes('Texto que deve aparecer na arte'), 'briefing da arte');
+  assert.ok(configuratorSrc.includes('siteLogoEligible'), 'logo do site só com elegibilidade');
+  assert.ok(!configuratorSrc.includes("mode: 'site-logo'"), 'sem padrão site-logo (chave inexistente)');
+  assert.ok(!configuratorSrc.includes("selections[group.key] = 'site-logo'"), 'sem default de arte inválido');
+  assert.ok(configuratorSrc.includes('serverResult.key === quoteKey'), 'resposta de seleção antiga descartada');
 });
 
 check('produto sem grupos: venda = catálogo × quantidade', () => {
@@ -565,9 +734,11 @@ check('arte: upload sem arquivo é erro; com PNG ok; GIF e arquivo gigante são 
   assert.equal(validateArtSelection({ mode: 'upload', fileName: 'logo.svg', mime: 'image/svg+xml', dataBase64: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }, artGroup).ok, true);
 });
 
-check('arte: logo-do-site e criar-com-minha-logo não exigem arquivo; modo inválido é erro', () => {
+check('arte: logo-do-site elegível ok; criar exige logo ou briefing; modo inválido é erro', () => {
   assert.equal(validateArtSelection({ mode: 'logo-do-site' }, artGroup).ok, true);
-  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo' }, artGroup).ok, true);
+  assert.equal(validateArtSelection({ mode: 'logo-do-site' }, artGroup, { siteLogoEligible: false }).ok, false);
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo' }, artGroup).ok, false);
+  assert.equal(validateArtSelection({ mode: 'criar-com-minha-logo', businessName: 'Salão da Maria' }, artGroup).ok, true);
   assert.equal(validateArtSelection({ mode: 'modo-estranho' }, artGroup).ok, false);
   assert.equal(validateArtSelection(null, null).ok, true);
   assert.deepEqual(STORE_ART_MIME_TYPES, ['image/png', 'image/jpeg', 'image/svg+xml', 'application/pdf']);
@@ -907,7 +1078,7 @@ check('cotação pública não expõe custo; custo só com sessão Admin', () =>
 
 check('pedido configurado recalcula no servidor e grava selections/quote/arte', () => {
   const createOrder = extract(serverSrc, "if (url.pathname === '/api/store/product-orders' && req.method === 'POST')", "if (url.pathname === '/api/store/my-orders'");
-  assert.ok(createOrder.includes('validateArtSelection(art || { mode: selections[artGroup.group_key] }, artGroup)'));
+  assert.ok(createOrder.includes('validateArtSelection(art || { mode: selections[artGroup.group_key] }, artGroup, { siteLogoEligible })'));
   assert.ok(createOrder.includes('const totalCents = quote.saleCents'));
   assert.ok(createOrder.includes('selections, quote, art_mode, art_filename, art_mime, art_data_base64, area_m2'));
   assert.ok(createOrder.includes('quantity: 1,'));
@@ -1407,8 +1578,8 @@ const uniforme0044Groups = [
     opt('bordado', 'Bordado tradicional', 1500, { marginPercent: 69.3 }),
     opt('oversized', 'Oversized', 2000, { marginPercent: 71.5 })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 70, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 2000, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 2000, { costScope: 'total' })] },
 ];
 function podProduct(name, costCents, marginPercent) {
   return {
@@ -1419,7 +1590,7 @@ function podProduct(name, costCents, marginPercent) {
 const podGroups = [
   { key: 'quantidade', label: 'Quantidade', inputType: 'quantity', required: true, sortOrder: 10, minValue: 1, maxValue: 100, options: [] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 20, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true })] },
 ];
 
 check('0044 uniforme: técnicas com custos reais, vendas e lucro líquido após taxa', () => {
@@ -1605,8 +1776,8 @@ const roupa0046Groups = [
   { key: 'tecnica', label: 'Técnica', inputType: 'select', required: true, sortOrder: 50, options: [
     opt('estampa-tradicional', 'Estampa tradicional', 0, { isDefault: true })] },
   { key: 'arte', label: 'Arte', inputType: 'art', required: true, sortOrder: 70, options: [
-    opt('upload', 'Enviar minha arte (upload)', 0, { costScope: 'total', isDefault: true }),
-    opt('criar-com-minha-logo', 'Criar arte com a minha logo', 1500, { costScope: 'total' })] },
+    opt('upload', 'Enviar minha arte pronta', 0, { costScope: 'total', isDefault: true }),
+    opt('criar-com-minha-logo', 'Criar a arte para mim', 1500, { costScope: 'total' })] },
 ];
 
 check('0046 vestuário restante: líquido provado item a item após taxa Uma Penca', () => {
@@ -2013,6 +2184,7 @@ check('serviços próprios: migração 0053 semeia os 22 serviços aprovados com
   assert.ok(migration0053.includes("'addon-bot-whatsapp'"), 'bot ligado ao add-on existente');
   assert.ok(migration0053.includes("CHECK (item_type IN ('service', 'plan', 'partner_product', 'domain', 'own_service'))"), 'constraint de item_type aceita own_service');
   assert.ok(serverSrc.includes("'0053_servicos_proprios_fiverr.sql'"), '0053 registrada no boot');
+  assert.ok(serverSrc.includes("'0054_configurador_arte_matriz.sql'"), '0054 registrada no boot');
   // Categorias novas na vitrine.
   for (const category of ['redes-sociais', 'whatsapp', 'design-marca', 'google-avaliacoes', 'ia-automacao', 'gestao-organizacao']) {
     assert.ok(OWN_SERVICE_CATEGORIES.includes(category), `categoria ${category}`);

@@ -21,6 +21,7 @@ import {
   type StorePricingMode,
   type StoreQuote,
   type StoreQuoteRequest,
+  type StoreQuoteSummaryLine,
   type StoreSegment,
   type StoreTemplate,
 } from '../data/storeCatalog';
@@ -62,6 +63,7 @@ export interface ApiStoreProduct {
   premiumPrices?: { licenseSaleCents: number; installFeeCents: number; withInstallCents: number };
   baseQuantity?: number;
   optionGroups?: StoreOptionGroup[];
+  matrixPrices?: { prices: Record<string, number>; dimGroupKeys: string[]; quantityGroupKey: string } | null;
 }
 
 export type StoreDataSource = 'api' | 'fallback';
@@ -157,6 +159,9 @@ export function mapApiProduct(product: ApiStoreProduct): StoreItem {
     installFeePercent: product.installFeePercent,
     premiumPrices: product.premiumPrices,
     optionGroups: Array.isArray(product.optionGroups) ? product.optionGroups : undefined,
+    matrixPrices: product.matrixPrices?.prices || null,
+    matrixDimGroupKeys: product.matrixPrices?.dimGroupKeys || undefined,
+    matrixQuantityGroupKey: product.matrixPrices?.quantityGroupKey || null,
   };
 }
 
@@ -385,6 +390,10 @@ export function useStoreTemplates(segmentSlug: string): { templates: StoreTempla
 export interface QuoteResult {
   quote?: StoreQuote;
   errors?: string[];
+  /** Combinação da matriz inexistente (sem total). */
+  unavailable?: boolean;
+  /** Combinação escolhida (para orientar a troca quando indisponível). */
+  summary?: StoreQuoteSummaryLine[];
 }
 
 export async function requestQuote(product: StoreItem, request: StoreQuoteRequest): Promise<QuoteResult> {
@@ -395,10 +404,10 @@ export async function requestQuote(product: StoreItem, request: StoreQuoteReques
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
     });
-    const data = (await response.json().catch(() => ({}))) as Partial<StoreQuote> & { error?: string; errors?: string[] };
+    const data = (await response.json().catch(() => ({}))) as Partial<StoreQuote> & { error?: string; errors?: string[]; unavailable?: boolean };
     if (response.status === 400) {
       const errors = Array.isArray(data.errors) && data.errors.length > 0 ? data.errors : [data.error || 'Confira as opções escolhidas.'];
-      return { errors };
+      return { errors, unavailable: data.unavailable === true, summary: Array.isArray(data.summary) ? data.summary : [] };
     }
     if (!response.ok || typeof data.saleCents !== 'number') throw new Error('Quote indisponível');
     return {
@@ -411,12 +420,22 @@ export async function requestQuote(product: StoreItem, request: StoreQuoteReques
         breakdown: Array.isArray(data.breakdown) ? data.breakdown : [{ label: 'Produto', amountCents: data.saleCents }],
         summary: Array.isArray(data.summary) ? data.summary : [],
         estimated: false,
+        unavailable: false,
       },
     };
   } catch {
     return {
       quote: estimateLocalQuote(
-        { salePriceCents: product.priceCents ?? 0, pricingMode: product.pricingMode, baseQuantity: product.baseQuantity, optionGroups: product.optionGroups },
+        {
+          salePriceCents: product.priceCents ?? 0,
+          pricingMode: product.pricingMode,
+          baseQuantity: product.baseQuantity,
+          optionGroups: product.optionGroups,
+          matrixPrices: product.matrixPrices,
+          matrixDimGroupKeys: product.matrixDimGroupKeys,
+          matrixQuantityGroupKey: product.matrixQuantityGroupKey,
+          name: product.name,
+        },
         request,
       ),
     };

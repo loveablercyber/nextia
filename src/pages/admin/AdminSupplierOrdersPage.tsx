@@ -86,6 +86,8 @@ interface SupplierOrder {
   breakdown?: OrderBreakdownItem[];
   artMode?: string | null;
   artFilename?: string | null;
+  artHasFile?: boolean;
+  artBriefing?: { businessName?: string; colors?: string; textInfo?: string } | null;
   areaM2?: number | null;
   licenseStatus?: string | null;
   licenseOrderRef?: string | null;
@@ -199,8 +201,10 @@ const ART_MODE_LABELS: Record<string, string> = {
   uploaded: "Arquivo enviado pelo cliente",
   cliente: "Arquivo enviado pelo cliente",
   enviar: "Arquivo enviado pelo cliente",
-  "site-logo": "Usar a logo do site do cliente",
-  "create-with-logo": "Criar arte com a logo do cliente",
+  "logo-do-site": "Usar a logo do site Nextia do cliente (já cadastrada)",
+  "site-logo": "Usar a logo do site Nextia do cliente (já cadastrada)",
+  "criar-com-minha-logo": "Criar a arte para o cliente",
+  "create-with-logo": "Criar a arte para o cliente",
   template: "Modelo da Nextia",
   modelo: "Modelo da Nextia",
   criar: "Criar arte com a Nextia",
@@ -874,6 +878,20 @@ export default function AdminSupplierOrdersPage() {
                               <span className="font-bold text-slate-600">Arquivo: </span>
                               <span className="font-mono text-slate-800">{order.artFilename}</span>
                             </p>
+                          )}
+                          {order.artBriefing && (order.artBriefing.businessName || order.artBriefing.colors || order.artBriefing.textInfo) && (
+                            <div className="mt-2 rounded-lg border border-violet-200 bg-white p-3 text-sm">
+                              <p className="font-bold text-slate-700">Briefing para criar a arte:</p>
+                              {order.artBriefing.businessName && (
+                                <p className="mt-1"><span className="font-bold text-slate-600">Negócio: </span>{order.artBriefing.businessName}</p>
+                              )}
+                              {order.artBriefing.colors && (
+                                <p className="mt-1"><span className="font-bold text-slate-600">Cores: </span>{order.artBriefing.colors}</p>
+                              )}
+                              {order.artBriefing.textInfo && (
+                                <p className="mt-1 whitespace-pre-wrap"><span className="font-bold text-slate-600">Texto: </span>{order.artBriefing.textInfo}</p>
+                              )}
+                            </div>
                           )}
                           <button
                             onClick={() => void downloadArt(order)}

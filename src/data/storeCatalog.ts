@@ -89,6 +89,12 @@ export interface StoreItem {
   baseQuantity?: number;
   /** Grupos de opções do configurador (produtos parceiros). */
   optionGroups?: StoreOptionGroup[];
+  /** Preços exatos por combinação da matriz (produtos AtualCard): chave 'dim|qtd'. */
+  matrixPrices?: Record<string, number> | null;
+  /** Grupos que formam a dimensão da matriz (ex.: ['tamanho','papel']). */
+  matrixDimGroupKeys?: string[];
+  /** Grupo de quantidade da matriz (ex.: 'quantidade'). */
+  matrixQuantityGroupKey?: string | null;
   /** Serviço próprio estilo Fiverr (entregue pela equipe Nextia). */
   ownService?: import('./ownServices').OwnServiceData;
 }
@@ -600,7 +606,8 @@ export interface StoreOptionGroup {
   options: StoreOption[];
 }
 
-export type StoreArtMode = 'upload' | 'site-logo' | 'create-with-logo';
+/** Chaves reais das opções de arte (banco). */
+export type StoreArtMode = 'upload' | 'criar-com-minha-logo' | 'logo-do-site';
 
 export interface StoreArtSelection {
   mode: StoreArtMode;
@@ -608,6 +615,24 @@ export interface StoreArtSelection {
   mime?: string;
   /** Arquivo em base64 (sem o prefixo data:). */
   dataBase64?: string;
+  /** Briefing do modo "Criar a arte para mim" (logo opcional). */
+  businessName?: string;
+  colors?: string;
+  textInfo?: string;
+}
+
+/** Rótulos claros das opções de arte (Antonio, 21/12/2026). */
+export const ART_MODE_LABELS: Record<StoreArtMode, string> = {
+  upload: 'Enviar minha arte pronta',
+  'criar-com-minha-logo': 'Criar a arte para mim',
+  'logo-do-site': 'Usar a logo do meu site Nextia (já cadastrada)',
+};
+
+/** Rascunhos antigos usavam 'site-logo'/'create-with-logo'. */
+export function normalizeArtMode(mode: string | undefined | null): StoreArtMode {
+  if (mode === 'criar-com-minha-logo' || mode === 'create-with-logo') return 'criar-com-minha-logo';
+  if (mode === 'logo-do-site' || mode === 'site-logo') return 'logo-do-site';
+  return 'upload';
 }
 
 export interface StoreQuoteRequest {
@@ -641,6 +666,8 @@ export interface StoreQuote {
   purchaseMode?: 'com-instalacao' | 'so-modelo';
   /** true quando calculado localmente (API de quote indisponível). */
   estimated?: boolean;
+  /** true quando a combinação da matriz não existe: sem total, sem preço. */
+  unavailable?: boolean;
 }
 
 /** Rascunho do pedido configurado (sessionStorage 'nextia-store-order-draft'). */
@@ -1139,6 +1166,115 @@ export interface EstimableProduct {
   pricingMode?: StorePricingMode;
   baseQuantity?: number;
   optionGroups?: StoreOptionGroup[];
+  matrixPrices?: Record<string, number> | null;
+  matrixDimGroupKeys?: string[];
+  matrixQuantityGroupKey?: string | null;
+  name?: string;
+}
+
+// --- Matriz de preços (produtos AtualCard) -----------------------------------
+// O preço exibido é SEMPRE o da combinação exata (dimensão × quantidade),
+// vindo do servidor em matrixPrices — nunca soma de deltas (Antonio,
+// 21/12/2026). Deltas de grupos fora da matriz (arte etc.) somam com os
+// valores públicos serializados, idênticos aos do motor do servidor.
+
+export function matrixComboKey(
+  product: EstimableProduct,
+  selections: Record<string, string>,
+  overrideGroupKey?: string,
+  overrideOptionKey?: string,
+): string | null {
+  const dimKeys = product.matrixDimGroupKeys || [];
+  const qtyKey = product.matrixQuantityGroupKey;
+  if (!product.matrixPrices || dimKeys.length === 0 || !qtyKey) return null;
+  const pick = (groupKey: string) => (groupKey === overrideGroupKey ? overrideOptionKey : selections[groupKey]);
+  const parts = dimKeys.map(pick);
+  const qty = pick(qtyKey);
+  if (parts.some((part) => !part) || !qty) return null;
+  return [...parts, qty].join('|');
+}
+
+export interface MatrixComboPrice {
+  /** Preço da combinação (dimensão × quantidade). */
+  matrixCents: number;
+  /** Soma dos deltas de grupos fora da matriz (arte etc.). */
+  additiveCents: number;
+  /** Total resultante — idêntico ao total do servidor para a combinação. */
+  totalCents: number;
+  additiveLines: StoreQuoteBreakdownLine[];
+}
+
+export function matrixComboPrice(
+  product: EstimableProduct,
+  selections: Record<string, string>,
+  overrideGroupKey?: string,
+  overrideOptionKey?: string,
+): MatrixComboPrice | null {
+  const key = matrixComboKey(product, selections, overrideGroupKey, overrideOptionKey);
+  if (!key || !product.matrixPrices) return null;
+  const matrixCents = product.matrixPrices[key];
+  if (typeof matrixCents !== 'number') return null;
+  const dimKeys = new Set(product.matrixDimGroupKeys || []);
+  const additiveLines: StoreQuoteBreakdownLine[] = [];
+  let additiveCents = 0;
+  for (const group of product.optionGroups || []) {
+    if (dimKeys.has(group.key) || group.key === product.matrixQuantityGroupKey) continue;
+    if (group.inputType === 'quantity' || group.inputType === 'dimensions') continue;
+    const selectedKey = group.key === overrideGroupKey ? overrideOptionKey : selections[group.key];
+    if (!selectedKey) continue;
+    const option = group.options.find((entry) => entry.key === selectedKey);
+    if (!option) continue;
+    additiveCents += option.saleDeltaCents;
+    if (option.saleDeltaCents !== 0) {
+      additiveLines.push({ label: `${group.label}: ${option.label}`, amountCents: option.saleDeltaCents });
+    }
+  }
+  return { matrixCents, additiveCents, totalCents: matrixCents + additiveCents, additiveLines };
+}
+
+/** Quantidades disponíveis para a dimensão escolhida (orientação de troca). */
+export function matrixAvailableQuantities(product: EstimableProduct, selections: Record<string, string>): StoreOption[] {
+  const qtyGroup = (product.optionGroups || []).find((group) => group.key === product.matrixQuantityGroupKey);
+  if (!qtyGroup) return [];
+  return qtyGroup.options.filter((option) => matrixComboPrice(product, selections, qtyGroup.key, option.key) !== null);
+}
+
+/** Resumo das escolhas a partir das seleções atuais (mesma forma do servidor). */
+export function buildSelectionSummary(
+  groups: StoreOptionGroup[],
+  selections: Record<string, string>,
+  opts: { widthM?: number; heightM?: number } = {},
+): StoreQuoteSummaryLine[] {
+  const summary: StoreQuoteSummaryLine[] = [];
+  for (const group of groups) {
+    const selectedKey = selections[group.key];
+    if (group.inputType === 'dimensions') {
+      if (opts.widthM && opts.heightM) {
+        summary.push({
+          groupKey: group.key,
+          groupLabel: group.label,
+          optionKey: selectedKey || 'custom',
+          label: `${opts.widthM.toLocaleString('pt-BR')} m × ${opts.heightM.toLocaleString('pt-BR')} m`,
+        });
+      }
+      continue;
+    }
+    if (selectedKey === undefined || selectedKey === '') continue;
+    if (group.inputType === 'quantity') {
+      const amount = Math.max(0, Math.floor(Number(selectedKey) || 0));
+      if (amount > 0) summary.push({ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey, label: `${amount} un.` });
+      continue;
+    }
+    const option = group.options.find((entry) => entry.key === selectedKey);
+    if (option) {
+      summary.push({ groupKey: group.key, groupLabel: group.label, optionKey: option.key, label: option.label });
+    } else if (group.inputType === 'toggle') {
+      summary.push({ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey, label: 'Sim' });
+    } else if (group.inputType === 'art') {
+      summary.push({ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey, label: ART_MODE_LABELS[normalizeArtMode(selectedKey)] });
+    }
+  }
+  return summary;
 }
 
 export const MIN_AREA_M2 = 0.5;
@@ -1154,6 +1290,24 @@ export function estimateLocalQuote(product: EstimableProduct, request: StoreQuot
   const pricingMode = product.pricingMode || 'fixed';
   const baseQuantity = product.baseQuantity && product.baseQuantity > 0 ? product.baseQuantity : 1;
   const quantity = Math.max(1, Math.floor(request.quantity || 1));
+
+  // Matriz: preço exato da combinação (sem deltas). Combinação fora da
+  // tabela = indisponível, sem total nem linhas de preço.
+  if (pricingMode === 'matrix') {
+    const summary = buildSelectionSummary(groups, request.selections, { widthM: request.widthM, heightM: request.heightM });
+    const combo = matrixComboPrice(product, request.selections);
+    if (!combo) {
+      return { saleCents: 0, quantity, breakdown: [], summary, estimated: true, unavailable: true };
+    }
+    const comboLabels = summary
+      .filter((line) => (product.matrixDimGroupKeys || []).includes(line.groupKey) || line.groupKey === product.matrixQuantityGroupKey)
+      .map((line) => line.label);
+    const breakdown: StoreQuoteBreakdownLine[] = [
+      { label: comboLabels.length > 0 ? `${product.name || 'Produto'} — ${comboLabels.join(' · ')}` : (product.name || 'Produto'), amountCents: combo.matrixCents },
+      ...combo.additiveLines,
+    ];
+    return { saleCents: combo.totalCents, quantity, breakdown, summary, estimated: true, unavailable: false };
+  }
   const areaM2 = pricingMode === 'per_m2' ? Math.max(computeAreaM2(request.widthM, request.heightM), MIN_AREA_M2) : undefined;
 
   // Fator de escala do preço base e dos deltas 'unit'. Em 'fixed' a
@@ -1176,6 +1330,13 @@ export function estimateLocalQuote(product: EstimableProduct, request: StoreQuot
     if (group.inputType === 'dimensions' || group.inputType === 'art') {
       if (group.inputType === 'dimensions' && request.widthM && request.heightM) {
         summary.push({ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey || 'custom', label: `${request.widthM.toLocaleString('pt-BR')} m × ${request.heightM.toLocaleString('pt-BR')} m` });
+      }
+      if (group.inputType === 'art' && selectedKey) {
+        const artOption = group.options.find((entry) => entry.key === selectedKey);
+        summary.push({ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey, label: artOption?.label || ART_MODE_LABELS[normalizeArtMode(selectedKey)] });
+        if (artOption && artOption.saleDeltaCents !== 0) {
+          breakdown.push({ label: `${group.label}: ${artOption.label}`, amountCents: artOption.saleDeltaCents });
+        }
       }
       continue;
     }

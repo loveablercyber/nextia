@@ -672,7 +672,7 @@ export default function StoreItemPage() {
         <div className="mt-8 hidden gap-3 lg:flex">
           {isProduct ? (
             <button type="button" onClick={scrollToConfigurator} className="inline-flex min-h-14 flex-1 items-center justify-center gap-2 rounded-full bg-[#7b2ff7] px-6 text-lg font-black text-white shadow-lg shadow-violet-600/25 transition hover:bg-[#6825d6]">
-              <Zap className="h-5 w-5" aria-hidden="true" /> Pedir agora
+              <Zap className="h-5 w-5" aria-hidden="true" /> Montar meu pedido
             </button>
           ) : isSiteService ? (
             <>
@@ -713,7 +713,7 @@ export default function StoreItemPage() {
       <div className="fixed inset-x-0 bottom-0 z-40 w-full border-t border-violet-100 bg-white/95 px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-3 backdrop-blur lg:hidden">
         {isProduct ? (
           <button type="button" onClick={scrollToConfigurator} className="flex min-h-14 w-full items-center justify-center gap-2 rounded-full bg-[#7b2ff7] px-6 text-lg font-black text-white shadow-lg shadow-violet-600/25">
-            <Zap className="h-5 w-5" aria-hidden="true" /> Pedir agora
+            <Zap className="h-5 w-5" aria-hidden="true" /> Montar meu pedido
           </button>
         ) : isSiteService ? (
           <div className="flex w-full gap-3">

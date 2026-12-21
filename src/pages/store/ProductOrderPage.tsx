@@ -4,15 +4,9 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Lock, MailWarning, ShieldCheck, Truck } from 'lucide-react';
 import Seo from '../../components/seo/Seo';
 import StoreShell from '../../components/store/StoreShell';
-import { deliveryLabel, formatBRL, isPremiumModel, partnerWarrantyLabel, PREMIUM_CONSENT_TEXT, productionLabel, type StoreQuoteSummaryLine } from '../../data/storeCatalog';
+import { ART_MODE_LABELS, buildSelectionSummary, deliveryLabel, formatBRL, isPremiumModel, normalizeArtMode, partnerWarrantyLabel, PREMIUM_CONSENT_TEXT, productionLabel, type StoreQuoteSummaryLine } from '../../data/storeCatalog';
 import { clearOrderDraft, readOrderDraft, useStoreProduct } from '../../hooks/useStoreProducts';
 import { useAuth } from '../../context/AuthContext';
-
-const ART_MODE_LABELS: Record<string, string> = {
-  upload: 'Arte enviada por você',
-  'site-logo': 'Usar a logo do meu site',
-  'create-with-logo': 'Criar com minha logo',
-};
 
 const UFS = ['AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO', 'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI', 'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO'];
 
@@ -121,6 +115,9 @@ export default function ProductOrderPage() {
           widthM: draft.widthM,
           heightM: draft.heightM,
           art: draft.art,
+          // Trava de divergência: com cotação confirmada pelo servidor, o
+          // pedido só nasce se o total recalculado for o mesmo exibido.
+          expectedTotalCents: draft.quote && !draft.quote.estimated ? draft.quote.saleCents : undefined,
           customerName: customerName.trim(),
           address: {
             cep: cep.replace(/\D/g, ''),
@@ -198,21 +195,13 @@ export default function ProductOrderPage() {
   const quote = draft?.quote;
   const totalCents = quote?.saleCents ?? unitCents * quantity;
 
-  // Atributos escolhidos: usa o resumo do quote; sem quote, monta das seleções.
-  const summaryLines: StoreQuoteSummaryLine[] = quote?.summary?.length
-    ? quote.summary
-    : (product.optionGroups || []).flatMap((group) => {
-        const selectedKey = draft?.selections[group.key];
-        if (!selectedKey) return [];
-        if (group.inputType === 'dimensions') {
-          return draft?.widthM && draft?.heightM
-            ? [{ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey, label: `${draft.widthM.toLocaleString('pt-BR')} m × ${draft.heightM.toLocaleString('pt-BR')} m` }]
-            : [];
-        }
-        if (group.inputType === 'art') return [];
-        const option = group.options.find((entry) => entry.key === selectedKey);
-        return [{ groupKey: group.key, groupLabel: group.label, optionKey: selectedKey, label: option?.label || selectedKey }];
-      });
+  // Atributos escolhidos: montados das seleções do rascunho (a mesma fonte
+  // enviada ao servidor) — resumo, pedido e itens gravados idênticos.
+  const summaryLines: StoreQuoteSummaryLine[] = draft
+    ? buildSelectionSummary(product.optionGroups || [], draft.selections, { widthM: draft.widthM, heightM: draft.heightM })
+    : quote?.summary || [];
+  const artGroupKey = (product.optionGroups || []).find((group) => group.inputType === 'art')?.key;
+  const artMode = draft?.art ? normalizeArtMode(draft.art.mode) : null;
 
   const inputClass = (field: string) =>
     `min-h-12 w-full rounded-2xl border px-4 text-base text-slate-900 outline-none transition focus:border-[#7b2ff7] focus:ring-2 focus:ring-violet-200 ${errors[field] ? 'border-red-300 bg-red-50' : 'border-slate-300 bg-white'}`;
@@ -253,18 +242,27 @@ export default function ProductOrderPage() {
 
           {summaryLines.length > 0 && (
             <dl className="mt-4 space-y-1.5 border-t border-violet-50 pt-4">
-              {summaryLines.map((line) => (
-                <div key={line.groupKey} className="flex flex-wrap gap-x-2 text-base">
-                  <dt className="font-bold text-slate-500">{line.groupLabel}:</dt>
-                  <dd className="font-black text-[#1D0B3D]">{line.label}</dd>
-                </div>
-              ))}
-              {draft?.art && (
+              {summaryLines
+                .filter((line) => line.groupKey !== artGroupKey)
+                .map((line) => (
+                  <div key={line.groupKey} className="flex flex-wrap gap-x-2 text-base">
+                    <dt className="font-bold text-slate-500">{line.groupLabel}:</dt>
+                    <dd className="font-black text-[#1D0B3D]">{line.label}</dd>
+                  </div>
+                ))}
+              {draft?.art && artMode && (
                 <div className="flex flex-wrap gap-x-2 text-base">
                   <dt className="font-bold text-slate-500">Arte:</dt>
                   <dd className="font-black text-[#1D0B3D]">
-                    {ART_MODE_LABELS[draft.art.mode] || draft.art.mode}
-                    {draft.art.fileName && <span className="font-semibold text-slate-600"> · {draft.art.fileName}</span>}
+                    {ART_MODE_LABELS[artMode]}
+                    {draft.art.fileName && <span className="font-semibold text-slate-600"> · arquivo: {draft.art.fileName}</span>}
+                    {artMode === 'criar-com-minha-logo' && (draft.art.businessName || draft.art.colors || draft.art.textInfo) && (
+                      <span className="block font-semibold text-slate-600">
+                        {draft.art.businessName && <>Negócio: {draft.art.businessName} </>}
+                        {draft.art.colors && <>· Cores: {draft.art.colors} </>}
+                        {draft.art.textInfo && <>· Texto: {draft.art.textInfo}</>}
+                      </span>
+                    )}
                   </dd>
                 </div>
               )}

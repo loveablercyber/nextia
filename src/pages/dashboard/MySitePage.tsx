@@ -82,6 +82,7 @@ interface SiteContent {
   whatsapp: string;
   address: string;
   photos: string[];
+  logoUrl: string;
   primaryColorOverride: string;
 }
 
@@ -226,6 +227,7 @@ function normalizeContent(content?: Partial<SiteContent> | null): SiteContent {
     whatsapp: String(content?.whatsapp || ""),
     address: String(content?.address || ""),
     photos: Array.isArray(content?.photos) ? content.photos.map((photo) => String(photo)).slice(0, MAX_PHOTOS) : [],
+    logoUrl: String(content?.logoUrl || ""),
     primaryColorOverride: String(content?.primaryColorOverride || ""),
   };
 }
@@ -709,6 +711,7 @@ export default function MySitePage() {
         whatsapp: content.whatsapp.trim(),
         address: content.address.trim(),
         photos: content.photos.slice(0, MAX_PHOTOS),
+        logoUrl: content.logoUrl.trim(),
         primaryColorOverride: content.primaryColorOverride.trim(),
       },
     };
@@ -1156,6 +1159,26 @@ export default function MySitePage() {
                 </label>
               </div>
               <p className="mt-1 text-sm text-slate-500">Até {MAX_PHOTOS} fotos, cada uma com no máximo 2 MB. A primeira foto é a capa.</p>
+            </div>
+
+            <div>
+              <p className="flex items-center gap-2 text-base font-bold text-slate-700">
+                <Palette className="h-5 w-5 text-[#1677FF]" /> Logo do negócio
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-3">
+                {content.logoUrl && (
+                  <img src={content.logoUrl} alt="Logo do negócio" className="h-14 w-14 rounded-xl border object-contain bg-white p-1" />
+                )}
+                <input
+                  value={content.logoUrl}
+                  onChange={(e) => updateContent({ logoUrl: e.target.value })}
+                  placeholder="Endereço da imagem da sua logo (https://...)"
+                  className="min-h-12 min-w-64 flex-1 rounded-xl border px-3 text-base outline-none focus:border-[#1677FF]"
+                />
+              </div>
+              <p className="mt-1 text-sm text-slate-500">
+                Com a logo cadastrada aqui, você pode usar a opção "Usar a logo do meu site Nextia" ao pedir cartões, panfletos e outros produtos na loja.
+              </p>
             </div>
 
             <div>

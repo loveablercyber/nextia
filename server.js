@@ -1479,6 +1479,10 @@ function serializeSupplierOrder(row, { admin = false } = {}) {
     breakdown: hasQuote && Array.isArray(quote.breakdown) ? quote.breakdown : [],
     artMode: row.art_mode || null,
     artFilename: row.art_filename || null,
+    artHasFile: Boolean(row.art_filename),
+    artBriefing: row.art_briefing && typeof row.art_briefing === 'object'
+      ? row.art_briefing
+      : (typeof row.art_briefing === 'string' ? (() => { try { return JSON.parse(row.art_briefing); } catch { return null; } })() : null),
     areaM2: row.area_m2 === null || row.area_m2 === undefined ? null : Number(row.area_m2),
     status: row.status,
     paymentStatus: row.payment_status,
@@ -1667,6 +1671,7 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
     areaM2: null,
     breakdown: [],
     summary: [],
+    unavailable: false,
     ...extra,
   });
 
@@ -1808,6 +1813,7 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
   // Unidades de cobrança conforme o modo de preço.
   let units = null;
   let matrixCostCents = null;
+  let matrixUnavailable = false;
   if (pricingMode === 'matrix') {
     // Custo exato da combinação dimensão × quantidade (tabela do fornecedor).
     matrixDimOptionKey = matrixDimKeys.length > 0 && matrixDimKeys.every((key) => matrixDimSelections[key])
@@ -1815,6 +1821,9 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
       : null;
     matrixCostCents = storeV2MatrixCostCents(costMatrix, matrixDimOptionKey, quantityOptionKey);
     if (matrixCostCents === null) {
+      // Combinação fora da tabela do fornecedor: sem preço, sem total —
+      // o cliente é orientado a trocar tamanho/quantidade.
+      matrixUnavailable = true;
       if (errors.length === 0) errors.push('Esta combinação não está disponível. Escolha outra quantidade ou variação.');
     } else {
       units = 1;
@@ -1855,7 +1864,7 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
 
   if (errors.length > 0 || units === null || !(units > 0)) {
     if (errors.length === 0) errors.push('Configuração inválida. Revise as opções escolhidas.');
-    return emptyResult({ quantity: quantity || 0, areaM2, summary });
+    return emptyResult({ quantity: quantity || 0, areaM2, summary, unavailable: matrixUnavailable });
   }
 
   for (const { option } of appliedOptions) {
@@ -1875,33 +1884,82 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
 
   const effectiveMarginPercent = marginOverride !== null ? marginOverride : marginPercent;
   const marginFactor = 1 + effectiveMarginPercent / 100;
-  let saleCents = Math.ceil(costCents * marginFactor);
   // Margin Guard: nunca abaixo do custo + margem mínima, nem abaixo de R$ 1,00.
   // Com taxa de fornecedor sobre o lucro (Uma Penca), o piso sobe para que o
   // lucro LÍQUIDO (após 18% + R$ 1/peça) ainda cubra a margem mínima.
   const pieces = Math.max(1, Math.round(quantity || 1));
   const guardFloorCents = supplierFeeFloorCents(costCents, pieces);
-  saleCents = Math.max(saleCents, guardFloorCents, 100);
-  if (saleRounding === '90') saleCents = Math.max(roundSaleTo90(saleCents), guardFloorCents);
-  const supplierFeeCents = supplierFeeFor(saleCents, costCents, pieces);
 
   const breakdown = [];
-  let baseSaleCents = Math.round(effectiveBaseCostCents * units * marginFactor);
-  const optionLines = [];
-  for (const { group, option } of appliedOptions) {
-    const delta = storeV2OptionDelta(option);
-    const appliedDeltaCents = storeV2OptionScope(option) === 'total' ? delta : delta * units;
-    const deltaSaleCents = Math.round(appliedDeltaCents * marginFactor);
-    if (deltaSaleCents !== 0) {
-      optionLines.push({
-        label: `${storeV2GroupLabel(group)}: ${String(option.label || storeV2OptionKey(option))}`,
-        amountCents: deltaSaleCents,
-      });
+  let saleCents;
+  if (pricingMode === 'matrix') {
+    // Matriz (Antonio, 21/12/2026): o preço é o da COMBINAÇÃO exata
+    // (dimensão × quantidade) — nunca soma de deltas relativos a um padrão.
+    // A parte da matriz usa a margem das opções de dimensão/quantidade
+    // (última na ordem dos grupos); deltas de outros grupos (arte etc.)
+    // somam com a mesma fórmula pública serializada, para o preço exibido
+    // em cada opção ser idêntico ao total do servidor.
+    let matrixMarginOverride = null;
+    for (const { group, option } of appliedOptions) {
+      const groupKey = storeV2GroupKey(group);
+      if (!matrixDimKeys.includes(groupKey) && storeV2GroupType(group) !== 'quantity_select') continue;
+      const optionMargin = storeV2OptionMargin(option);
+      if (optionMargin !== null) matrixMarginOverride = optionMargin;
     }
+    const matrixPartCents = matrixSaleCents(
+      matrixCostCents,
+      matrixMarginOverride !== null ? matrixMarginOverride : marginPercent,
+      minMarginPercent,
+      saleRounding,
+    );
+    const additiveLines = [];
+    let additiveTotalCents = 0;
+    for (const { group, option } of appliedOptions) {
+      const groupKey = storeV2GroupKey(group);
+      if (matrixDimKeys.includes(groupKey) || storeV2GroupType(group) === 'quantity_select') continue;
+      const delta = storeV2OptionDelta(option);
+      const appliedDeltaCents = storeV2OptionScope(option) === 'total' ? delta : delta * units;
+      const deltaSaleCents = matrixAdditiveSaleCents(appliedDeltaCents, storeV2OptionMargin(option), marginPercent, minMarginPercent);
+      additiveTotalCents += deltaSaleCents;
+      if (deltaSaleCents !== 0) {
+        additiveLines.push({
+          label: `${storeV2GroupLabel(group)}: ${String(option.label || storeV2OptionKey(option))}`,
+          amountCents: deltaSaleCents,
+        });
+      }
+    }
+    saleCents = Math.max(matrixPartCents + additiveTotalCents, guardFloorCents, 100);
+    const matrixQtyGroup = groupList.find((g) => storeV2GroupType(g) === 'quantity_select');
+    const matrixQtyGroupKey = matrixQtyGroup ? storeV2GroupKey(matrixQtyGroup) : null;
+    const comboLabels = summary
+      .filter((line) => matrixDimKeys.includes(line.groupKey) || line.groupKey === matrixQtyGroupKey)
+      .map((line) => line.label);
+    breakdown.push(
+      { label: comboLabels.length > 0 ? `${productName} — ${comboLabels.join(' · ')}` : productName, amountCents: saleCents - additiveTotalCents },
+      ...additiveLines,
+    );
+  } else {
+    saleCents = Math.ceil(costCents * marginFactor);
+    saleCents = Math.max(saleCents, guardFloorCents, 100);
+    if (saleRounding === '90') saleCents = Math.max(roundSaleTo90(saleCents), guardFloorCents);
+    let baseSaleCents = Math.round(effectiveBaseCostCents * units * marginFactor);
+    const optionLines = [];
+    for (const { group, option } of appliedOptions) {
+      const delta = storeV2OptionDelta(option);
+      const appliedDeltaCents = storeV2OptionScope(option) === 'total' ? delta : delta * units;
+      const deltaSaleCents = Math.round(appliedDeltaCents * marginFactor);
+      if (deltaSaleCents !== 0) {
+        optionLines.push({
+          label: `${storeV2GroupLabel(group)}: ${String(option.label || storeV2OptionKey(option))}`,
+          amountCents: deltaSaleCents,
+        });
+      }
+    }
+    const linesTotal = optionLines.reduce((sum, line) => sum + line.amountCents, 0);
+    baseSaleCents += saleCents - (baseSaleCents + linesTotal);
+    breakdown.push({ label: `${productName} (base)`, amountCents: baseSaleCents }, ...optionLines);
   }
-  const linesTotal = optionLines.reduce((sum, line) => sum + line.amountCents, 0);
-  baseSaleCents += saleCents - (baseSaleCents + linesTotal);
-  breakdown.push({ label: `${productName} (base)`, amountCents: baseSaleCents }, ...optionLines);
+  const supplierFeeCents = supplierFeeFor(saleCents, costCents, pieces);
 
   return {
     ok: true,
@@ -1916,31 +1974,62 @@ function computeStoreQuote(product, groups, selections, opts = {}) {
     areaM2,
     breakdown,
     summary,
+    unavailable: false,
   };
 }
 
-// Valida a arte escolhida para um grupo 'art'. art: {mode, fileName, mime,
-// dataBase64}. Retorna {ok, error}. Modos sem arquivo não exigem upload.
-function validateArtSelection(art, artGroup) {
+// Valida a arte escolhida para um grupo 'art' (Antonio, 21/12/2026):
+// - 'upload' (Enviar minha arte pronta): arquivo obrigatório e válido.
+// - 'criar-com-minha-logo' (Criar a arte para mim): a equipe monta a arte;
+//   a logo é OPCIONAL — vale enviar a logo OU informar nome do negócio,
+//   cores e texto (briefing). Arquivo enviado é validado e gravado.
+// - 'logo-do-site' (Usar a logo do meu site Nextia): só para cliente com
+//   site Nextia e logo cadastrada (siteLogoEligible calculado no pedido).
+// art: {mode, fileName, mime, dataBase64, businessName, colors, textInfo}.
+function validateArtSelection(art, artGroup, { siteLogoEligible = true } = {}) {
   if (!artGroup) return { ok: true, error: null };
   const source = art && typeof art === 'object' ? art : {};
   const activeOptions = (Array.isArray(artGroup.options) ? artGroup.options : []).filter(storeV2OptionActive);
-  const mode = String(source.mode || '').trim() || storeV2OptionKey(activeOptions.find(storeV2OptionIsDefault) || {});
+  const mode = normalizeArtMode(source.mode) || storeV2OptionKey(activeOptions.find(storeV2OptionIsDefault) || {});
   if (!mode) return { ok: false, error: 'Escolha como quer enviar a arte da personalização.' };
   if (activeOptions.length > 0 && !activeOptions.some((option) => storeV2OptionKey(option) === mode)) {
     return { ok: false, error: 'Opção de arte inválida. Atualize a página e tente de novo.' };
   }
-  if (mode !== 'upload') return { ok: true, error: null };
-  const fileName = String(source.fileName || '').trim();
-  const mime = String(source.mime || '').trim().toLowerCase();
-  let dataBase64 = String(source.dataBase64 || '');
-  if (dataBase64.startsWith('data:')) dataBase64 = dataBase64.slice(dataBase64.indexOf(',') + 1);
-  dataBase64 = dataBase64.replace(/\s+/g, '');
-  if (!fileName) return { ok: false, error: 'Envie o arquivo da sua arte (PNG, JPG, SVG ou PDF).' };
-  if (!STORE_ART_MIME_TYPES.includes(mime)) return { ok: false, error: 'Formato de arte não aceito. Envie PNG, JPG, SVG ou PDF.' };
-  if (!dataBase64) return { ok: false, error: 'Envie o arquivo da sua arte (PNG, JPG, SVG ou PDF).' };
-  if (dataBase64.length > STORE_ART_MAX_BASE64_CHARS) return { ok: false, error: 'A arte é muito grande. Envie um arquivo de até 5 MB.' };
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)) return { ok: false, error: 'Arquivo de arte inválido. Tente enviar novamente.' };
+  const validateFile = () => {
+    const fileName = String(source.fileName || '').trim();
+    const mime = String(source.mime || '').trim().toLowerCase();
+    let dataBase64 = String(source.dataBase64 || '');
+    if (dataBase64.startsWith('data:')) dataBase64 = dataBase64.slice(dataBase64.indexOf(',') + 1);
+    dataBase64 = dataBase64.replace(/\s+/g, '');
+    if (!fileName) return 'Envie o arquivo da sua arte (PNG, JPG, SVG ou PDF).';
+    if (!STORE_ART_MIME_TYPES.includes(mime)) return 'Formato de arte não aceito. Envie PNG, JPG, SVG ou PDF.';
+    if (!dataBase64) return 'Envie o arquivo da sua arte (PNG, JPG, SVG ou PDF).';
+    if (dataBase64.length > STORE_ART_MAX_BASE64_CHARS) return 'A arte é muito grande. Envie um arquivo de até 5 MB.';
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)) return 'Arquivo de arte inválido. Tente enviar novamente.';
+    return null;
+  };
+  if (mode === 'upload') {
+    const error = validateFile();
+    return error ? { ok: false, error } : { ok: true, error: null };
+  }
+  if (mode === 'logo-do-site') {
+    if (!siteLogoEligible) {
+      return { ok: false, error: 'A opção "Usar a logo do meu site Nextia" é só para quem já tem site Nextia com logo cadastrada. Envie sua arte pronta ou peça para criarmos a arte para você.' };
+    }
+    return { ok: true, error: null };
+  }
+  if (mode === 'criar-com-minha-logo') {
+    const hasFile = Boolean(String(source.fileName || '').trim() || String(source.dataBase64 || '').trim());
+    if (hasFile) {
+      const error = validateFile();
+      return error ? { ok: false, error } : { ok: true, error: null };
+    }
+    const briefing = sanitizeArtBriefing(source);
+    if (!briefing || (!briefing.businessName && !briefing.textInfo)) {
+      return { ok: false, error: 'Para criarmos a arte para você, informe o nome do negócio e o texto que deve aparecer — ou envie a sua logo.' };
+    }
+    return { ok: true, error: null };
+  }
   return { ok: true, error: null };
 }
 
@@ -2160,7 +2249,7 @@ function quoteSummaryShort(summary, maxLength = 120) {
   return joined.length > maxLength ? `${joined.slice(0, maxLength - 1)}…` : joined;
 }
 
-// Venda de uma combinação da matriz (para deltas públicos exatos).
+// Venda de uma combinação da matriz (custo exato da combinação + margem).
 function matrixSaleCents(costCents, marginPercent, minMarginPercent, saleRounding) {
   let sale = Math.ceil(costCents * (1 + storeV2Number(marginPercent) / 100));
   sale = Math.max(sale, Math.ceil(costCents * (1 + storeV2Number(minMarginPercent, 25) / 100)), 100);
@@ -2168,76 +2257,136 @@ function matrixSaleCents(costCents, marginPercent, minMarginPercent, saleRoundin
   return sale;
 }
 
+// Delta de venda de opção FORA da matriz em produto de matriz (ex.: criar
+// arte). Usa a maior margem entre a da opção/produto e a mínima, com teto —
+// a mesma fórmula no motor e na serialização pública, para o preço exibido
+// na opção somar exatamente ao total do servidor.
+function matrixAdditiveSaleCents(deltaCostCents, optionMargin, productMargin, minMarginPercent) {
+  const margin = Math.max(optionMargin ?? storeV2Number(productMargin, 40), storeV2Number(minMarginPercent, 25));
+  return Math.ceil(storeV2Number(deltaCostCents) * (1 + margin / 100));
+}
+
+// Preços públicos de TODAS as combinações da matriz (só venda, nunca custo):
+// { prices: { 'dim|qtd': centavos }, dimGroupKeys, quantityGroupKey }.
+// Combinação ausente = indisponível. O configurador exibe o preço final da
+// combinação resultante em cada opção (Antonio, 21/12/2026) — sem deltas.
+function buildMatrixSalePrices(groups, marginPercent, pricing = {}) {
+  if (!pricing || pricing.pricingMode !== 'matrix') return null;
+  const costMatrix = storeV2CostMatrix(pricing);
+  if (!costMatrix) return null;
+  const dimKeys = String(pricing.matrixGroupKey || '').split('+').map((key) => key.trim()).filter(Boolean);
+  const saleRounding = pricing.saleRounding === '90' ? '90' : 'none';
+  const minMarginPercent = storeV2Number(pricing.minMarginPercent, 25);
+  const groupList = (Array.isArray(groups) ? groups : [])
+    .filter((group) => group && group.active !== false)
+    .slice()
+    .sort((a, b) => storeV2Number(a.sortOrder ?? a.sort_order) - storeV2Number(b.sortOrder ?? b.sort_order));
+  const dimGroups = dimKeys.map((key) => groupList.find((g) => storeV2GroupKey(g) === key)).filter(Boolean);
+  const qtyGroup = groupList.find((g) => storeV2GroupType(g) === 'quantity_select');
+  if (dimKeys.length === 0 || dimGroups.length !== dimKeys.length || !qtyGroup) return null;
+  let dimCombos = [[]];
+  for (const dimGroup of dimGroups) {
+    const options = (Array.isArray(dimGroup.options) ? dimGroup.options : []).filter(storeV2OptionActive);
+    const next = [];
+    for (const combo of dimCombos) {
+      for (const option of options) next.push([...combo, { group: dimGroup, option }]);
+    }
+    dimCombos = next;
+  }
+  const prices = {};
+  for (const combo of dimCombos) {
+    const dimKey = combo.map(({ option }) => storeV2OptionKey(option)).join('|');
+    for (const qtyOption of (Array.isArray(qtyGroup.options) ? qtyGroup.options : []).filter(storeV2OptionActive)) {
+      const qtyKey = storeV2OptionKey(qtyOption);
+      const cost = storeV2MatrixCostCents(costMatrix, dimKey, qtyKey);
+      if (cost === null) continue;
+      // Mesma regra do motor: última margem (ordem dos grupos) entre as
+      // opções de dimensão/quantidade da combinação.
+      const comboByGroup = new Map(combo.map(({ group, option }) => [storeV2GroupKey(group), option]));
+      comboByGroup.set(storeV2GroupKey(qtyGroup), qtyOption);
+      let margin = null;
+      for (const group of groupList) {
+        const option = comboByGroup.get(storeV2GroupKey(group));
+        if (!option) continue;
+        const optionMargin = storeV2OptionMargin(option);
+        if (optionMargin !== null) margin = optionMargin;
+      }
+      prices[`${dimKey}|${qtyKey}`] = matrixSaleCents(cost, margin ?? marginPercent, minMarginPercent, saleRounding);
+    }
+  }
+  return { prices, dimGroupKeys: dimKeys, quantityGroupKey: storeV2GroupKey(qtyGroup) };
+}
+
+// Modos de arte canônicos (chaves do banco). Rascunhos antigos do cliente
+// usavam 'site-logo'/'create-with-logo' — normaliza para as chaves reais.
+const STORE_ART_MODE_ALIASES = { 'site-logo': 'logo-do-site', 'create-with-logo': 'criar-com-minha-logo' };
+function normalizeArtMode(mode) {
+  const key = String(mode || '').trim().slice(0, 100);
+  return STORE_ART_MODE_ALIASES[key] || key;
+}
+
+// Briefing da arte criada pela equipe (modo 'criar-com-minha-logo'): nome do
+// negócio, cores e texto — a logo é opcional nesse fluxo (Antonio,
+// 21/12/2026). Retorna null quando nada foi informado.
+function sanitizeArtBriefing(art) {
+  const source = art && typeof art === 'object' ? art : {};
+  const briefing = {
+    businessName: storeV2CleanText(source.businessName, 120),
+    colors: storeV2CleanText(source.colors, 120),
+    textInfo: storeV2CleanText(source.textInfo, 500),
+  };
+  return (briefing.businessName || briefing.colors || briefing.textInfo) ? briefing : null;
+}
+
+// O resumo exibido ao cliente precisa ser idêntico às seleções gravadas no
+// pedido (Antonio, 21/12/2026): cada linha do resumo com optionKey deve
+// bater com a seleção do mesmo grupo.
+function summaryMatchesSelections(summary, selections) {
+  const chosen = selections && typeof selections === 'object' ? selections : {};
+  return (Array.isArray(summary) ? summary : []).every((line) => {
+    if (!line || line.optionKey === null || line.optionKey === undefined) return true;
+    return String(chosen[line.groupKey] ?? '') === String(line.optionKey);
+  });
+}
+
+// Seleções gravadas no pedido: derivadas do resumo da cotação do servidor
+// (defaults já resolvidos), nunca do corpo cru do cliente — resumo, itens
+// do pedido e preço nascem da mesma fonte.
+function buildStoredSelections(quote, { widthM, heightM } = {}) {
+  const stored = {};
+  for (const line of (Array.isArray(quote?.summary) ? quote.summary : [])) {
+    if (line && line.optionKey !== null && line.optionKey !== undefined) stored[line.groupKey] = String(line.optionKey);
+  }
+  if (quote?.purchaseMode) stored.modoCompra = quote.purchaseMode;
+  stored.quantity = quote?.quantity || 1;
+  if (widthM !== undefined && widthM !== null && Number.isFinite(Number(widthM))) stored.widthM = Number(widthM);
+  if (heightM !== undefined && heightM !== null && Number.isFinite(Number(heightM))) stored.heightM = Number(heightM);
+  return stored;
+}
+
 // Grupos/opções para a API. Público: só delta de VENDA (nunca custo).
 // Admin (includeCost): custo, ativo, ordem e ids para edição.
 // pricing: {pricingMode, costMatrix, matrixGroupKey, saleRounding,
-// minMarginPercent} — no modo matriz o delta público é a diferença exata de
-// venda ao trocar só aquela opção a partir da combinação padrão.
+// minMarginPercent} — no modo matriz, dimensão/quantidade NÃO têm delta:
+// o preço de cada combinação vai em matrixPrices (buildMatrixSalePrices) e
+// o configurador exibe o preço final da combinação (Antonio, 21/12/2026).
+// Opções fora da matriz (arte etc.) mantêm delta pela fórmula aditiva do
+// motor, para somarem exatamente ao total do servidor.
 function serializeOptionGroups(groups, marginPercent, { includeCost = false, pricing = null } = {}) {
   const pricingMode = pricing?.pricingMode || 'fixed';
   const costMatrix = pricingMode === 'matrix' ? storeV2CostMatrix(pricing) : null;
   const matrixGroupKey = String(pricing?.matrixGroupKey || '');
-  const saleRounding = pricing?.saleRounding === '90' ? '90' : 'none';
   const minMarginPercent = storeV2Number(pricing?.minMarginPercent, 25);
-  let matrixDefaultSale = null;
-  let matrixDimDefaultKey = null;
-  let matrixQtyDefaultKey = null;
-  let matrixDimDefaultOption = null;
-  let matrixQtyDefaultOption = null;
   // Dimensão pode ser composta ('tamanho+papel'): a chave da linha junta as
   // opções com '|' na ordem declarada em matrixGroupKey.
   const matrixDimKeys = matrixGroupKey.split('+').map((key) => key.trim()).filter(Boolean);
-  const matrixDimDefaultKeyByGroup = {};
-  let matrixDimDefaultMargin = null;
-  if (costMatrix) {
-    const groupList = Array.isArray(groups) ? groups : [];
-    const dimGroups = matrixDimKeys
-      .map((key) => groupList.find((g) => storeV2GroupKey(g) === key))
-      .filter(Boolean);
-    const qtyGroup = groupList.find((g) => storeV2GroupType(g) === 'quantity_select');
-    const dimDefaultOptions = dimGroups.map(
-      (g) => (g.options || []).find(storeV2OptionIsDefault) || (g.options || [])[0] || null,
-    );
-    dimGroups.forEach((g, index) => {
-      matrixDimDefaultKeyByGroup[storeV2GroupKey(g)] = dimDefaultOptions[index]
-        ? storeV2OptionKey(dimDefaultOptions[index])
-        : null;
-    });
-    matrixDimDefaultOption = dimDefaultOptions[0] || null;
-    matrixQtyDefaultOption = (qtyGroup?.options || []).find(storeV2OptionIsDefault) || (qtyGroup?.options || [])[0] || null;
-    matrixDimDefaultKey = dimGroups.length === matrixDimKeys.length
-      && matrixDimKeys.every((key) => matrixDimDefaultKeyByGroup[key])
-      ? matrixDimKeys.map((key) => matrixDimDefaultKeyByGroup[key]).join('|')
-      : null;
-    matrixQtyDefaultKey = matrixQtyDefaultOption ? storeV2OptionKey(matrixQtyDefaultOption) : null;
-    for (const dimOption of dimDefaultOptions) {
-      const dimMargin = storeV2OptionMargin(dimOption);
-      if (dimMargin !== null) { matrixDimDefaultMargin = dimMargin; break; }
-    }
-    const defaultCost = storeV2MatrixCostCents(costMatrix, matrixDimDefaultKey, matrixQtyDefaultKey);
-    if (defaultCost !== null) {
-      const defaultMargin = storeV2OptionMargin(matrixQtyDefaultOption) ?? matrixDimDefaultMargin ?? marginPercent;
-      matrixDefaultSale = matrixSaleCents(defaultCost, defaultMargin, minMarginPercent, saleRounding);
-    }
-  }
   const matrixOptionSaleDelta = (group, option) => {
-    if (!costMatrix || matrixDefaultSale === null) return null;
+    if (!costMatrix) return null;
     const groupKey = storeV2GroupKey(group);
     const isDim = matrixDimKeys.includes(groupKey);
     const isQty = storeV2GroupType(group) === 'quantity_select';
-    if (!isDim && !isQty) return null;
-    const dimKey = matrixDimKeys.every((key) => (key === groupKey ? storeV2OptionKey(option) : matrixDimDefaultKeyByGroup[key]))
-      ? matrixDimKeys.map((key) => (key === groupKey ? storeV2OptionKey(option) : matrixDimDefaultKeyByGroup[key])).join('|')
-      : null;
-    const qtyKey = isQty ? storeV2OptionKey(option) : matrixQtyDefaultKey;
-    const cost = storeV2MatrixCostCents(costMatrix, dimKey, qtyKey);
-    if (cost === null) return null;
-    // Mesma regra do motor: a margem da opção de quantidade (última na ordem
-    // dos grupos) prevalece; sem ela, vale a da dimensão ou a do produto.
-    const qtyMargin = isQty ? storeV2OptionMargin(option) : storeV2OptionMargin(matrixQtyDefaultOption);
-    const dimMargin = isDim ? storeV2OptionMargin(option) : matrixDimDefaultMargin;
-    const margin = qtyMargin ?? dimMargin ?? marginPercent;
-    return matrixSaleCents(cost, margin, minMarginPercent, saleRounding) - matrixDefaultSale;
+    if (isDim || isQty) return 0;
+    return matrixAdditiveSaleCents(storeV2OptionDelta(option), storeV2OptionMargin(option), marginPercent, minMarginPercent);
   };
   return (Array.isArray(groups) ? groups : [])
     .slice()
@@ -2531,6 +2680,7 @@ function normalizeSiteContentView(content, theme) {
     whatsapp: String(source.whatsapp || '').replace(/\D/g, '').slice(0, 15),
     address: storeV2CleanText(source.address, 200),
     photos: (Array.isArray(source.photos) ? source.photos : []).map((url) => String(url || '').trim().slice(0, 500)).filter(Boolean).slice(0, 12),
+    logoUrl: /^(https?:\/\/|\/)/.test(String(source.logoUrl || '').trim()) ? String(source.logoUrl).trim().slice(0, 500) : '',
     primaryColorOverride: STORE_HEX_COLOR_PATTERN.test(String(source.primaryColorOverride || ''))
       ? source.primaryColorOverride
       : (STORE_HEX_COLOR_PATTERN.test(String(theme?.primaryColor || '')) ? theme.primaryColor : null),
@@ -2562,6 +2712,8 @@ function validateSiteContent(content) {
   if (source.address !== undefined && String(source.address).length > 200) errors.push('O endereço pode ter no máximo 200 caracteres.');
   if (source.primaryColorOverride !== undefined && source.primaryColorOverride !== null && source.primaryColorOverride !== ''
     && !STORE_HEX_COLOR_PATTERN.test(String(source.primaryColorOverride))) errors.push('Cor principal inválida. Use o formato #RRGGBB.');
+  if (source.logoUrl !== undefined && source.logoUrl !== null && String(source.logoUrl).trim() !== ''
+    && !/^(https?:\/\/|\/)/.test(String(source.logoUrl).trim())) errors.push('A logo deve ser um endereço http(s) ou caminho do site.');
   if (errors.length > 0) return { ok: false, errors, content: null };
   return { ok: true, errors: [], content: normalizeSiteContentView(source, null) };
 }
@@ -2967,7 +3119,7 @@ function nextOwnServiceCycleWindow(periodStartIso) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -3251,6 +3403,18 @@ async function resolveClientSite(client, userId) {
     }
   }
   return { preview, siteInstance, source: resolveSiteSource(siteInstance, preview) };
+}
+
+// Logo cadastrada no site Nextia do cliente (content.logoUrl) — requisito
+// da opção de arte "Usar a logo do meu site Nextia (já cadastrada)".
+function clientSiteLogoUrl(resolved) {
+  if (!resolved) return '';
+  const { preview, siteInstance, source } = resolved;
+  const isActiveSite = source === 'site' && siteInstance?.lifecycle_status === 'active';
+  const content = (isActiveSite && siteInstance?.content && Object.keys(siteInstance.content).length > 0)
+    ? siteInstance.content
+    : preview?.content;
+  return String(content?.logoUrl || '').trim();
 }
 
 async function serializeClientSite(client, resolved) {
@@ -5614,14 +5778,15 @@ async function handleCatalogApi(req, res, url) {
       );
       const groupsByProduct = await loadStoreOptionGroups(client, result.rows.map((row) => row.id));
       return json(res, 200, {
-        products: result.rows.map((row) => ({
-          ...serializeStoreProduct(row),
-          optionGroups: serializeOptionGroups(
-            (groupsByProduct.get(row.id) || []).filter((group) => group.active !== false),
-            Number(row.margin_percent ?? 40),
-            { pricing: { pricingMode: row.pricing_mode, costMatrix: row.cost_matrix, matrixGroupKey: row.matrix_group_key, saleRounding: row.sale_rounding, minMarginPercent: row.min_margin_percent } },
-          ),
-        })),
+        products: result.rows.map((row) => {
+          const groups = (groupsByProduct.get(row.id) || []).filter((group) => group.active !== false);
+          const pricing = { pricingMode: row.pricing_mode, costMatrix: row.cost_matrix, matrixGroupKey: row.matrix_group_key, saleRounding: row.sale_rounding, minMarginPercent: row.min_margin_percent };
+          return {
+            ...serializeStoreProduct(row),
+            optionGroups: serializeOptionGroups(groups, Number(row.margin_percent ?? 40), { pricing }),
+            matrixPrices: buildMatrixSalePrices(groups, Number(row.margin_percent ?? 40), pricing),
+          };
+        }),
       });
     }
 
@@ -5638,14 +5803,13 @@ async function handleCatalogApi(req, res, url) {
       if (!result.rows[0]) return json(res, 404, { error: 'Produto não encontrado.' });
       const productRow = result.rows[0];
       const groupsByProduct = await loadStoreOptionGroups(client, [productRow.id]);
+      const productGroups = (groupsByProduct.get(productRow.id) || []).filter((group) => group.active !== false);
+      const productPricing = { pricingMode: productRow.pricing_mode, costMatrix: productRow.cost_matrix, matrixGroupKey: productRow.matrix_group_key, saleRounding: productRow.sale_rounding, minMarginPercent: productRow.min_margin_percent };
       return json(res, 200, {
         product: {
           ...serializeStoreProduct(productRow),
-          optionGroups: serializeOptionGroups(
-            (groupsByProduct.get(productRow.id) || []).filter((group) => group.active !== false),
-            Number(productRow.margin_percent ?? 40),
-            { pricing: { pricingMode: productRow.pricing_mode, costMatrix: productRow.cost_matrix, matrixGroupKey: productRow.matrix_group_key, saleRounding: productRow.sale_rounding, minMarginPercent: productRow.min_margin_percent } },
-          ),
+          optionGroups: serializeOptionGroups(productGroups, Number(productRow.margin_percent ?? 40), { pricing: productPricing }),
+          matrixPrices: buildMatrixSalePrices(productGroups, Number(productRow.margin_percent ?? 40), productPricing),
         },
       });
     }
@@ -5675,7 +5839,7 @@ async function handleCatalogApi(req, res, url) {
         return json(res, 200, { ok: true, quote: publicQuote });
       }
       const artGroup = groups.find((group) => group.input_type === 'art');
-      if (artGroup && body.art?.mode) selections[artGroup.group_key] = String(body.art.mode).trim().slice(0, 100);
+      if (artGroup && body.art?.mode) selections[artGroup.group_key] = normalizeArtMode(body.art.mode);
       const quote = computeStoreQuote(product, groups, selections, {
         quantity: body.quantity,
         widthM: body.widthM,
@@ -5687,7 +5851,14 @@ async function handleCatalogApi(req, res, url) {
         if (!artCheck.ok) errors.push(artCheck.error);
       }
       if (!quote.ok || errors.length > 0) {
-        return json(res, 400, { error: errors[0] || 'Configuração inválida.', errors });
+        // Combinação indisponível: sem total nem linhas de preço — o cliente
+        // recebe o aviso, a combinação escolhida e a orientação de troca.
+        return json(res, 400, {
+          error: errors[0] || 'Configuração inválida.',
+          errors,
+          unavailable: quote.unavailable === true,
+          summary: quote.summary || [],
+        });
       }
       const publicQuote = {
         saleCents: quote.saleCents,
@@ -5734,7 +5905,8 @@ async function handleCatalogApi(req, res, url) {
       const selections = sanitizeStoreSelections(body.selections);
       const artGroup = groups.find((group) => group.input_type === 'art');
       const art = body.art && typeof body.art === 'object' ? body.art : null;
-      if (artGroup && art?.mode) selections[artGroup.group_key] = String(art.mode).trim().slice(0, 100);
+      if (artGroup && art?.mode) selections[artGroup.group_key] = normalizeArtMode(art.mode);
+      if (artGroup && selections[artGroup.group_key]) selections[artGroup.group_key] = normalizeArtMode(selections[artGroup.group_key]);
       if (groups.length === 0) {
         // Produto simples (sem configuração): mantém o limite clássico da V1.
         const quantity = body.quantity === undefined ? 1 : Number(body.quantity);
@@ -5743,7 +5915,14 @@ async function handleCatalogApi(req, res, url) {
         }
       }
       if (artGroup) {
-        const artCheck = validateArtSelection(art || { mode: selections[artGroup.group_key] }, artGroup);
+        // "Usar a logo do meu site Nextia" só vale com site Nextia e logo
+        // cadastrada — verificado no servidor, nunca só na tela.
+        let siteLogoEligible = true;
+        if ((selections[artGroup.group_key] || normalizeArtMode(art?.mode)) === 'logo-do-site') {
+          const resolvedSite = await resolveClientSite(client, sessionProfile.id);
+          siteLogoEligible = clientSiteLogoUrl(resolvedSite) !== '';
+        }
+        const artCheck = validateArtSelection(art || { mode: selections[artGroup.group_key] }, artGroup, { siteLogoEligible });
         if (!artCheck.ok) return json(res, 400, { error: artCheck.error, errors: [artCheck.error] });
       }
       const quote = product.source
@@ -5766,7 +5945,22 @@ async function handleCatalogApi(req, res, url) {
         widthM: body.widthM,
         heightM: body.heightM,
       });
-      if (!quote.ok) return json(res, 400, { error: quote.errors[0] || 'Configuração inválida.', errors: quote.errors });
+      if (!quote.ok) return json(res, 400, { error: quote.errors[0] || 'Configuração inválida.', errors: quote.errors, unavailable: quote.unavailable === true });
+
+      // Divergência resumo × pedido (Antonio, 21/12/2026): o servidor
+      // recalcula tudo das seleções; se o total que o cliente viu difere do
+      // recalculado, o pedido não nasce com preço divergente — o cliente
+      // confere o resumo atualizado e tenta de novo.
+      if (body.expectedTotalCents !== undefined && body.expectedTotalCents !== null
+        && Number.isFinite(Number(body.expectedTotalCents)) && Number(body.expectedTotalCents) !== quote.saleCents) {
+        return json(res, 409, {
+          error: 'O preço foi atualizado pelo servidor. Confira o resumo do pedido e tente de novo.',
+          errors: ['O preço foi atualizado pelo servidor. Confira o resumo do pedido e tente de novo.'],
+          totalCents: quote.saleCents,
+          summary: quote.summary,
+          breakdown: quote.breakdown,
+        });
+      }
 
       // Modelo premium: a licença Personal fica na conta TemplateMonster do
       // cliente — o pedido exige o consentimento de criação da conta.
@@ -5779,13 +5973,15 @@ async function handleCatalogApi(req, res, url) {
       const totalCents = quote.saleCents;
       const quantity = quote.quantity;
       const summaryShort = quoteSummaryShort(quote.summary);
-      const storedSelections = {
-        ...selections,
-        ...(product.source ? { modoCompra: quote.purchaseMode } : {}),
-        quantity: quote.quantity,
-        ...(body.widthM !== undefined ? { widthM: Number(body.widthM) } : {}),
-        ...(body.heightM !== undefined ? { heightM: Number(body.heightM) } : {}),
-      };
+      // Seleções gravadas = resumo da cotação do servidor (defaults
+      // resolvidos): tamanho, quantidade, arte e acabamentos idênticos ao
+      // que o cliente viu no resumo — item desmarcado nunca entra.
+      const storedSelections = buildStoredSelections(quote, { widthM: body.widthM, heightM: body.heightM });
+      if (!summaryMatchesSelections(quote.summary, storedSelections)) {
+        const incidentId = randomUUID();
+        console.error(`[STORE ORDER SUMMARY MISMATCH ${incidentId}]`, { endpoint: '/api/store/product-orders', incidentId, userId: sessionProfile?.id || null });
+        return json(res, 500, { error: 'Falha ao conferir o resumo do pedido. Tente novamente em instantes.', code: 'STORE_ORDER_SUMMARY_MISMATCH', incidentId });
+      }
       const storedQuote = {
         saleCents: quote.saleCents,
         costCents: quote.costCents,
@@ -5794,7 +5990,14 @@ async function handleCatalogApi(req, res, url) {
         breakdown: quote.breakdown,
         summary: quote.summary,
       };
-      const artMode = artGroup ? (selections[artGroup.group_key] || art?.mode || null) : null;
+      const artMode = artGroup ? (storedSelections[artGroup.group_key] || normalizeArtMode(art?.mode) || null) : null;
+      const artBriefing = artMode === 'criar-com-minha-logo' ? sanitizeArtBriefing(art) : null;
+      // Arquivo da arte: gravado no upload E na criação com logo enviada
+      // (antes, a logo do modo "criar" era descartada em silêncio).
+      const artFileMode = artMode === 'upload' || artMode === 'criar-com-minha-logo';
+      const artFileData = artFileMode && art?.dataBase64
+        ? String(art.dataBase64).replace(/^data:[^,]+,/, '').replace(/\s+/g, '') || null
+        : null;
       const commercialOrderId = randomUUID();
       const supplierOrderId = randomUUID();
       const baseUrl = appBaseUrl(req);
@@ -5821,6 +6024,8 @@ async function handleCatalogApi(req, res, url) {
               summary: quote.summary,
               breakdown: quote.breakdown,
               areaM2: quote.areaM2,
+              artMode,
+              artBriefing,
             })],
         );
         const invoiceId = randomUUID();
@@ -5841,8 +6046,8 @@ async function handleCatalogApi(req, res, url) {
              sale_price_cents, cost_cents, quantity, customer_name, delivery_address, notes,
              selections, quote, art_mode, art_filename, art_mime, art_data_base64, area_m2,
              status, payment_status, status_history, license_status, purchase_mode, purchase_status,
-             tm_consent, tm_consent_at, tm_account_email, tm_account_status, license_project_name)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'aguardando_pagamento','aguardando',$19,$20,$21,$22,$23,$24,$25,$26,$27)
+             tm_consent, tm_consent_at, tm_account_email, tm_account_status, license_project_name, art_briefing)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'aguardando_pagamento','aguardando',$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
            RETURNING public_code`,
           [
             supplierOrderId, sessionProfile.id, product.id, commercialOrderId, product.name,
@@ -5850,9 +6055,9 @@ async function handleCatalogApi(req, res, url) {
             JSON.stringify(addressCheck.address), notes,
             JSON.stringify(storedSelections), JSON.stringify(storedQuote),
             artMode,
-            artMode === 'upload' ? String(art?.fileName || '').trim().slice(0, 200) || null : null,
-            artMode === 'upload' ? String(art?.mime || '').trim().toLowerCase() || null : null,
-            artMode === 'upload' ? String(art?.dataBase64 || '').replace(/^data:[^,]+,/, '').replace(/\s+/g, '') || null : null,
+            artFileData ? String(art?.fileName || '').trim().slice(0, 200) || null : null,
+            artFileData ? String(art?.mime || '').trim().toLowerCase() || null : null,
+            artFileData,
             quote.areaM2,
             JSON.stringify([{ status: 'aguardando_pagamento', at: new Date().toISOString(), by: 'cliente' }]),
             product.source ? 'pendente' : null,
@@ -5863,6 +6068,7 @@ async function handleCatalogApi(req, res, url) {
             tmAccountEmail,
             product.source ? 'pendente' : null,
             product.source ? customerName : null,
+            artBriefing ? JSON.stringify(artBriefing) : null,
           ],
         );
         publicCode = supplierResult.rows[0].public_code;
