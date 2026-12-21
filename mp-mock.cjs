@@ -10,7 +10,7 @@ const server = http.createServer(async (req, res) => {
   const p = u.pathname;
   if (p === '/health') return send(res, 200, { ok: true });
   if (p === '/checkout/preferences' && req.method === 'POST') {
-    const b = await body(req); const id = `pref-${++seq}`;
+    const b = await body(req); const id = `pref-${Date.now()}-${++seq}`;
     const total = (b.items || []).reduce((s, i) => s + Number(i.unit_price || 0) * Number(i.quantity || 1), 0);
     prefs.set(id, { external_reference: b.external_reference, total });
     return send(res, 201, { id, init_point: `http://mock/checkout/${id}`, sandbox_init_point: `http://mock/checkout/${id}` });
@@ -18,12 +18,12 @@ const server = http.createServer(async (req, res) => {
   if (p === '/mock/pay' && req.method === 'POST') {
     const b = await body(req); const pref = prefs.get(b.preference_id);
     if (!pref) return send(res, 404, { message: 'preference not found' });
-    const id = `pay-${++seq}`;
+    const id = `pay-${Date.now()}-${++seq}`;
     const payment = { id, status: 'approved', status_detail: 'accredited', external_reference: pref.external_reference, transaction_amount: pref.total, currency_id: 'BRL', fee_details: [{ type: 'mercadopago_fee', amount: fee(pref.total) }], date_approved: new Date().toISOString(), payer: { email: 'comprador@teste.dev' } };
     payments.set(id, payment); return send(res, 201, payment);
   }
   if (p === '/mock/pay-subscription' && req.method === 'POST') {
-    const b = await body(req); const id = `pay-${++seq}`;
+    const b = await body(req); const id = `pay-${Date.now()}-${++seq}`;
     const payment = { id, status: 'approved', status_detail: 'accredited', external_reference: b.external_reference, transaction_amount: Number(b.amount), currency_id: 'BRL', fee_details: [{ type: 'mercadopago_fee', amount: fee(Number(b.amount)) }], date_approved: new Date().toISOString() };
     payments.set(id, payment); return send(res, 201, payment);
   }
@@ -36,10 +36,10 @@ const server = http.createServer(async (req, res) => {
   const refundMatch = p.match(/^\/v1\/payments\/([^/]+)\/refunds$/);
   if (refundMatch && req.method === 'POST') {
     const pay = payments.get(refundMatch[1]); if (!pay) return send(res, 404, { message: 'payment not found' });
-    pay.status = 'refunded'; return send(res, 201, { id: `ref-${++seq}`, status: 'approved' });
+    pay.status = 'refunded'; return send(res, 201, { id: `ref-${Date.now()}-${++seq}`, status: 'approved' });
   }
   if (p === '/preapproval' && req.method === 'POST') {
-    const b = await body(req); const id = `pre-${++seq}`;
+    const b = await body(req); const id = `pre-${Date.now()}-${++seq}`;
     const pre = { id, status: 'pending', external_reference: b.external_reference, reason: b.reason, auto_recurring: b.auto_recurring, payer_email: b.payer_email, next_payment_date: null, init_point: `http://mock/preapproval/${id}`, sandbox_init_point: `http://mock/preapproval/${id}` };
     preapprovals.set(id, pre); return send(res, 201, pre);
   }
