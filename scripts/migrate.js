@@ -65,9 +65,9 @@ async function runMigrations() {
     // (profiles/projects/...), criado historicamente pelos SQLs de database/.
     // Em banco vazio, aplica a base idempotente antes das migrações.
     const baseCheck = await client.query(
-      "SELECT to_regclass('public.profiles') AS profiles, to_regclass('public.projects') AS projects, to_regclass('public.commercial_orders') AS commercial_orders, to_regclass('public.support_tickets') AS support_tickets",
+      "SELECT to_regclass('public.profiles') AS profiles, to_regclass('public.projects') AS projects, to_regclass('public.commercial_orders') AS commercial_orders, to_regclass('public.support_tickets') AS support_tickets, to_regclass('public.partner_profiles') AS partner_profiles",
     );
-    if (!baseCheck.rows[0].profiles || !baseCheck.rows[0].projects || !baseCheck.rows[0].commercial_orders || !baseCheck.rows[0].support_tickets) {
+    if (!baseCheck.rows[0].profiles || !baseCheck.rows[0].projects || !baseCheck.rows[0].commercial_orders || !baseCheck.rows[0].support_tickets || !baseCheck.rows[0].partner_profiles) {
       console.log('[Migrate] Banco sem schema base completo detectado. Aplicando bootstrap (local-auth, projects, commercial-catalog, local-support)...');
       const databaseDir = path.resolve(__dirname, '../database');
       // Ordem do bootstrap (dependências cruzadas entre os SQLs históricos):

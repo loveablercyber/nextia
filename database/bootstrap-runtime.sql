@@ -358,3 +358,117 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
       ALTER TABLE public.quotes ADD COLUMN IF NOT EXISTS city TEXT;
       ALTER TABLE public.quotes ADD COLUMN IF NOT EXISTS notes TEXT;
       ALTER TABLE public.quotes ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+
+-- Tabelas de segurança (ensure em server.js) para bootstrap de banco novo.
+CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        token TEXT,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE public.password_reset_tokens ADD COLUMN IF NOT EXISTS token_hash TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS password_reset_tokens_token_hash_idx ON public.password_reset_tokens(token_hash) WHERE token_hash IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS public.email_verification_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        delivery_status TEXT NOT NULL DEFAULT 'pending',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS public.revoked_sessions (
+        jti TEXT PRIMARY KEY,
+        user_id UUID NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS public.user_recovery_codes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+-- Tabelas de parceiros (ensurePartnerSchema em server.js).
+CREATE TABLE IF NOT EXISTS public.partner_profiles (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+          cpf_cnpj TEXT,
+          pix_key TEXT,
+          referral_code TEXT UNIQUE,
+          status TEXT DEFAULT 'ativo',
+          level TEXT DEFAULT 'bronze',
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW(),
+          UNIQUE(user_id)
+        );
+        CREATE TABLE IF NOT EXISTS public.partner_referrals (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          partner_id UUID NOT NULL REFERENCES public.partner_profiles(id) ON DELETE CASCADE,
+          client_name TEXT NOT NULL,
+          client_company TEXT,
+          plan TEXT,
+          monthly_fee NUMERIC DEFAULT 0,
+          status TEXT DEFAULT 'pendente',
+          commission_rate NUMERIC DEFAULT 0.25,
+          commission_generated NUMERIC DEFAULT 0,
+          start_date TIMESTAMPTZ,
+          last_payment_date TIMESTAMPTZ
+        );
+        CREATE TABLE IF NOT EXISTS public.partner_commissions (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          partner_id UUID NOT NULL REFERENCES public.partner_profiles(id) ON DELETE CASCADE,
+          referral_id UUID REFERENCES public.partner_referrals(id) ON DELETE SET NULL,
+          client_name TEXT,
+          plan TEXT,
+          monthly_fee NUMERIC DEFAULT 0,
+          commission_value NUMERIC DEFAULT 0,
+          status TEXT DEFAULT 'pendente',
+          period TEXT,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS public.partner_withdrawals (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          partner_id UUID NOT NULL REFERENCES public.partner_profiles(id) ON DELETE CASCADE,
+          amount NUMERIC NOT NULL,
+          pix_key TEXT NOT NULL,
+          status TEXT DEFAULT 'pendente',
+          requested_at TIMESTAMPTZ DEFAULT NOW(),
+          processed_at TIMESTAMPTZ
+        );
+        CREATE TABLE IF NOT EXISTS public.partner_materials (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL,
+          cloudinary_account TEXT NOT NULL,
+          cloudinary_asset_id TEXT,
+          cloudinary_public_id TEXT NOT NULL,
+          resource_type TEXT NOT NULL DEFAULT 'raw',
+          format TEXT NOT NULL DEFAULT 'bin',
+          bytes BIGINT NOT NULL DEFAULT 0,
+          secure_url TEXT NOT NULL,
+          thumbnail_url TEXT,
+          active BOOLEAN NOT NULL DEFAULT TRUE,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS partner_materials_active_order_idx
+          ON public.partner_materials(active, sort_order, created_at DESC);
+        ALTER TABLE public.partner_profiles ADD COLUMN IF NOT EXISTS decision_reason TEXT;
+        ALTER TABLE public.partner_profiles ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+        ALTER TABLE public.partner_profiles ADD COLUMN IF NOT EXISTS reviewed_by UUID;
+        ALTER TABLE public.partner_referrals ADD COLUMN IF NOT EXISTS referred_user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE;
+        ALTER TABLE public.partner_commissions ADD COLUMN IF NOT EXISTS payment_id UUID;
+        CREATE UNIQUE INDEX IF NOT EXISTS partner_referrals_referred_user_uidx
+          ON public.partner_referrals (referred_user_id)
+          WHERE referred_user_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS partner_commissions_payment_uidx
+          ON public.partner_commissions (payment_id)
+          WHERE payment_id IS NOT NULL;
+      ;
