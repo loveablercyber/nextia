@@ -12,6 +12,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { Client } from 'pg';
 import { v2 as cloudinary } from 'cloudinary';
 import { createSlidingWindowLimiter, fetchWithTimeout, requestIp, resolveRequestId } from './operational-guards.js';
+import { STORE_PHOTOS } from './store-photos-data.js';
 import { ensureAppSchema, handleAppApi, isAppApiPath } from './app-api.js';
 import { handleCrmApi, isCrmApiPath } from './crm-api.js';
 import { ensureAutomationSchema, handleAutomationApi, isAutomationApiPath } from './automation-api.js';
@@ -3125,7 +3126,7 @@ function nextOwnServiceCycleWindow(periodStartIso) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -5778,7 +5779,8 @@ async function handleCatalogApi(req, res, url) {
       const result = await client.query(
         `SELECT id, slug, name, category, description, sale_price_cents, supplier, photo_url,
                 delivery_days, production_days, kind, recurring, badge, sort_order, pricing_mode,
-                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key
+                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key,
+                source, segment, install_fee_cents, install_fee_percent, cost_usd_cents, usd_brl_rate
          FROM public.partner_products WHERE active = TRUE
          ORDER BY sort_order, name`,
       );
@@ -5802,7 +5804,8 @@ async function handleCatalogApi(req, res, url) {
       const result = await client.query(
         `SELECT id, slug, name, category, description, sale_price_cents, supplier, photo_url,
                 delivery_days, production_days, kind, recurring, badge, sort_order, pricing_mode,
-                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key
+                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key,
+                source, segment, install_fee_cents, install_fee_percent, cost_usd_cents, usd_brl_rate
          FROM public.partner_products WHERE slug = $1 AND active = TRUE`,
         [slug],
       );
@@ -12283,6 +12286,13 @@ async function serveStatic(req, res) {
       knownRoute = Boolean(seoEntry);
     } catch { knownRoute = false; }
     finally { try { await client?.end(); } catch { /* conexão não chegou a abrir */ } }
+  }
+  // Fotos da loja embutidas: os binários de public/loja não sobem no push
+  // (texto apenas), então /loja/*.jpg é servido dos dados embutidos.
+  if (!requestedFileExists && STORE_PHOTOS[requestedPath]) {
+    const base64 = STORE_PHOTOS[requestedPath].split(',')[1] || '';
+    res.writeHead(200, { ...securityHeaders(), 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
+    return res.end(Buffer.from(base64, 'base64'));
   }
   if (!requestedFileExists && !isNavigation) return json(res, 404, { error: 'Arquivo não encontrado.' });
   if (!requestedFileExists) filePath = join(distDir, 'index.html');

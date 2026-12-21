@@ -2204,6 +2204,9 @@ check('serviços próprios: migração 0053 semeia os 22 serviços aprovados com
   assert.ok(migration0053.includes("CHECK (item_type IN ('service', 'plan', 'partner_product', 'domain', 'own_service'))"), 'constraint de item_type aceita own_service');
   assert.ok(serverSrc.includes("'0053_servicos_proprios_fiverr.sql'"), '0053 registrada no boot');
   assert.ok(serverSrc.includes("'0054_configurador_arte_matriz.sql'"), '0054 registrada no boot');
+  assert.ok(serverSrc.includes("'0056_matriz_deltas_legados.sql'"), '0056 registrada no boot');
+  const sql0056 = fs.readFileSync(new URL('./database/migrations/0056_matriz_deltas_legados.sql', import.meta.url), 'utf8');
+  assert.ok(sql0056.includes('cost_delta_cents = 0'), '0056 zera deltas legados da matriz');
   // Categorias novas na vitrine.
   for (const category of ['redes-sociais', 'whatsapp', 'design-marca', 'google-avaliacoes', 'ia-automacao', 'gestao-organizacao']) {
     assert.ok(OWN_SERVICE_CATEGORIES.includes(category), `categoria ${category}`);
