@@ -15,6 +15,26 @@ export interface Plan {
 
 export const plans: Plan[] = [
   {
+    // Oferta de salões (catálogo é a fonte de preços; valores aqui são o
+    // fallback inicial para o checkout resolver o plano sem esperar a API).
+    id: "salao",
+    name: "Site de Salão",
+    subtitle: "Site de salão com agendamento online",
+    price: 49,
+    activationFee: 197,
+    color: "primary",
+    highlight: false,
+    features: [
+      "Site profissional completo",
+      "Agendamento online",
+      "Hospedagem e SSL incluídos",
+      "Botão de WhatsApp",
+    ],
+    notIncluded: [],
+    requestsPerMonth: 1,
+    ctaLabel: "Assinar",
+  },
+  {
     id: "start",
     name: "Nextia Start",
     subtitle: "Para negócios que precisam de presença digital básica",

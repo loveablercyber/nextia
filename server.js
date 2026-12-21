@@ -3118,6 +3118,40 @@ function nextOwnServiceCycleWindow(periodStartIso) {
   return { start: start.toISOString(), end: end.toISOString() };
 }
 
+// Efeito real de cada add-on no site do cliente: módulos do site que ligam
+// (active=true) ou desligam (pausa/cancelamento) e o rótulo do efeito que o
+// painel mostra. Add-on sem módulo vira solicitação registrada no site
+// (site_addons.configuration.requestStatus) para a equipe executar.
+const ADDON_EFFECTS = {
+  'addon-agendamento': { modules: ['booking'], activeLabel: 'Agenda online ligada no seu site', inactiveLabel: 'Agenda online desligada' },
+  'addon-bot-whatsapp': { modules: ['whatsapp', 'inbox'], activeLabel: 'Bot de WhatsApp ativo no seu número', inactiveLabel: 'Bot de WhatsApp pausado' },
+  'addon-loja-virtual': { modules: ['catalog', 'orders'], activeLabel: 'Loja virtual liberada no seu site', inactiveLabel: 'Loja virtual pausada' },
+  'addon-blog': { modules: ['blog'], activeLabel: 'Blog liberado no seu site', inactiveLabel: 'Blog pausado' },
+  'addon-email-profissional': { modules: [], request: 'email', activeLabel: 'E-mail profissional solicitado — nossa equipe configura e avisa', inactiveLabel: 'Solicitação de e-mail cancelada' },
+  'addon-google-meu-negocio': { modules: ['maps'], request: 'google', activeLabel: 'Perfil do Google solicitado — nossa equipe configura e avisa', inactiveLabel: 'Solicitação do Google cancelada' },
+  'addon-logo-profissional': { modules: [], request: 'logo', activeLabel: 'Logo solicitada — nossa equipe produz e entrega no painel', inactiveLabel: 'Solicitação de logo cancelada' },
+  'addon-redes-sociais': { modules: [], request: 'redes-sociais', activeLabel: 'Gestão de redes ativa — entregas no seu painel', inactiveLabel: 'Gestão de redes pausada' },
+  'addon-seguranca-extra': { modules: ['analytics'], activeLabel: 'Monitoramento e backups reforçados ativos', inactiveLabel: 'Monitoramento extra pausado' },
+  'addon-pagina-extra': { modules: ['site-pages'], request: 'pagina-extra', activeLabel: 'Página extra solicitada — nossa equipe publica e avisa', inactiveLabel: 'Solicitação de página cancelada' },
+  'addon-migracao-site': { modules: [], request: 'migracao', activeLabel: 'Migração solicitada — nossa equipe executa e avisa', inactiveLabel: 'Solicitação de migração cancelada' },
+  'addon-suporte-instalacao': { modules: [], request: 'suporte-instalacao', activeLabel: 'Suporte de instalação ativo', inactiveLabel: 'Suporte de instalação encerrado' },
+};
+
+function addonEffectFor(code) {
+  return ADDON_EFFECTS[String(code || '').trim().toLowerCase()] || { modules: [], activeLabel: 'Add-on ativo no seu site', inactiveLabel: 'Add-on pausado' };
+}
+
+function addonEffectStatus(code, clientStatus) {
+  const effect = addonEffectFor(code);
+  const active = clientStatus === 'active';
+  return {
+    modules: effect.modules,
+    request: effect.request || null,
+    label: active ? effect.activeLabel : effect.inactiveLabel,
+    applied: active,
+  };
+}
+
 // === fim dos helpers puros da loja v2 ===
 
 // Loja (parceiros): tabelas, constraint de item_type e seeds idempotentes
@@ -3126,7 +3160,7 @@ function nextOwnServiceCycleWindow(periodStartIso) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -3346,7 +3380,52 @@ async function changeClientAddonStatus(client, addonId, action, { userId = null 
   if (contractId) {
     recalc = await recalcContractAddons(client, contractId, { previousActiveMonthlyCents });
   }
+  await applyAddonEffect(client, { userId: addon.user_id, addonCode: addon.addon_code, clientStatus: transition.to });
   return { addon: updatedResult.rows[0], contract: recalc.contract, monthlyCents: recalc.monthlyCents };
+}
+
+// Aplica o efeito real do add-on no site do cliente: liga/desliga os
+// módulos do site e registra o estado em site_addons (com a solicitação
+// para a equipe quando o efeito é um serviço executado pela Nextia).
+// Sem site ainda (compra antes da demonstração), o efeito fica registrado
+// em client_addons e é aplicado na ativação do site.
+async function applyAddonEffect(client, { userId, addonCode, clientStatus, siteId = null }) {
+  const effect = addonEffectFor(addonCode);
+  const active = clientStatus === 'active';
+  let targetSiteId = siteId;
+  if (!targetSiteId) {
+    const siteResult = await client.query(
+      `SELECT si.id FROM public.site_instances si
+       JOIN public.organization_members m ON m.organization_id = si.organization_id AND m.user_id = $1 AND m.status = 'active'
+       ORDER BY si.created_at DESC LIMIT 1`,
+      [userId],
+    ).catch(() => ({ rows: [] }));
+    targetSiteId = siteResult.rows[0]?.id || null;
+  }
+  if (!targetSiteId) return { applied: false, reason: 'sem_site' };
+  const siteAddonStatus = active ? 'active' : (clientStatus === 'cancelled' ? 'cancelled' : 'suspended');
+  const configuration = {
+    modules: effect.modules,
+    request: effect.request || null,
+    requestStatus: effect.request ? (active ? 'solicitado' : 'cancelado') : null,
+    label: active ? effect.activeLabel : effect.inactiveLabel,
+    appliedAt: new Date().toISOString(),
+  };
+  await client.query(
+    `INSERT INTO public.site_addons(site_id, addon_code, status, configuration)
+     VALUES ($1,$2,$3,$4)
+     ON CONFLICT (site_id, addon_code) DO UPDATE SET status=EXCLUDED.status, configuration=EXCLUDED.configuration, updated_at=NOW()`,
+    [targetSiteId, addonCode, siteAddonStatus, JSON.stringify(configuration)],
+  );
+  for (const moduleCode of effect.modules) {
+    await client.query(
+      `INSERT INTO public.site_modules(site_id, module_code, enabled, source)
+       SELECT $1, code, $3, 'addon' FROM public.module_definitions WHERE code = $2 AND active = TRUE
+       ON CONFLICT (site_id, module_code) DO UPDATE SET enabled=EXCLUDED.enabled, source='addon', updated_at=NOW()`,
+      [targetSiteId, moduleCode, active],
+    );
+  }
+  return { applied: true, siteId: targetSiteId };
 }
 
 async function siteInstanceHasContentColumns(client) {
@@ -4068,6 +4147,9 @@ try {
           if (targetContractId && activatedResult.rows.some((addon) => addon.billing_cycle === 'monthly')) {
             addonRecalcInfo = await recalcContractAddons(client, targetContractId, { previousActiveMonthlyCents });
           }
+          for (const activatedAddon of activatedResult.rows) {
+            await applyAddonEffect(client, { userId: order.user_id, addonCode: activatedAddon.addon_code, clientStatus: 'active' });
+          }
         }
         if (ownOrder.billing_type === 'recurring') {
           const window = nextOwnServiceCycleWindow(new Date().toISOString());
@@ -4159,6 +4241,9 @@ try {
     );
     if (targetContractId && activatedResult.rows.some((addon) => addon.billing_cycle === 'monthly')) {
       addonRecalcInfo = await recalcContractAddons(client, targetContractId, { previousActiveMonthlyCents });
+    }
+    for (const activatedAddon of activatedResult.rows) {
+      await applyAddonEffect(client, { userId: order.user_id, addonCode: activatedAddon.addon_code, clientStatus: 'active' });
     }
     const activatedNames = activatedResult.rows.map((addon) => addon.addon_name || addon.addon_code).join(', ');
     if (activatedNames) {
@@ -4357,10 +4442,16 @@ try {
            ON CONFLICT(site_id,module_code) DO UPDATE SET enabled=TRUE,source='plan',updated_at=NOW()`,
           [activatedSiteId, snapshot.planId || null],
         );
-        await client.query(
-          `UPDATE public.site_addons SET status='active',updated_at=NOW() WHERE site_id=$1`,
+        const activatedSiteAddons = await client.query(
+          `UPDATE public.site_addons SET status='active',updated_at=NOW() WHERE site_id=$1 RETURNING addon_code`,
           [activatedSiteId],
         );
+        // Efeito real dos add-ons da demonstração no site ativado (módulos
+        // ligados / solicitações registradas) — o site nasce com o que o
+        // cliente escolheu, no mesmo modelo da demonstração aprovada.
+        for (const siteAddon of activatedSiteAddons.rows) {
+          await applyAddonEffect(client, { userId: order.user_id, addonCode: siteAddon.addon_code, clientStatus: 'active', siteId: activatedSiteId });
+        }
         await client.query(
           `UPDATE public.acquisition_preview_projects SET demo_status='published',engagement_id=$2,updated_at=NOW()
            WHERE session_id=$1`,
@@ -4399,15 +4490,21 @@ try {
   // cancela os pendentes. Pagamento apenas pendente mantém o estado.
   if (pendingClientAddons.length > 0 && !addonStandaloneOrder) {
     if (approved) {
-      await client.query(
+      const activatedPlanAddons = await client.query(
         `UPDATE public.client_addons
          SET status = 'active', started_at = COALESCE(started_at, NOW()),
              contract_id = COALESCE(contract_id,
                (SELECT id FROM public.commercial_plan_contracts WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1)),
              updated_at = NOW()
-         WHERE order_id = $1 AND status = 'pendente'`,
+         WHERE order_id = $1 AND status = 'pendente'
+         RETURNING *`,
         [orderId],
       );
+      // Add-ons escolhidos na demonstração/checkout nascem ativos no site
+      // (módulos ligados / solicitação registrada), não apenas marcados.
+      for (const activatedAddon of activatedPlanAddons.rows) {
+        await applyAddonEffect(client, { userId: order.user_id, addonCode: activatedAddon.addon_code, clientStatus: 'active' });
+      }
     } else if (['rejected', 'cancelled', 'refunded', 'charged_back'].includes(String(providerData.status || ''))) {
       await client.query(
         `UPDATE public.client_addons
@@ -6672,7 +6769,30 @@ async function handleCatalogApi(req, res, url) {
         'SELECT * FROM public.client_addons WHERE user_id = $1 ORDER BY created_at DESC',
         [sessionProfile.id],
       );
-      return json(res, 200, { addons: result.rows.map((row) => serializeClientAddon(row)) });
+      // Efeito real aplicado no site (módulo ligado / solicitação registrada).
+      const siteEffects = await client.query(
+        `SELECT sa.addon_code, sa.status, sa.configuration FROM public.site_addons sa
+         JOIN public.site_instances si ON si.id = sa.site_id
+         JOIN public.organization_members m ON m.organization_id = si.organization_id AND m.user_id = $1 AND m.status = 'active'`,
+        [sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      const effectByCode = new Map(siteEffects.rows.map((row) => [row.addon_code, row]));
+      return json(res, 200, {
+        addons: result.rows.map((row) => {
+          const base = serializeClientAddon(row);
+          const effect = addonEffectStatus(row.addon_code, row.status);
+          const siteEffect = effectByCode.get(row.addon_code);
+          return {
+            ...base,
+            effect: {
+              ...effect,
+              appliedOnSite: Boolean(siteEffect),
+              siteStatus: siteEffect?.status || null,
+              requestStatus: siteEffect?.configuration?.requestStatus || null,
+            },
+          };
+        }),
+      });
     }
 
     const myAddonActionMatch = url.pathname.match(/^\/api\/store\/my-addons\/([^/]+)\/(pause|resume|cancel)$/);
@@ -6740,6 +6860,7 @@ async function handleCatalogApi(req, res, url) {
             [sessionProfile.id, addon.code, addon.name, addon.billing_cycle, Number(addon.amount_cents), Number(addon.cost_cents || 0), contract.id],
           );
           const recalc = await recalcContractAddons(client, contract.id, { previousActiveMonthlyCents });
+          await applyAddonEffect(client, { userId: sessionProfile.id, addonCode: addon.code, clientStatus: 'active' });
           await client.query('COMMIT');
           const mpSync = await syncContractSubscriptionAmount(recalc.contract, recalc.monthlyCents);
           return json(res, 201, {

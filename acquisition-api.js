@@ -173,7 +173,11 @@ export async function handleAcquisitionApi(req, res, url, deps) {
         WHERE active=TRUE AND (service_slug IS NULL OR service_slug='sites-prontos') AND $1=ANY(eligible_segments) ORDER BY name`, [demo.segment_slug])).rows;
       const domainRegistration = (await client.query(`SELECT code,name,description,amount_cents,billing_cycle
         FROM public.commercial_addons WHERE code='domain-registration' AND active=TRUE LIMIT 1`)).rows[0] || null;
-      return json(res, 200, { demo: { ...demo, active: demo.demo_status === 'active' && new Date(demo.expires_at).getTime() > Date.now(), availableAddons, domainRegistration, demoUrl: `/demonstracao/${demo.share_key}`, checkoutUrl: `/checkout?service=sites-prontos&plan=${encodeURIComponent(demo.selected_plan_id || '')}&demo=${demo.share_key}` } });
+      // Add-ons escolhidos na demonstração seguem para o checkout (options):
+      // nascem cobrados e ativos na ativação, não apenas marcados.
+      const demoAddonCodes = Array.isArray(demo.addons) ? demo.addons.map((addon) => addon.code).filter(Boolean) : [];
+      const checkoutOptions = demoAddonCodes.length ? `&options=${encodeURIComponent(demoAddonCodes.join(','))}` : '';
+      return json(res, 200, { demo: { ...demo, active: demo.demo_status === 'active' && new Date(demo.expires_at).getTime() > Date.now(), availableAddons, domainRegistration, demoUrl: `/demonstracao/${demo.share_key}`, checkoutUrl: `/checkout?service=sites-prontos&plan=${encodeURIComponent(demo.selected_plan_id || '')}&demo=${demo.share_key}${checkoutOptions}` } });
     }
 
     if (url.pathname === '/api/acquisition/my-demo/configuration' && req.method === 'POST') {
@@ -197,6 +201,17 @@ export async function handleAcquisitionApi(req, res, url, deps) {
       try {
         await client.query('UPDATE public.acquisition_funnel_sessions SET selected_addons=$2,selected_amount_cents=$3,last_activity_at=NOW(),updated_at=NOW() WHERE id=$1',[record.session_id,JSON.stringify(validCodes),Number(plan.activation_amount_cents)]);
         if (record.engagement_id) await client.query('UPDATE public.service_engagements SET activation_amount_cents=$2,monthly_amount_cents=$3,updated_at=NOW() WHERE id=$1',[record.engagement_id,activationTotal,monthlyTotal]);
+        // Espelha a seleção no site da demonstração (site_addons 'selected'):
+        // na ativação, esses add-ons são cobrados e nascem ativos com efeito.
+        const siteRow = (await client.query('SELECT id FROM public.site_instances WHERE acquisition_preview_id=$1 LIMIT 1',[record.preview_id])).rows[0];
+        if (siteRow) {
+          await client.query("DELETE FROM public.site_addons WHERE site_id=$1 AND status='selected'",[siteRow.id]);
+          if (validCodes.length) {
+            await client.query(`INSERT INTO public.site_addons(site_id,addon_code,status)
+              SELECT $1,code,'selected' FROM public.commercial_addons WHERE code=ANY($2)
+              ON CONFLICT(site_id,addon_code) DO UPDATE SET status='selected',updated_at=NOW()`,[siteRow.id,validCodes]);
+          }
+        }
         await client.query('COMMIT');
         return json(res,200,{saved:true,addons:addonRows,activationTotalCents:activationTotal,monthlyTotalCents:monthlyTotal});
       } catch (cause) { await client.query('ROLLBACK'); throw cause; }

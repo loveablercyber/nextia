@@ -1,7 +1,9 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { CalendarDays, CheckCircle2, Clock3, MapPin, Menu, MessageCircle, ShieldCheck, Sparkles } from 'lucide-react';
 import { segmentPresets, type PreviewContent } from './acquisitionPresets';
 import SegmentHomeSections from './SegmentHomeSections';
+import SiteRenderer from '../../components/store/SiteRenderer';
+import type { StoreSegment, StoreTemplate } from '../../data/storeCatalog';
 
 export type PreviewPage = 'inicio' | 'servicos' | 'agendamento' | 'contato';
 export type AcquisitionPreview = { public_key?: string; segment_slug: string; template_slug: string; business_name: string; theme: { primaryColor?: string }; content: PreviewContent; revision: number; expires_at?: string; modules?: Array<{code:string;enabled:boolean}> };
@@ -18,6 +20,24 @@ export default function PreviewSite({ preview, page, onPage, device = 'desktop' 
   const [contact,setContact]=useState({name:'',email:'',phone:'',message:'',consent:false});
   const [contactStatus,setContactStatus]=useState('');
   const [sendingContact,setSendingContact]=useState(false);
+  // Modelo da loja (site_templates): a demonstração renderiza o MESMO modelo
+  // escolhido na vitrine, com o conteúdo do cliente — nada do renderizador
+  // antigo do funil institucional entra no fluxo da loja.
+  const [storeTemplate,setStoreTemplate]=useState<StoreTemplate|null>(null);
+  const [storeSegment,setStoreSegment]=useState<StoreSegment|null>(null);
+  useEffect(()=>{
+    let cancelled=false;
+    if(!preview.template_slug)return;
+    fetch(`/api/store/templates/${encodeURIComponent(preview.template_slug)}`,{cache:'no-store'})
+      .then(async response=>{const data=await response.json().catch(()=>({}));if(!response.ok||!data.template)throw new Error('sem modelo da loja');return data.template as StoreTemplate;})
+      .then(template=>{if(!cancelled)setStoreTemplate(template);})
+      .catch(()=>{if(!cancelled)setStoreTemplate(null);});
+    fetch('/api/store/segments',{cache:'no-store'})
+      .then(async response=>{const data=await response.json().catch(()=>({}));return (data.segments||[]) as StoreSegment[];})
+      .then(segments=>{if(!cancelled)setStoreSegment(segments.find(entry=>entry.slug===preview.segment_slug)||null);})
+      .catch(()=>{if(!cancelled)setStoreSegment(null);});
+    return ()=>{cancelled=true;};
+  },[preview.template_slug,preview.segment_slug]);
 
   async function submitContact(event:FormEvent<HTMLFormElement>){
     event.preventDefault();
@@ -39,7 +59,17 @@ export default function PreviewSite({ preview, page, onPage, device = 'desktop' 
       {mobile ? <button className="rounded-lg border border-slate-200 p-2" aria-label="Abrir menu"><Menu className="h-4 w-4" /></button> : <nav className="flex items-center gap-1 text-xs font-bold">{navigation.map((item)=><button key={item} onClick={()=>onPage(item)} className="rounded-lg px-3 py-2 capitalize" style={{color:page===item?primary:'#64748b',background:page===item?`${primary}12`:'transparent'}}>{item === 'agendamento' ? preset.bookingLabel : item}</button>)}</nav>}
     </header>
 
-    {page === 'inicio' && <>
+    {page === 'inicio' && storeTemplate && <SiteRenderer template={storeTemplate} segment={storeSegment} showExampleBadge={false} content={{
+      businessName: preview.business_name,
+      headline: content.headline,
+      subheadline: content.description,
+      services: content.services.map(service=>({ name: service.title, description: service.description, priceLabel: '' })),
+      phone: content.phone,
+      address: content.address,
+      about: content.aboutText,
+    }}/>}
+
+    {page === 'inicio' && !storeTemplate && <>
       <section className={`grid overflow-hidden ${mobile ? 'grid-cols-1' : 'grid-cols-[1.02fr_.98fr]'}`} style={{ background: `linear-gradient(135deg,${primary}12,#fff 62%)` }}>
         <div className={`${mobile ? 'order-2 px-5 py-8' : 'px-10 py-14'}`}>
           <span className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-[.22em]" style={{color:primary}}><Sparkles className="h-3.5 w-3.5" />{content.eyebrow}</span>

@@ -38,7 +38,7 @@ const v2 = new Function(`
     roundSaleTo90, matrixSaleCents,
     computePlanPeriodBaseCents, extractSelectionAddons, sanitizeStoreSelections, quoteSummaryShort,
     saleDeltaCents, serializeOptionGroups, validateOptionGroupFields, validateOptionFields,
-    buildMatrixSalePrices, matrixAdditiveSaleCents, normalizeArtMode, sanitizeArtBriefing,
+    buildMatrixSalePrices, matrixAdditiveSaleCents, normalizeArtMode, sanitizeArtBriefing, addonEffectFor, addonEffectStatus,
     summaryMatchesSelections, buildStoredSelections,
     serializeStoreSegment, validateStoreSegmentFields, serializeStoreAddon, validateStoreAddonFields,
     serializeClientAddon, buildPlansDetail, validateTemplatePalette, serializeSiteTemplate,
@@ -2523,7 +2523,7 @@ check('demo interna: backend aceita segmentos da loja e plano de salão', () => 
   assert.ok(serverSrc.includes("filter((plan) => plan.id !== 'salao')"), 'comparativo sem coluna duplicada');
   // Presets dos segmentos da loja para o conteúdo inicial da demonstração.
   const presetsSrc = fs.readFileSync(new URL('./src/features/acquisition/acquisitionPresets.ts', import.meta.url), 'utf8');
-  for (const fragment of ['storeSegmentAliases', "'unhas-design'", "'pet-shops'", 'FUNNEL_SEGMENT_SLUGS']) {
+  for (const fragment of ['storeSegmentPresets', "'unhas-design'", "'pet-shops'", 'FUNNEL_SEGMENT_SLUGS', 'storeSegmentOptions']) {
     assert.ok(presetsSrc.includes(fragment), `presets: ${fragment}`);
   }
   // A demonstração registra modelo (site_templates) e segmento da vitrine.
@@ -2531,6 +2531,79 @@ check('demo interna: backend aceita segmentos da loja e plano de salão', () => 
   const sitePlatformSrc = fs.readFileSync(new URL('./site-platform-api.js', import.meta.url), 'utf8');
   assert.ok(sitePlatformSrc.includes('preview.template_slug'), 'site da demo nasce com o modelo');
   assert.ok(serverSrc.includes('validateTemplateForSegment(template, effectiveSegment)'), 'troca de modelo no painel continua validada por segmento');
+});
+
+check('checkout: plano de salão resolve sem esperar a API (sem redirect para /solucoes)', () => {
+  const plansSrc = fs.readFileSync(new URL('./src/data/plans.ts', import.meta.url), 'utf8');
+  assert.ok(plansSrc.includes('id: "salao"'), 'plano salao no fallback local de planos');
+  assert.ok(plansSrc.includes('price: 49') && plansSrc.includes('activationFee: 197'), 'fallback com a oferta R$ 49 + R$ 197');
+  const checkoutSrc = fs.readFileSync(new URL('./src/pages/CheckoutPage.tsx', import.meta.url), 'utf8');
+  assert.ok(checkoutSrc.includes('catalogGraceElapsed'), 'checkout aguarda os catálogos antes de redirecionar');
+  assert.ok(checkoutSrc.includes('if (!catalogGraceElapsed)'), 'loader enquanto o catálogo carrega');
+});
+
+check('segmentos da loja: preset próprio por segmento (barbearia não nasce salão nem contabilidade)', () => {
+  const presetsSrc = fs.readFileSync(new URL('./src/features/acquisition/acquisitionPresets.ts', import.meta.url), 'utf8');
+  assert.ok(!presetsSrc.includes('storeSegmentAliases'), 'sem alias de conteúdo entre segmentos');
+  assert.ok(presetsSrc.includes("headline: 'Corte alinhado, sem esperar na fila'"), 'barbearia com texto próprio');
+  assert.ok(presetsSrc.includes("cta: 'Agendar horário'"), 'barbearia com botão próprio');
+  assert.ok(presetsSrc.includes("templateSlug: 'barbearia-classica'"), 'barbearia com modelo real da loja');
+  assert.ok(presetsSrc.includes("templateSlug: 'pet-shops-pet-amigo'"), 'pet shops com modelo real da loja');
+  assert.ok(presetsSrc.includes("templateSlug: 'academias-fitness-energia'"), 'academias com modelo real da loja');
+  assert.ok(presetsSrc.includes('export const storeSegmentOptions'), 'opções dos 12 segmentos exportadas para o editor');
+  for (const slug of ['saloes', 'barbearia', 'clinica-estetica', 'unhas-design', 'contabilidade', 'advocacia', 'floricultura', 'restaurantes', 'lojas-varejo', 'clinicas-saude', 'pet-shops', 'academias']) {
+    assert.ok(presetsSrc.includes(`slug: '${slug}'`), `preset do segmento ${slug}`);
+  }
+  // O funil institucional continua só com os 8 segmentos originais.
+  assert.ok(presetsSrc.includes("const FUNNEL_SEGMENT_SLUGS = ['contabilidade', 'advocacia', 'clinicas', 'restaurantes', 'hoteis', 'saloes-de-beleza', 'prestadores-de-servicos', 'lojas']"), 'funil institucional intacto');
+});
+
+check('demonstração renderiza o modelo da loja escolhido (SiteRenderer), editor lista os 12 segmentos', () => {
+  const previewSrc = fs.readFileSync(new URL('./src/features/acquisition/PreviewSite.tsx', import.meta.url), 'utf8');
+  assert.ok(previewSrc.includes('SiteRenderer'), 'PreviewSite usa o renderizador da loja');
+  assert.ok(previewSrc.includes('/api/store/templates/'), 'busca o modelo real da loja');
+  assert.ok(previewSrc.includes('storeTemplate && <SiteRenderer'), 'modelo da loja renderiza na demonstração');
+  const editorSrc = fs.readFileSync(new URL('./src/pages/dashboard/SiteEditorPage.tsx', import.meta.url), 'utf8');
+  assert.ok(editorSrc.includes('storeSegmentOptions'), 'editor lista os segmentos da loja');
+  assert.ok(editorSrc.includes('useStoreTemplates'), 'editor lista os modelos do segmento');
+  assert.ok(editorSrc.includes('changeTemplate'), 'editor troca de modelo mantendo textos');
+  assert.ok(!editorSrc.includes('segmentOptions.map'), 'editor sem os 8 segmentos antigos');
+  const sitePlatformSrc = fs.readFileSync(new URL('./site-platform-api.js', import.meta.url), 'utf8');
+  assert.ok(sitePlatformSrc.includes("'barbearia','clinica-estetica','unhas-design'"), 'change-segment aceita os segmentos da loja');
+  assert.ok(sitePlatformSrc.includes('Este modelo não pertence ao segmento escolhido.'), 'modelo validado contra o segmento');
+});
+
+check('categoria por segmento: rota /loja/segmentos/:slug com modelos, preço e CTA pré-selecionado', () => {
+  const appSrc = fs.readFileSync(new URL('./src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(appSrc.includes('/loja/segmentos/:slug'), 'rota da categoria do segmento');
+  const segmentPageSrc = fs.readFileSync(new URL('./src/pages/store/StoreSegmentPage.tsx', import.meta.url), 'utf8');
+  assert.ok(segmentPageSrc.includes('TemplateGallery'), 'categoria lista os modelos do segmento');
+  assert.ok(segmentPageSrc.includes('formatBRL(price.monthlyCents)'), 'categoria mostra o preço do plano');
+  const homeSrc = fs.readFileSync(new URL('./src/pages/store/StoreHomePage.tsx', import.meta.url), 'utf8');
+  assert.ok(homeSrc.includes('/loja/segmentos/${segment.slug}'), 'vitrine navega para a categoria do segmento');
+});
+
+check('add-ons: efeito real no site (módulos ligados, solicitação registrada, demo nasce ativa)', () => {
+  assert.deepEqual(v2.addonEffectFor('addon-agendamento').modules, ['booking']);
+  assert.deepEqual(v2.addonEffectFor('addon-loja-virtual').modules, ['catalog', 'orders']);
+  assert.equal(v2.addonEffectFor('addon-email-profissional').request, 'email');
+  assert.equal(v2.addonEffectStatus('addon-agendamento', 'active').applied, true);
+  assert.equal(v2.addonEffectStatus('addon-agendamento', 'paused').applied, false);
+  assert.ok(v2.addonEffectStatus('addon-bot-whatsapp', 'active').label.includes('Bot de WhatsApp ativo'));
+  assert.ok(serverSrc.includes('async function applyAddonEffect'), 'efeito aplicado no servidor');
+  assert.ok(serverSrc.includes("source='addon'"), 'módulo ligado com origem addon');
+  assert.ok(serverSrc.includes('await applyAddonEffect(client, { userId: addon.user_id'), 'pausar/retomar/cancelar aplica efeito');
+  assert.ok(serverSrc.includes('Add-ons escolhidos na demonstração/checkout nascem ativos no site'), 'demo/checkout ativa com efeito');
+  assert.ok(serverSrc.includes('Efeito real dos add-ons da demonstração no site ativado'), 'ativação do site aplica efeitos');
+  assert.ok(serverSrc.includes('appliedOnSite'), 'painel recebe o efeito aplicado');
+  assert.ok(acquisitionSrc.includes('checkoutOptions'), 'add-ons da demo seguem para o checkout');
+  assert.ok(acquisitionSrc.includes("status='selected'"), 'seleção da demo espelhada em site_addons');
+  const migration0057 = fs.readFileSync(new URL('./database/migrations/0057_modelos_segmentos_addons_efeito.sql', import.meta.url), 'utf8');
+  assert.ok(migration0057.includes("'barbearia'"), 'módulo booking elegível para barbearia');
+  assert.ok(migration0057.includes('ADD COLUMN IF NOT EXISTS configuration'), 'site_addons guarda o efeito');
+  assert.ok(serverSrc.includes("'0057_modelos_segmentos_addons_efeito.sql'"), 'migração 0057 registrada');
+  const panelSrc = fs.readFileSync(new URL('./src/pages/dashboard/MyServicesPage.tsx', import.meta.url), 'utf8');
+  assert.ok(panelSrc.includes('addon.effect.label'), 'painel mostra o efeito do add-on');
 });
 
 console.log(`\n${passed} testes passaram.`);

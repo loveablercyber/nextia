@@ -4,7 +4,13 @@ import { handleEvolutionWebhook } from './evolution-whatsapp.js';
 import { isWhatsAppConfigured } from './site-message-delivery.js';
 
 const SITE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ALLOWED_SEGMENTS = new Set(['contabilidade','advocacia','clinicas','restaurantes','hoteis','saloes-de-beleza','prestadores-de-servicos','lojas']);
+// Segmentos aceitos: os 12 da loja (store_segments) + os legados do funil
+// institucional (sites antigos continuam editáveis).
+const ALLOWED_SEGMENTS = new Set([
+  'saloes','barbearia','clinica-estetica','unhas-design','contabilidade','advocacia',
+  'floricultura','restaurantes','lojas-varejo','clinicas-saude','pet-shops','academias',
+  'clinicas','hoteis','saloes-de-beleza','prestadores-de-servicos','lojas',
+]);
 const publicContactLimiter = createSlidingWindowLimiter({ windowMs: 60_000 });
 
 export function isSitePlatformApiPath(pathname) {
@@ -300,6 +306,15 @@ export async function handleSitePlatformApi(req, res, url, deps) {
       const content = cleanContent(body.content);
       if (!ALLOWED_SEGMENTS.has(segment) || !template || !content || body.replaceContent !== true) {
         return json(res,400,{error:'Troca de segmento inválida. O novo conteúdo completo é obrigatório.'});
+      }
+      // Modelo da loja precisa pertencer ao segmento escolhido: nada de
+      // modelo de outro segmento (ou do funil antigo) no site da loja.
+      const storeTemplate = await client.query(
+        'SELECT segment_slug FROM public.site_templates WHERE slug=$1 AND active=TRUE',
+        [template],
+      ).catch(() => ({ rows: [] }));
+      if (storeTemplate.rows[0] && storeTemplate.rows[0].segment_slug !== segment) {
+        return json(res,400,{error:'Este modelo não pertence ao segmento escolhido.'});
       }
       await client.query('BEGIN');
       try {

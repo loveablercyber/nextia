@@ -325,6 +325,12 @@ export default function StoreHomePage() {
       {/* Modelos do segmento — prévias reais renderizadas */}
       <section className="w-full bg-white px-4 py-10 sm:px-6 lg:px-10 lg:py-14" aria-label={`Modelos para ${segment.label}`}>
         <TemplateGallery segment={segment} />
+        <Link
+          to={`/loja/segmentos/${segment.slug}`}
+          className="mt-6 inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-[#7b2ff7] px-6 text-base font-black text-[#7b2ff7] transition hover:bg-violet-50"
+        >
+          Ver a categoria de {segment.label}: modelos e preços
+        </Link>
       </section>
       {/* Modelos Premium — venda na Nextia (licença por projeto) */}
       {premiumModels.length > 0 && (

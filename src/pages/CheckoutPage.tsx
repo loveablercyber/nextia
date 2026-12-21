@@ -68,6 +68,14 @@ export default function CheckoutPage() {
   const [loadingDraft, setLoadingDraft] = useState<boolean>(Boolean(draftId || (linkedQuoteId && user)));
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<CommercePreview | null>(null);
+  // Os catálogos (planos/serviços) chegam de forma assíncrona: sem esta
+  // espera, um plano válido vindo da API (ex.: salão) redirecionava para
+  // /solucoes antes de a lista carregar.
+  const [catalogGraceElapsed, setCatalogGraceElapsed] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setCatalogGraceElapsed(true), 2500);
+    return () => window.clearTimeout(timer);
+  }, []);
   const [domainRegistrationPriceCents, setDomainRegistrationPriceCents] = useState<number | null>(null);
 
   useEffect(() => {
@@ -348,6 +356,13 @@ export default function CheckoutPage() {
   if (!selection && !returnStatus) {
     if (error) {
       return <main className="min-h-[70vh] bg-[#F4F8FC] px-5 pt-32"><div role="alert" className="mx-auto max-w-xl border border-red-200 bg-white p-6 text-red-700">{error}</div></main>;
+    }
+    if (!catalogGraceElapsed) {
+      return (
+        <main className="min-h-[70vh] bg-[#F4F8FC] flex items-center justify-center">
+          <Loader2 className="h-8 w-8 animate-spin text-[#1677FF]" />
+        </main>
+      );
     }
     return <Navigate to="/solucoes" replace />;
   }

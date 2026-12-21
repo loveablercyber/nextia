@@ -133,6 +133,12 @@ interface MyAddon {
   pausedAt?: string | null;
   cancelledAt?: string | null;
   createdAt?: string;
+  effect?: {
+    label: string;
+    applied: boolean;
+    appliedOnSite: boolean;
+    requestStatus?: string | null;
+  } | null;
 }
 
 interface AvailableAddon {
@@ -1233,6 +1239,11 @@ export default function MyServicesPage() {
                         {isCancelled && addon.cancelledAt && `Cancelado em ${formatDate(addon.cancelledAt)}`}
                         {isPending && "Aguardando confirmação do pagamento"}
                       </p>
+                      {addon.effect && !isPending && (
+                        <p className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-sm font-bold ${addon.effect.applied ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
+                          {addon.effect.label}
+                        </p>
+                      )}
                     </div>
                     <span className={`shrink-0 rounded-full px-3 py-1 text-sm font-bold ${status.className}`}>
                       {status.label}

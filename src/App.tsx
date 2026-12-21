@@ -140,6 +140,7 @@ const VisualAgentWidget = lazy(() => import('./features/avatar/VisualAgentWidget
 const StoreItemPage = lazy(() => import('./pages/store/StoreItemPage'));
 const TemplatePreviewPage = lazy(() => import('./pages/store/TemplatePreviewPage'));
 const StoreDemoPage = lazy(() => import('./pages/store/StoreDemoPage'));
+const StoreSegmentPage = lazy(() => import('./pages/store/StoreSegmentPage'));
 const ProductOrderPage = lazy(() => import('./pages/store/ProductOrderPage'));
 const OwnServiceOrderPage = lazy(() => import('./pages/store/OwnServiceOrderPage'));
 const AdminOwnServicesPage = lazy(() => import('./pages/admin/AdminOwnServicesPage'));
@@ -305,6 +306,7 @@ function AppRoutes() {
       <Route path="/" element={<StoreHomePage />} />
       <Route path="/loja" element={<StoreHomePage />} />
       <Route path="/loja/testar" element={<StoreDemoPage />} />
+      <Route path="/loja/segmentos/:slug" element={<StoreSegmentPage />} />
       <Route path="/loja/modelos/:slug" element={<TemplatePreviewPage />} />
       <Route path="/loja/:slug/pedir" element={<ProductOrderPage />} />
       <Route path="/loja/:slug/pedir-servico" element={<OwnServiceOrderPage />} />
