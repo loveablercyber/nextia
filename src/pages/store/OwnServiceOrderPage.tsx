@@ -24,6 +24,7 @@ export default function OwnServiceOrderPage() {
   const [draft, setDraft] = useState<OwnServiceDraft | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [errorActionPath, setErrorActionPath] = useState('');
 
   useEffect(() => {
     if (!slug) return;
@@ -100,11 +101,19 @@ export default function OwnServiceOrderPage() {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug: service!.slug, purchaseMode: draft!.purchaseMode, briefing: draft!.briefing }),
+        body: JSON.stringify({
+          serviceSlug: service!.slug,
+          slug: service!.slug,
+          purchaseMode: draft!.purchaseMode,
+          briefing: draft!.briefing,
+          briefingFiles: draft!.briefingFiles || [],
+          idempotencyKey: draft!.idempotencyKey,
+        }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         setError(data.error || 'Não foi possível criar o pedido. Tente de novo.');
+        setErrorActionPath(typeof data.actionPath === 'string' ? data.actionPath : '');
         setSubmitting(false);
         return;
       }
@@ -141,6 +150,12 @@ export default function OwnServiceOrderPage() {
             <div className="mt-5 rounded-3xl border border-violet-100 bg-white p-5 shadow-sm">
               <h2 className="text-lg font-black text-[#1D0B3D]">Seu briefing</h2>
               <dl className="mt-3 space-y-2.5">
+                {draft.briefingFiles && draft.briefingFiles.length > 0 && (
+                  <div>
+                    <dt className="text-sm font-black uppercase tracking-wide text-slate-400">Arquivos enviados</dt>
+                    <dd className="text-base font-semibold leading-6 text-slate-700">{draft.briefingFiles.map((file) => file.name).join(', ')}</dd>
+                  </div>
+                )}
                 {service.briefingSchema.map((field) => {
                   const value = draft.briefing[field.key];
                   if (!value) return null;
@@ -183,7 +198,16 @@ export default function OwnServiceOrderPage() {
               </ul>
             </div>
 
-            {error && <p className="mt-4 rounded-2xl bg-red-50 px-4 py-3 text-base font-bold text-red-700" role="alert">{error}</p>}
+            {error && (
+              <div className="mt-4 rounded-2xl bg-red-50 px-4 py-3" role="alert">
+                <p className="text-base font-bold text-red-700">{error}</p>
+                {errorActionPath && (
+                  <Link to={errorActionPath} className="mt-2 inline-flex min-h-11 items-center gap-2 rounded-full bg-[#7b2ff7] px-4 text-base font-black text-white">
+                    Montar minha demonstração grátis <ArrowRight className="h-5 w-5" aria-hidden="true" />
+                  </Link>
+                )}
+              </div>
+            )}
 
             <button
               type="button"

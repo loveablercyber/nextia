@@ -56,6 +56,9 @@ interface OwnServiceOrder {
   adjustmentNotes: Array<{ note: string; at: string }>;
   rating: number | null;
   ratingComment: string | null;
+  checkoutUrl?: string | null;
+  refundStatus?: string | null;
+  promisedDeliveryAt?: string | null;
   timeline: TimelineStep[];
   deliveredAt: string | null;
   createdAt: string;
@@ -70,6 +73,8 @@ interface OwnServiceSubscription {
   currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean;
+  lastPaymentStatus?: string | null;
+  lastPaymentFailedAt?: string | null;
 }
 
 interface OwnServiceCycle {
@@ -82,6 +87,9 @@ interface OwnServiceCycle {
   preview: DeliveryPayload | null;
   delivery: DeliveryPayload | null;
   adjustmentsUsed: number;
+  rating?: number | null;
+  ratingComment?: string | null;
+  promisedDeliveryAt?: string | null;
   deliveredAt: string | null;
 }
 
@@ -171,6 +179,7 @@ export default function OwnServicesPanel() {
   const [adjustText, setAdjustText] = useState<Record<string, string>>({});
   const [ratingDraft, setRatingDraft] = useState<Record<string, { stars: number; comment: string }>>({});
   const [confirmSubAction, setConfirmSubAction] = useState<{ id: string; action: 'pause' | 'cancel' } | null>(null);
+  const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -216,11 +225,54 @@ export default function OwnServicesPanel() {
     setSuccess('');
     try {
       await requestJson(`/api/store/my-own-services/subscriptions/${subscriptionId}/${action}`, { method: 'POST', body: '{}' });
-      setSuccess(action === 'cancel' ? 'Assinatura cancelada. Você mantém o acesso até o fim do período pago.' : action === 'pause' ? 'Assinatura pausada.' : 'Assinatura reativada.');
+      setSuccess(action === 'cancel' ? 'Assinatura cancelada. Não haverá nova cobrança e os recursos mensais foram desligados.' : action === 'pause' ? 'Assinatura pausada. As entregas e recursos mensais param até você retomar.' : 'Assinatura reativada.');
       setConfirmSubAction(null);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Não foi possível alterar a assinatura. Tente de novo.');
+    } finally {
+      setActingId(null);
+    }
+  }
+
+  async function cancelOrder(orderId: string) {
+    setActingId(orderId);
+    setError('');
+    setSuccess('');
+    try {
+      const data = await requestJson<{ refundStatus?: string }>(`/api/store/my-own-services/${orderId}/cancel-order`, {
+        method: 'POST',
+        body: '{}',
+      });
+      setSuccess(data.refundStatus === 'estornado'
+        ? 'Pedido cancelado e valor estornado pelo Mercado Pago.'
+        : data.refundStatus === 'pendente_manual'
+          ? 'Pedido cancelado. O estorno foi solicitado e a equipe conclui pelo Mercado Pago.'
+          : 'Pedido cancelado. Nenhuma cobrança será feita.');
+      setConfirmCancelOrderId(null);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível cancelar o pedido. Tente de novo.');
+    } finally {
+      setActingId(null);
+    }
+  }
+
+  async function authorizeSubscription(subscriptionId: string) {
+    setActingId(subscriptionId);
+    setError('');
+    try {
+      const data = await requestJson<{ checkoutUrl?: string }>(`/api/store/my-own-services/subscriptions/${subscriptionId}/authorize`, {
+        method: 'POST',
+        body: '{}',
+      });
+      if (data.checkoutUrl) {
+        window.location.href = data.checkoutUrl;
+        return;
+      }
+      setError('Não foi possível preparar a autorização agora. Tente novamente em instantes.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível preparar a autorização agora.');
     } finally {
       setActingId(null);
     }
@@ -280,6 +332,12 @@ export default function OwnServicesPanel() {
                     <p className="mt-1 inline-flex rounded-full bg-violet-100 px-3 py-1 text-sm font-black text-violet-800">
                       {STATUS_LABELS[order.status] || order.status}
                     </p>
+                    {order.promisedDeliveryAt && !['entregue', 'cancelado'].includes(order.status) && (
+                      <p className="mt-1 text-base font-semibold text-slate-600">Entrega prevista até {formatDate(order.promisedDeliveryAt)}</p>
+                    )}
+                    {order.status === 'cancelado' && order.refundStatus === 'pendente_manual' && (
+                      <p className="mt-1 text-base font-bold text-amber-800">Estorno solicitado — a equipe conclui pelo Mercado Pago.</p>
+                    )}
                   </div>
                 </div>
 
@@ -303,9 +361,43 @@ export default function OwnServicesPanel() {
                 )}
 
                 {order.status === 'aguardando_pagamento' && (
-                  <p className="mt-4 rounded-2xl bg-amber-50 px-4 py-3 text-base font-bold text-amber-800">
-                    Pagamento ainda não confirmado. Assim que o Mercado Pago confirmar, a produção começa e você acompanha por aqui.
-                  </p>
+                  <div className="mt-4 rounded-2xl bg-amber-50 px-4 py-3">
+                    <p className="text-base font-bold text-amber-800">
+                      Pagamento ainda não confirmado. Assim que o Mercado Pago confirmar, a produção começa e você acompanha por aqui.
+                    </p>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {order.checkoutUrl && (
+                        <a href={order.checkoutUrl} className="inline-flex min-h-12 items-center gap-2 rounded-full bg-[#7b2ff7] px-5 text-base font-black text-white transition hover:bg-[#6825d6]">
+                          Pagar agora {formatBRL(order.totalCents)}
+                        </a>
+                      )}
+                      <button type="button" disabled={acting} onClick={() => setConfirmCancelOrderId(order.id)} className="inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-red-200 bg-white px-5 text-base font-black text-red-700 transition hover:bg-red-50 disabled:opacity-50">
+                        <XCircle className="h-5 w-5" aria-hidden="true" /> Cancelar pedido
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {order.status !== 'aguardando_pagamento' && order.status !== 'entregue' && order.status !== 'cancelado' && (
+                  <div className="mt-3">
+                    <button type="button" disabled={acting} onClick={() => setConfirmCancelOrderId(order.id)} className="inline-flex min-h-11 items-center gap-2 rounded-full border-2 border-red-200 px-4 text-base font-bold text-red-700 transition hover:bg-red-50 disabled:opacity-50">
+                      <XCircle className="h-5 w-5" aria-hidden="true" /> Cancelar pedido
+                    </button>
+                  </div>
+                )}
+                {confirmCancelOrderId === order.id && (
+                  <div className="mt-3 rounded-2xl bg-amber-50 px-4 py-3" role="alertdialog" aria-label="Confirmar cancelamento do pedido">
+                    <p className="text-base font-bold text-amber-900">
+                      Cancelar este pedido? A assinatura mensal e os recursos ligados a ele são desligados e, se já houve pagamento, solicitamos o estorno pelo Mercado Pago.
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <button type="button" disabled={acting} onClick={() => void cancelOrder(order.id)} className="inline-flex min-h-11 items-center rounded-full bg-amber-600 px-4 text-base font-black text-white transition hover:bg-amber-700 disabled:opacity-50">
+                        Sim, cancelar pedido
+                      </button>
+                      <button type="button" onClick={() => setConfirmCancelOrderId(null)} className="inline-flex min-h-11 items-center rounded-full border-2 border-slate-200 bg-white px-4 text-base font-bold text-slate-700">
+                        Voltar
+                      </button>
+                    </div>
+                  </div>
                 )}
 
                 {/* Prévia do pedido único */}
@@ -371,7 +463,14 @@ export default function OwnServicesPanel() {
                       </a>
                     )}
                     {subscription.status === 'aguardando_autorizacao' && !subscription.checkoutUrl && (
-                      <p className="mt-2 text-base font-semibold text-slate-500">Preparando a autorização da mensalidade — atualize a página em instantes.</p>
+                      <button type="button" disabled={actingId === subscription.id} onClick={() => void authorizeSubscription(subscription.id)} className="mt-3 inline-flex min-h-12 items-center gap-2 rounded-full bg-[#7b2ff7] px-5 text-base font-black text-white transition hover:bg-[#6825d6] disabled:opacity-50">
+                        Autorizar mensalidade de {formatBRL(subscription.monthlyCents)}
+                      </button>
+                    )}
+                    {subscription.lastPaymentStatus && subscription.lastPaymentStatus !== 'aprovado' && subscription.status !== 'cancelada' && (
+                      <p className="mt-3 rounded-2xl bg-red-50 px-4 py-3 text-base font-bold text-red-700">
+                        A última cobrança da mensalidade não foi confirmada pelo Mercado Pago. Verifique o cartão na sua conta do Mercado Pago para não interromper o serviço.
+                      </p>
                     )}
                     {(subscription.status === 'ativa' || subscription.status === 'pausada') && (
                       <div className="mt-3 flex flex-wrap gap-2">
@@ -393,8 +492,8 @@ export default function OwnServicesPanel() {
                       <div className="mt-3 rounded-2xl bg-amber-50 px-4 py-3" role="alertdialog" aria-label="Confirmar ação na assinatura">
                         <p className="text-base font-bold text-amber-900">
                           {confirmSubAction.action === 'cancel'
-                            ? 'Cancelar a assinatura? Você mantém o acesso até o fim do período já pago e não será cobrado de novo.'
-                            : 'Pausar a assinatura? As entregas mensais param até você retomar.'}
+                            ? 'Cancelar a assinatura? Não haverá nova cobrança e os recursos mensais (como o bot) são desligados na hora. As entregas já pagas continuam no seu painel.'
+                            : 'Pausar a assinatura? As entregas e recursos mensais param até você retomar.'}
                         </p>
                         <div className="mt-2 flex flex-wrap gap-2">
                           <button type="button" disabled={actingId === subscription.id} onClick={() => void subscriptionAction(subscription.id, confirmSubAction.action)} className="inline-flex min-h-11 items-center rounded-full bg-amber-600 px-4 text-base font-black text-white transition hover:bg-amber-700 disabled:opacity-50">
@@ -450,6 +549,44 @@ export default function OwnServicesPanel() {
                           </div>
                         )}
                         {currentCycle.status === 'entregue' && currentCycle.delivery && <DeliveryView payload={currentCycle.delivery} title="Entrega deste mês" />}
+                        {currentCycle.status === 'entregue' && !currentCycle.rating && (
+                          <div className="mt-3 rounded-2xl border border-violet-100 bg-violet-50/60 p-4">
+                            <p className="text-base font-black text-[#1D0B3D]">Como foi a entrega deste mês?</p>
+                            <div className="mt-2 flex gap-1" role="radiogroup" aria-label="Avaliação do mês em estrelas">
+                              {[1, 2, 3, 4, 5].map((star) => {
+                                const cycleDraft = ratingDraft[currentCycle.id] || { stars: 0, comment: '' };
+                                return (
+                                  <button
+                                    key={star}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={cycleDraft.stars === star}
+                                    aria-label={`${star} estrela${star > 1 ? 's' : ''}`}
+                                    onClick={() => setRatingDraft((current) => ({ ...current, [currentCycle.id]: { ...cycleDraft, stars: star } }))}
+                                    className="flex h-11 w-11 items-center justify-center rounded-full text-amber-400 transition hover:bg-white"
+                                  >
+                                    <Star className="h-7 w-7" fill={star <= cycleDraft.stars ? 'currentColor' : 'none'} aria-hidden="true" />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={acting || (ratingDraft[currentCycle.id]?.stars || 0) < 1}
+                              onClick={async () => {
+                                if (await postAction(order.id, 'rate', { cycleId: currentCycle.id, rating: ratingDraft[currentCycle.id]?.stars, comment: ratingDraft[currentCycle.id]?.comment || '' })) {
+                                  setSuccess('Obrigado pela avaliação do mês! 💜');
+                                }
+                              }}
+                              className="mt-2 inline-flex min-h-12 items-center gap-2 rounded-full bg-[#7b2ff7] px-5 text-base font-black text-white transition hover:bg-[#6825d6] disabled:opacity-50"
+                            >
+                              Enviar avaliação do mês
+                            </button>
+                          </div>
+                        )}
+                        {currentCycle.status === 'entregue' && currentCycle.rating && (
+                          <p className="mt-2 text-base font-bold text-slate-700">Sua avaliação deste mês: {currentCycle.rating}/5</p>
+                        )}
                         {orderCycles.length > 1 && (
                           <details className="mt-3">
                             <summary className="cursor-pointer text-base font-black text-slate-700">Meses anteriores ({orderCycles.length - 1})</summary>
@@ -470,7 +607,7 @@ export default function OwnServicesPanel() {
 
                 {/* Entrega final e avaliação */}
                 {order.status === 'entregue' && order.delivery && <DeliveryView payload={order.delivery} title="Sua entrega final" />}
-                {order.status === 'entregue' && !order.rating && (
+                {(order.status === 'entregue' || orderCycles.some((cycle) => cycle.status === 'entregue')) && !order.rating && !currentCycle?.rating && (
                   <div className="mt-4 rounded-2xl border border-violet-100 bg-violet-50/60 p-4">
                     <p className="text-base font-black text-[#1D0B3D]">Como foi o serviço?</p>
                     <div className="mt-2 flex gap-1" role="radiogroup" aria-label="Avaliação em estrelas">

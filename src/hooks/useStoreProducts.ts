@@ -98,22 +98,33 @@ export function mapOwnServiceToStoreItem(service: OwnServiceData): StoreItem {
 export async function fetchOwnServices(signal?: AbortSignal): Promise<{ services: StoreItem[]; source: StoreDataSource }> {
   try {
     const data = await fetchJson<{ services?: OwnServiceData[] }>('/api/store/own-services', signal);
-    if (Array.isArray(data.services) && data.services.length > 0) {
+    if (Array.isArray(data.services)) {
+      // Lista vazia da API é verdade (Admin desligou tudo): sem fallback.
       const services = data.services.map(mapOwnServiceToStoreItem).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
       return { services, source: 'api' };
     }
     throw new Error('Serviços próprios vazios');
-  } catch {
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') throw err;
     return { services: FALLBACK_OWN_SERVICES.map(mapOwnServiceToStoreItem), source: 'fallback' };
   }
 }
 
 export async function fetchOwnService(slug: string, signal?: AbortSignal): Promise<{ service: OwnServiceData | null; source: StoreDataSource }> {
   try {
-    const data = await fetchJson<{ service?: OwnServiceData }>(`/api/store/own-services/${encodeURIComponent(slug)}`, signal);
+    const response = await fetch(`/api/store/own-services/${encodeURIComponent(slug)}`, {
+      signal, credentials: 'include', cache: 'no-store',
+    });
+    // B-08: 404 = serviço desligado/inexistente no Admin. Fallback local
+    // nunca ressuscita serviço desativado nem preço antigo.
+    if (response.status === 404) return { service: null, source: 'api' };
+    if (!response.ok) throw new Error(`API indisponível (${response.status})`);
+    const data = (await response.json()) as { service?: OwnServiceData };
     if (data.service) return { service: data.service, source: 'api' };
-    throw new Error('Serviço não encontrado');
-  } catch {
+    return { service: null, source: 'api' };
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') throw err;
+    // Só falha de rede/5xx usa o fallback local rotulado.
     const fallback = FALLBACK_OWN_SERVICES.find((entry) => entry.slug === slug);
     return { service: fallback || null, source: 'fallback' };
   }

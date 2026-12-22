@@ -135,7 +135,9 @@ async function readJson(req) {
   // Pedidos da loja aceitam arte em base64 (até ~5 MB); limite maior só aqui.
   const maxBytes = pathname === '/api/app/project/file' ? 28 * 1024 * 1024
     : pathname === '/api/store/product-orders' ? 8 * 1024 * 1024
-      : 1024 * 1024;
+      : pathname === '/api/store/own-service-orders' ? 8 * 1024 * 1024
+        : pathname.startsWith('/api/admin/store/own-service-orders/') ? 16 * 1024 * 1024
+          : 1024 * 1024;
   for await (const chunk of req) {
     totalBytes += chunk.length;
     if (totalBytes > maxBytes) throw httpError(413, 'Corpo da requisição excede o limite permitido.', 'BODY_TOO_LARGE');
@@ -2985,6 +2987,7 @@ function serializeOwnService(row, { includeCost = false } = {}) {
     flowSteps: Array.isArray(row.flow_steps) ? row.flow_steps : [],
     briefingSchema: Array.isArray(row.briefing_schema) ? row.briefing_schema : [],
     addonCode: row.addon_code || null,
+    requiresSite: row.requires_site === true,
     active: row.active !== false,
     sortOrder: Number(row.sort_order || 0),
   };
@@ -3062,6 +3065,10 @@ function serializeOwnServiceOrder(row, { admin = false } = {}) {
     rating: row.rating === null || row.rating === undefined ? null : Number(row.rating),
     ratingComment: row.rating_comment || null,
     timeline: ownServiceTimeline(row),
+    checkoutUrl: row.checkout_url || row.commercial_checkout_url || null,
+    refundStatus: row.refund_status || null,
+    promisedDeliveryAt: row.promised_delivery_at || null,
+    deliveryDays: row.delivery_days === undefined || row.delivery_days === null ? null : Number(row.delivery_days),
     paidAt: row.paid_at || null,
     deliveredAt: row.delivered_at || null,
     createdAt: row.created_at,
@@ -3091,6 +3098,9 @@ function serializeOwnServiceCycle(row) {
     adjustmentsUsed: Number(row.adjustments_used || 0),
     adjustmentNotes: Array.isArray(row.adjustment_notes) ? row.adjustment_notes.map((e) => ({ note: e?.note || e?.comment || '', comment: e?.comment || e?.note || '', at: e?.at || null })) : [],
     paymentStatus: row.payment_status,
+    rating: row.rating === null || row.rating === undefined ? null : Number(row.rating),
+    ratingComment: row.rating_comment || null,
+    promisedDeliveryAt: row.promised_delivery_at || null,
     deliveredAt: row.delivered_at || null,
     createdAt: row.created_at,
   };
@@ -3107,6 +3117,9 @@ function serializeOwnServiceSubscription(row) {
     currentPeriodStart: row.current_period_start || null,
     currentPeriodEnd: row.current_period_end || null,
     cancelAtPeriodEnd: row.cancel_at_period_end === true,
+    lastPaymentStatus: row.last_payment_status || null,
+    lastPaymentFailedAt: row.last_payment_failed_at || null,
+    nextBillingAt: row.next_billing_at || row.current_period_end || null,
     createdAt: row.created_at,
   };
 }
@@ -3152,6 +3165,38 @@ function addonEffectStatus(code, clientStatus) {
   };
 }
 
+// B-06: máquina de estados da assinatura de serviço próprio. Nada sai de
+// 'cancelada'; retomar só de 'pausada' (nunca vira ativa sem autorização);
+// pausar só de 'ativa'; cancelar de aguardando/ativa/pausada/falhou.
+const OWN_SUBSCRIPTION_TRANSITIONS = {
+  pause: { from: ['ativa'], to: 'pausada', error: 'Só é possível pausar uma assinatura ativa.' },
+  resume: { from: ['pausada'], to: 'ativa', error: 'Só é possível retomar uma assinatura pausada e já autorizada no Mercado Pago.' },
+  cancel: { from: ['aguardando_pagamento', 'aguardando_autorizacao', 'ativa', 'pausada', 'falhou'], to: 'cancelada', error: 'Esta assinatura já foi cancelada.' },
+};
+function ownSubscriptionTransition(status, action) {
+  const transition = OWN_SUBSCRIPTION_TRANSITIONS[action];
+  if (!transition) return { ok: false, error: 'Ação inválida para a assinatura.' };
+  if (!transition.from.includes(status)) return { ok: false, error: transition.error };
+  return { ok: true, to: transition.to };
+}
+// Webhook do MP respeita estado terminal: autorizar pelo link antigo não
+// ressuscita assinatura cancelada; pausada só volta com authorized do MP.
+function ownSubscriptionWebhookDecision(status, providerStatus) {
+  if (status === 'cancelada') return { apply: false, reason: 'terminal_cancelada' };
+  if (providerStatus === 'authorized') {
+    return ['aguardando_autorizacao', 'pausada', 'ativa', 'falhou'].includes(status)
+      ? { apply: true, to: 'ativa' } : { apply: false, reason: 'estado_incompativel' };
+  }
+  if (providerStatus === 'paused') return status === 'ativa' ? { apply: true, to: 'pausada' } : { apply: false, reason: 'estado_incompativel' };
+  if (providerStatus === 'cancelled') return { apply: true, to: 'cancelada' };
+  return { apply: false, reason: 'status_desconhecido' };
+}
+// B-11: receita honesta = só pedidos pagos (nunca cancelado/aguardando).
+function ownServiceRevenueCents(ordersByStatus) {
+  return Object.entries(ordersByStatus || {})
+    .filter(([status]) => !['cancelado', 'aguardando_pagamento'].includes(status))
+    .reduce((sum, [, entry]) => sum + Number(entry?.revenueCents || 0), 0);
+}
 // === fim dos helpers puros da loja v2 ===
 
 // Loja (parceiros): tabelas, constraint de item_type e seeds idempotentes
@@ -3160,7 +3205,7 @@ function addonEffectStatus(code, clientStatus) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -3267,7 +3312,8 @@ async function sumActiveMonthlyAddonsCents(client, contractId) {
   if (!contractId) return 0;
   const result = await client.query(
     `SELECT COALESCE(SUM(amount_cents), 0)::int AS total FROM public.client_addons
-     WHERE contract_id = $1 AND status = 'active' AND billing_cycle = 'monthly'`,
+     WHERE contract_id = $1 AND status = 'active' AND billing_cycle = 'monthly'
+       AND COALESCE(billing_source, 'contract') <> 'own_service'`,
     [contractId],
   );
   return Number(result.rows[0]?.total || 0);
@@ -3352,8 +3398,10 @@ async function changeClientAddonStatus(client, addonId, action, { userId = null 
   if (!transition.from.includes(addon.status)) throw httpError(409, transition.error, 'ADDON_TRANSITION_INVALID');
 
   // Contrato alvo: o do add-on ou o contrato vigente mais recente do cliente.
-  let contractId = addon.contract_id || null;
-  if (!contractId) {
+  // B-07: add-on de serviço próprio é cobrado pela assinatura do serviço —
+  // nunca liga ao contrato do plano (seria cobrança dupla).
+  let contractId = addon.billing_source === 'own_service' ? null : (addon.contract_id || null);
+  if (!contractId && addon.billing_source !== 'own_service') {
     const contractResult = await client.query(
       `SELECT id FROM public.commercial_plan_contracts
        WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled')
@@ -3367,7 +3415,7 @@ async function changeClientAddonStatus(client, addonId, action, { userId = null 
   const updatedResult = await client.query(
     `UPDATE public.client_addons
      SET status = $2,
-         contract_id = COALESCE(contract_id, $3),
+         contract_id = CASE WHEN billing_source = 'own_service' THEN NULL ELSE COALESCE(contract_id, $3) END,
          paused_at = CASE WHEN $2 = 'paused' THEN NOW() WHEN $2 = 'active' THEN NULL ELSE paused_at END,
          cancelled_at = CASE WHEN $2 = 'cancelled' THEN NOW() ELSE cancelled_at END,
          started_at = CASE WHEN $2 = 'active' THEN COALESCE(started_at, NOW()) ELSE started_at END,
@@ -3426,6 +3474,159 @@ async function applyAddonEffect(client, { userId, addonCode, clientStatus, siteI
     );
   }
   return { applied: true, siteId: targetSiteId };
+}
+
+// ===== Serviços próprios: cascata assinatura → add-on (B-06/B-07/B-09) =====
+// O add-on ligado a um serviço próprio (ex.: bot de WhatsApp) é cobrado
+// só pela assinatura do serviço (billing_source='own_service', sem
+// contract_id): pausar/cancelar a assinatura pausa/cancela o add-on e
+// desliga os módulos do site na hora.
+async function syncOwnServiceAddons(client, { commercialOrderId, userId, clientStatus }) {
+  if (!commercialOrderId || !(await clientAddonsTableExists(client))) return [];
+  const rowsResult = await client.query(
+    `SELECT * FROM public.client_addons
+     WHERE order_id = $1 AND status <> 'cancelled' FOR UPDATE`,
+    [commercialOrderId],
+  ).catch(() => ({ rows: [] }));
+  const changed = [];
+  for (const addon of rowsResult.rows) {
+    const previousContractId = addon.contract_id || null;
+    const previousActiveMonthlyCents = previousContractId
+      ? await sumActiveMonthlyAddonsCents(client, previousContractId) : 0;
+    const updated = await client.query(
+      `UPDATE public.client_addons
+       SET status = $2, billing_source = 'own_service', contract_id = NULL,
+           paused_at = CASE WHEN $2 = 'paused' THEN NOW() WHEN $2 = 'active' THEN NULL ELSE paused_at END,
+           cancelled_at = CASE WHEN $2 = 'cancelled' THEN NOW() ELSE cancelled_at END,
+           started_at = CASE WHEN $2 = 'active' THEN COALESCE(started_at, NOW()) ELSE started_at END,
+           updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [addon.id, clientStatus],
+    );
+    if (previousContractId) {
+      await recalcContractAddons(client, previousContractId, { previousActiveMonthlyCents }).catch(() => undefined);
+    }
+    await applyAddonEffect(client, { userId: userId || addon.user_id, addonCode: addon.addon_code, clientStatus });
+    changed.push(updated.rows[0]);
+  }
+  return changed;
+}
+
+async function ownServiceCommercialOrderId(client, ownOrderId) {
+  const result = await client.query(
+    'SELECT commercial_order_id FROM public.own_service_orders WHERE id = $1',
+    [ownOrderId],
+  ).catch(() => ({ rows: [] }));
+  return result.rows[0]?.commercial_order_id || null;
+}
+
+// PUT de status no preapproval do MP. Retorna 'ok' | 'sem_assinatura' | 'falhou'.
+async function mpSetPreapprovalStatus(mpSubscriptionId, status) {
+  const config = mercadoPagoConfig();
+  if (!mpSubscriptionId || !config.configured) return 'sem_assinatura';
+  try {
+    const response = await fetchWithTimeout(
+      `${mpApiBaseUrl()}/preapproval/${encodeURIComponent(mpSubscriptionId)}`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${config.accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      },
+    );
+    return response.ok ? 'ok' : 'falhou';
+  } catch (err) {
+    console.error('[Own Service MP Status]', err.message || err);
+    return 'falhou';
+  }
+}
+
+// Estorno integral no MP do pagamento do pedido (B-09). Sem pagamento
+// aprovado não há o que estornar; falha vira tarefa explícita no Admin
+// (refund_status='pendente_manual'), nunca silêncio.
+async function refundOwnServiceOrder(client, ownOrder) {
+  const commercialOrderId = ownOrder.commercial_order_id || null;
+  if (!commercialOrderId || ownOrder.payment_status !== 'pago') {
+    return { refundStatus: 'sem_pagamento', refunded: false };
+  }
+  const config = mercadoPagoConfig();
+  const commercialResult = await client.query(
+    'SELECT provider_payment_id, status FROM public.commercial_orders WHERE id = $1',
+    [commercialOrderId],
+  ).catch(() => ({ rows: [] }));
+  const paymentId = commercialResult.rows[0]?.provider_payment_id || null;
+  let refundStatus = 'pendente_manual';
+  let refundProviderId = null;
+  if (paymentId && config.configured) {
+    try {
+      const response = await fetchWithTimeout(
+        `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(paymentId)}/refunds`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.accessToken}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': `own-service-refund-${ownOrder.id}`,
+          },
+          body: JSON.stringify({}),
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        refundStatus = 'estornado';
+        refundProviderId = data.id ? String(data.id) : null;
+      } else {
+        console.error('[Own Service Refund] MP recusou', ownOrder.id, response.status, data?.message || '');
+      }
+    } catch (err) {
+      console.error('[Own Service Refund]', err.message || err);
+    }
+  }
+  await client.query(
+    `UPDATE public.own_service_orders
+     SET refund_status = $2, refund_provider_id = $3, refund_requested_at = NOW(),
+         payment_status = CASE WHEN $2 = 'estornado' THEN 'estornado' ELSE payment_status END,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [ownOrder.id, refundStatus, refundProviderId],
+  ).catch(() => undefined);
+  if (refundStatus === 'estornado') {
+    await client.query(
+      `UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1`,
+      [commercialOrderId],
+    ).catch(() => undefined);
+    await client.query(
+      `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`,
+      [commercialOrderId],
+    ).catch(() => undefined);
+  }
+  return { refundStatus, refunded: refundStatus === 'estornado' };
+}
+
+// B-07: bot (requires_site) só vende para quem tem site Nextia, demonstração
+// ativa ou contrato de plano — nunca "ativo sem efeito" para quem não tem.
+async function userHasNextiaSiteOrContract(client, userId) {
+  const site = await client.query(
+    `SELECT si.id FROM public.site_instances si
+     JOIN public.organization_members m
+       ON m.organization_id = si.organization_id AND m.user_id = $1 AND m.status = 'active'
+     LIMIT 1`,
+    [userId],
+  ).catch(() => ({ rows: [] }));
+  if (site.rows[0]) return true;
+  const preview = await client.query(
+    `SELECT id FROM public.acquisition_preview_projects
+     WHERE owner_user_id = $1 AND demo_status IN ('active', 'published')
+       AND (expires_at IS NULL OR expires_at > NOW())
+     LIMIT 1`,
+    [userId],
+  ).catch(() => ({ rows: [] }));
+  if (preview.rows[0]) return true;
+  const contract = await client.query(
+    `SELECT id FROM public.commercial_plan_contracts
+     WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled') LIMIT 1`,
+    [userId],
+  ).catch(() => ({ rows: [] }));
+  return Boolean(contract.rows[0]);
 }
 
 async function siteInstanceHasContentColumns(client) {
@@ -4073,7 +4274,8 @@ try {
         'SELECT id FROM public.commercial_plan_contracts WHERE order_id = $1 LIMIT 1',
         [orderId],
       );
-      addonStandaloneOrder = planContractResult.rows.length === 0
+      addonStandaloneOrder = order.item_type !== 'own_service'
+        && planContractResult.rows.length === 0
         && pendingClientAddons.some((addon) => addon.addon_code === order.item_id);
     }
   }
@@ -4127,48 +4329,30 @@ try {
     // (briefing já veio no pedido); recorrente cria a assinatura MP.
     if (approved) {
       const ownResult = await client.query(
-        `UPDATE public.own_service_orders
-         SET payment_status = 'pago', status = 'briefing_recebido', paid_at = COALESCE(paid_at, NOW()),
-             status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
-         WHERE commercial_order_id = $1 AND status = 'aguardando_pagamento'
-         RETURNING id, public_code, service_name_snapshot, billing_type`,
+        `UPDATE public.own_service_orders o
+         SET payment_status = 'pago', status = 'briefing_recebido', paid_at = COALESCE(o.paid_at, NOW()),
+             promised_delivery_at = COALESCE(o.promised_delivery_at, NOW() + (COALESCE(s.delivery_days, 5) || ' days')::interval),
+             status_history = COALESCE(o.status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
+         FROM public.own_services s
+         WHERE s.id = o.own_service_id AND o.commercial_order_id = $1 AND o.status = 'aguardando_pagamento'
+         RETURNING o.id, o.public_code, o.service_name_snapshot, o.billing_type, s.delivery_days`,
         [orderId, JSON.stringify([{ status: 'briefing_recebido', at: new Date().toISOString(), by: 'pagamento' }])],
       );
       const ownOrder = ownResult.rows[0];
       if (ownOrder) {
-        // Bot de WhatsApp: ativa o add-on ligado ao pedido (mesma regra da
-        // compra avulsa de add-on) e recalcula o contrato, se houver.
+        // Bot de WhatsApp (B-07): ativa o add-on ligado ao pedido cobrado
+        // só pela assinatura do serviço — sem somar no contrato do plano.
         if (pendingClientAddons.length > 0) {
-          const targetContractResult = await client.query(
-            `SELECT id FROM public.commercial_plan_contracts
-             WHERE user_id = $1 AND status NOT IN ('failed', 'cancelled')
-             ORDER BY created_at DESC LIMIT 1`,
-            [order.user_id],
-          );
-          const targetContractId = targetContractResult.rows[0]?.id || null;
-          const previousActiveMonthlyCents = targetContractId
-            ? await sumActiveMonthlyAddonsCents(client, targetContractId)
-            : 0;
-          const activatedResult = await client.query(
-            `UPDATE public.client_addons
-             SET status = 'active', started_at = COALESCE(started_at, NOW()),
-                 contract_id = COALESCE(contract_id, $2), updated_at = NOW()
-             WHERE order_id = $1 AND status = 'pendente'
-             RETURNING *`,
-            [orderId, targetContractId],
-          );
-          if (targetContractId && activatedResult.rows.some((addon) => addon.billing_cycle === 'monthly')) {
-            addonRecalcInfo = await recalcContractAddons(client, targetContractId, { previousActiveMonthlyCents });
-          }
-          for (const activatedAddon of activatedResult.rows) {
-            await applyAddonEffect(client, { userId: order.user_id, addonCode: activatedAddon.addon_code, clientStatus: 'active' });
-          }
+          await syncOwnServiceAddons(client, {
+            commercialOrderId: orderId, userId: order.user_id, clientStatus: 'active',
+          });
         }
         if (ownOrder.billing_type === 'recurring') {
           const window = nextOwnServiceCycleWindow(new Date().toISOString());
           const subResult = await client.query(
             `UPDATE public.own_service_subscriptions
-             SET status = 'aguardando_autorizacao', current_period_start = $2, current_period_end = $3, updated_at = NOW()
+             SET status = 'aguardando_autorizacao', current_period_start = $2, current_period_end = $3,
+                 next_billing_at = $3, updated_at = NOW()
              WHERE order_id = $1 AND status = 'aguardando_pagamento'
              RETURNING id`,
             [ownOrder.id, window.start, window.end],
@@ -4177,10 +4361,10 @@ try {
           if (subscriptionId) {
             await client.query(
               `INSERT INTO public.own_service_cycles
-                (subscription_id, order_id, user_id, cycle_number, period_start, period_end, status, payment_status)
-               VALUES ($1,$2,$3,1,$4,$5,'aguardando_producao','pago')
+                (subscription_id, order_id, user_id, cycle_number, period_start, period_end, status, payment_status, promised_delivery_at)
+               VALUES ($1,$2,$3,1,$4,$5,'aguardando_producao','pago',$4::timestamptz + ($6 || ' days')::interval)
                ON CONFLICT (subscription_id, cycle_number) DO NOTHING`,
-              [subscriptionId, ownOrder.id, order.user_id, window.start, window.end],
+              [subscriptionId, ownOrder.id, order.user_id, window.start, window.end, String(Number(ownOrder.delivery_days || 5))],
             );
           }
         }
@@ -4634,6 +4818,9 @@ async function ensureOwnServiceSubscription(client, { commercialOrderId, baseUrl
       backUrl: `${baseUrl}/painel/meus-servicos`,
       notificationUrl: `${baseUrl}/api/commerce/webhook`,
       terms,
+      // B-03: 1ª mensalidade já paga no checkout; recorrência só cobra
+      // no fim do período do ciclo 1 (nunca duas vezes o 1º mês).
+      startDate: subscription.current_period_end || null,
     })),
   });
   const providerData = await response.json().catch(() => ({}));
@@ -4653,6 +4840,8 @@ async function ensureOwnServiceSubscription(client, { commercialOrderId, baseUrl
 
 // Sincroniza o status de uma assinatura de serviço próprio a partir do MP
 // (autorizada/pausada/cancelada) e abre o ciclo mensal quando cabível.
+// B-06: estado terminal respeitado; B-07: add-on acompanha a assinatura;
+// B-14: renovação recusada/divergente fica registrada e avisa o cliente.
 async function syncOwnServiceSubscription(client, { subscriptionId, providerData, paymentId = null }) {
   const subResult = await client.query(
     'SELECT * FROM public.own_service_subscriptions WHERE id = $1 FOR UPDATE',
@@ -4661,52 +4850,83 @@ async function syncOwnServiceSubscription(client, { subscriptionId, providerData
   const subscription = subResult.rows[0];
   if (!subscription) return { ignored: true };
   const providerStatus = String(providerData?.status || '').toLowerCase();
-  if (providerStatus === 'authorized') {
+  const commercialOrderId = await ownServiceCommercialOrderId(client, subscription.order_id);
+
+  if (['authorized', 'paused', 'cancelled'].includes(providerStatus)) {
+    const decision = ownSubscriptionWebhookDecision(subscription.status, providerStatus);
+    if (!decision.apply) return { status: 'ignored', reason: decision.reason };
     await client.query(
-      `UPDATE public.own_service_subscriptions SET status = 'ativa', updated_at = NOW() WHERE id = $1`,
-      [subscriptionId],
+      `UPDATE public.own_service_subscriptions
+       SET status = $2, cancel_at_period_end = CASE WHEN $2 = 'cancelada' THEN TRUE ELSE cancel_at_period_end END,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [subscriptionId, decision.to],
     );
-    return { status: 'ativa' };
+    if (decision.to === 'ativa') {
+      await syncOwnServiceAddons(client, { commercialOrderId, userId: subscription.user_id, clientStatus: 'active' });
+    } else if (decision.to === 'pausada') {
+      await syncOwnServiceAddons(client, { commercialOrderId, userId: subscription.user_id, clientStatus: 'paused' });
+    } else if (decision.to === 'cancelada') {
+      await syncOwnServiceAddons(client, { commercialOrderId, userId: subscription.user_id, clientStatus: 'cancelled' });
+    }
+    return { status: decision.to };
   }
-  if (providerStatus === 'paused') {
-    await client.query(
-      `UPDATE public.own_service_subscriptions SET status = 'pausada', updated_at = NOW() WHERE id = $1 AND status = 'ativa'`,
-      [subscriptionId],
-    );
-    return { status: 'pausada' };
-  }
-  if (providerStatus === 'cancelled') {
-    await client.query(
-      `UPDATE public.own_service_subscriptions SET status = 'cancelada', updated_at = NOW() WHERE id = $1`,
-      [subscriptionId],
-    );
-    return { status: 'cancelada' };
-  }
-  // Pagamento de renovação aprovado: abre o próximo ciclo mensal.
-  if (providerStatus === 'approved' && paymentId) {
+
+  // Pagamento de renovação (type payment ou subscription_authorized_payment
+  // já resolvido para o pagamento): abre o próximo ciclo mensal.
+  if (paymentId && ['approved', 'rejected', 'cancelled', 'refunded', 'charged_back'].includes(providerStatus)) {
+    if (subscription.status === 'cancelada') return { status: 'ignored', reason: 'terminal_cancelada' };
     const amountCents = Math.round(Number(providerData.transaction_amount || 0) * 100);
-    if (amountCents !== Number(subscription.monthly_cents)) return { ignored: true, reason: 'amount_mismatch' };
+    if (providerStatus !== 'approved' || amountCents !== Number(subscription.monthly_cents)) {
+      // B-14: falha registrada + aviso (dunning), sem abrir ciclo.
+      const reason = providerStatus !== 'approved' ? `pagamento_${providerStatus}` : 'valor_divergente';
+      await client.query(
+        `UPDATE public.own_service_subscriptions
+         SET last_payment_status = $2, last_payment_failed_at = NOW(), updated_at = NOW()
+         WHERE id = $1`,
+        [subscriptionId, reason],
+      ).catch(() => undefined);
+      await client.query(
+        `INSERT INTO public.notifications(user_id,title,message,type)
+         VALUES ($1,'Mensalidade não confirmada',$2,'payment')`,
+        [subscription.user_id, 'A cobrança da mensalidade do seu serviço não foi confirmada pelo Mercado Pago. Verifique o cartão na sua conta do Mercado Pago ou fale com a Nextia em Meus Serviços para não interromper o serviço.'],
+      );
+      return { status: 'payment_failed', reason };
+    }
+    const alreadyResult = await client.query(
+      'SELECT id FROM public.own_service_cycles WHERE subscription_id = $1 AND provider_payment_id = $2 LIMIT 1',
+      [subscriptionId, String(paymentId)],
+    );
+    if (alreadyResult.rows[0]) return { status: 'already_processed' };
     const lastCycleResult = await client.query(
       'SELECT * FROM public.own_service_cycles WHERE subscription_id = $1 ORDER BY cycle_number DESC LIMIT 1',
       [subscriptionId],
     );
     const lastCycle = lastCycleResult.rows[0];
-    if (lastCycle && String(lastCycle.provider_payment_id || '') === String(paymentId)) return { status: 'already_processed' };
     const nextNumber = (Number(lastCycle?.cycle_number || 0)) + 1;
     const window = nextOwnServiceCycleWindow(lastCycle?.period_end || new Date().toISOString());
-    await client.query(
+    const serviceResult = await client.query(
+      'SELECT delivery_days FROM public.own_services WHERE id = $1',
+      [subscription.own_service_id],
+    ).catch(() => ({ rows: [] }));
+    const deliveryDays = Number(serviceResult.rows[0]?.delivery_days || 5);
+    const inserted = await client.query(
       `INSERT INTO public.own_service_cycles
-        (subscription_id, order_id, user_id, cycle_number, period_start, period_end, status, payment_status, provider_payment_id)
-       VALUES ($1,$2,$3,$4,$5,$6,'aguardando_producao','pago',$7)
-       ON CONFLICT (subscription_id, cycle_number) DO NOTHING`,
-      [subscriptionId, subscription.order_id, subscription.user_id, nextNumber, window.start, window.end, String(paymentId)],
+        (subscription_id, order_id, user_id, cycle_number, period_start, period_end, status, payment_status, provider_payment_id, promised_delivery_at)
+       VALUES ($1,$2,$3,$4,$5,$6,'aguardando_producao','pago',$7,$5::timestamptz + ($8 || ' days')::interval)
+       ON CONFLICT (subscription_id, cycle_number) DO NOTHING
+       RETURNING id`,
+      [subscriptionId, subscription.order_id, subscription.user_id, nextNumber, window.start, window.end, String(paymentId), String(deliveryDays)],
     );
+    if (!inserted.rows[0]) return { status: 'already_processed' };
     await client.query(
       `UPDATE public.own_service_subscriptions
-       SET status = 'ativa', current_period_start = $2, current_period_end = $3, updated_at = NOW()
+       SET status = 'ativa', current_period_start = $2, current_period_end = $3, next_billing_at = $3,
+           last_payment_status = 'aprovado', updated_at = NOW()
        WHERE id = $1`,
       [subscriptionId, window.start, window.end],
     );
+    await syncOwnServiceAddons(client, { commercialOrderId, userId: subscription.user_id, clientStatus: 'active' });
     await client.query(
       `INSERT INTO public.notifications(user_id,title,message,type)
        VALUES ($1,'Novo mês do seu serviço',$2,'payment')`,
@@ -4722,7 +4942,7 @@ async function syncOwnServiceSubscription(client, { subscriptionId, providerData
 // webhook. Nunca confirma sem pagamento aprovado de valor exato.
 async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes = 5 } = {}) {
   const config = mercadoPagoConfig();
-  const summary = { ordersChecked: 0, ordersConfirmed: 0, ordersAlerted: 0, subscriptionsCreated: 0, subscriptionsSynced: 0, legacyConfirmed: 0, errors: [] };
+  const summary = { ordersChecked: 0, ordersConfirmed: 0, ordersAlerted: 0, subscriptionsCreated: 0, subscriptionsSynced: 0, ownSubscriptionsCreated: 0, ownSubscriptionsSynced: 0, ownCyclesOpened: 0, legacyConfirmed: 0, errors: [] };
   if (!config.configured) return { ...summary, skipped: 'mp_not_configured' };
   const baseUrl = process.env.APP_URL?.replace(/\/$/, '') || 'https://nextia.dev.br';
   const headers = { Authorization: `Bearer ${config.accessToken}` };
@@ -4771,6 +4991,9 @@ async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes =
             summary.ordersConfirmed += 1;
             const sub = await ensureOrderSubscription(client, { orderId: order.id, baseUrl });
             if (sub.created) summary.subscriptionsCreated += 1;
+            const ownSub = await ensureOwnServiceSubscription(client, { commercialOrderId: order.id, baseUrl })
+              .catch(() => ({ failed: true }));
+            if (ownSub.created) summary.ownSubscriptionsCreated += 1;
           }
         } catch (error) {
           await client.query(`UPDATE public.provider_webhook_events SET status='failed',error_message=$2 WHERE id=$1`, [eventInsert.rows[0].id, String(error.message || error).slice(0, 1000)]).catch(() => undefined);
@@ -4832,6 +5055,127 @@ async function reconcilePendingPayments(client, { limit = 20, olderThanMinutes =
       }
     } catch (error) {
       summary.errors.push(`subscription ${contract.id}: ${error.message || error}`);
+    }
+  }
+
+  // B-02: assinaturas de serviços próprios na reconciliação — criação de
+  // preapproval que falhou, autorização pendente e renovação com webhook
+  // perdido (busca pagamentos pela referência externa da assinatura).
+  await ensureStoreSchema(client).catch(() => undefined);
+  const ownPendingCreation = await client.query(
+    `SELECT o.commercial_order_id FROM public.own_service_subscriptions s
+     JOIN public.own_service_orders o ON o.id = s.order_id
+     WHERE s.status = 'aguardando_autorizacao' AND s.mp_subscription_id IS NULL
+       AND o.commercial_order_id IS NOT NULL
+     ORDER BY s.created_at ASC LIMIT $1`,
+    [limit],
+  ).catch(() => ({ rows: [] }));
+  for (const row of ownPendingCreation.rows) {
+    try {
+      const created = await ensureOwnServiceSubscription(client, { commercialOrderId: row.commercial_order_id, baseUrl });
+      if (created.created) summary.ownSubscriptionsCreated += 1;
+    } catch (error) {
+      summary.errors.push(`own subscription create ${row.commercial_order_id}: ${error.message || error}`);
+    }
+  }
+  const ownSubscriptions = await client.query(
+    `SELECT id, status, mp_subscription_id, monthly_cents, current_period_end
+     FROM public.own_service_subscriptions
+     WHERE status IN ('aguardando_autorizacao', 'ativa', 'pausada') AND mp_subscription_id IS NOT NULL
+     ORDER BY updated_at ASC LIMIT $1`,
+    [limit],
+  ).catch(() => ({ rows: [] }));
+  for (const ownSub of ownSubscriptions.rows) {
+    try {
+      const lookup = await fetchWithTimeout(
+        `${mpApiBaseUrl()}/preapproval/${encodeURIComponent(ownSub.mp_subscription_id)}`,
+        { headers },
+      );
+      if (lookup.ok) {
+        const providerData = await lookup.json();
+        if (providerData.status && providerData.status !== 'pending') {
+          await client.query('BEGIN');
+          try {
+            const syncResult = await syncOwnServiceSubscription(client, {
+              subscriptionId: ownSub.id, providerData,
+            });
+            await client.query('COMMIT');
+            if (syncResult.status && syncResult.status !== 'ignored') summary.ownSubscriptionsSynced += 1;
+          } catch (error) {
+            await client.query('ROLLBACK').catch(() => undefined);
+            summary.errors.push(`own subscription sync ${ownSub.id}: ${error.message || error}`);
+          }
+        }
+      }
+      // Renovação: pagamento aprovado da assinatura ainda sem ciclo.
+      if (ownSub.status === 'ativa') {
+        const search = await fetchWithTimeout(
+          `${mpApiBaseUrl()}/v1/payments/search?external_reference=${encodeURIComponent(`ownservice:${ownSub.id}:subscription`)}&sort=date_created&criteria=desc&limit=5`,
+          { headers },
+        );
+        if (search.ok) {
+          const data = await search.json();
+          const payments = (Array.isArray(data.results) ? data.results : [])
+            .filter((payment) => payment.status === 'approved'
+              && Math.round(Number(payment.transaction_amount) * 100) === Number(ownSub.monthly_cents))
+            .reverse();
+          for (const payment of payments) {
+            await client.query('BEGIN');
+            try {
+              const syncResult = await syncOwnServiceSubscription(client, {
+                subscriptionId: ownSub.id, providerData: payment, paymentId: String(payment.id),
+              });
+              await client.query('COMMIT');
+              if (syncResult.status === 'cycle_opened') summary.ownCyclesOpened += 1;
+            } catch (error) {
+              await client.query('ROLLBACK').catch(() => undefined);
+              summary.errors.push(`own renewal ${ownSub.id}: ${error.message || error}`);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      summary.errors.push(`own subscription ${ownSub.id}: ${error.message || error}`);
+    }
+  }
+
+  // B-18: pedido aguardando pagamento há mais de 7 dias expira em cascata
+  // (assinatura/add-on cancelados, sem cobrança).
+  const expiredOwnOrders = await client.query(
+    `SELECT id, user_id, commercial_order_id FROM public.own_service_orders
+     WHERE status = 'aguardando_pagamento' AND created_at < NOW() - INTERVAL '7 days'
+     ORDER BY created_at ASC LIMIT $1`,
+    [limit],
+  ).catch(() => ({ rows: [] }));
+  for (const expired of expiredOwnOrders.rows) {
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE public.own_service_orders
+         SET status = 'cancelado', cancelled_at = NOW(), cancel_reason = 'expirado_sem_pagamento',
+             payment_status = 'falhou', updated_at = NOW()
+         WHERE id = $1 AND status = 'aguardando_pagamento'`,
+        [expired.id],
+      );
+      await client.query(
+        `UPDATE public.own_service_subscriptions SET status = 'cancelada', updated_at = NOW()
+         WHERE order_id = $1 AND status IN ('aguardando_pagamento', 'aguardando_autorizacao')`,
+        [expired.id],
+      ).catch(() => undefined);
+      await syncOwnServiceAddons(client, {
+        commercialOrderId: expired.commercial_order_id, userId: expired.user_id, clientStatus: 'cancelled',
+      });
+      if (expired.commercial_order_id) {
+        await client.query(
+          `UPDATE public.commercial_orders SET status = 'failed', updated_at = NOW()
+           WHERE id = $1 AND status = 'payment_pending'`,
+          [expired.commercial_order_id],
+        ).catch(() => undefined);
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      summary.errors.push(`own order expire ${expired.id}: ${error.message || error}`);
     }
   }
 
@@ -6323,27 +6667,90 @@ async function handleCatalogApi(req, res, url) {
     // ===== Serviços próprios estilo Fiverr (cliente) =====
     if (url.pathname === '/api/store/own-services' && req.method === 'GET') {
       const result = await client.query(
-        'SELECT * FROM public.own_services WHERE active = TRUE ORDER BY sort_order, name',
+        `SELECT s.*,
+                (SELECT AVG(r.rating)::float FROM (
+                   SELECT o.rating FROM public.own_service_orders o
+                   WHERE o.own_service_id = s.id AND o.rating IS NOT NULL
+                   UNION ALL
+                   SELECT c.rating FROM public.own_service_cycles c
+                   JOIN public.own_service_orders o2 ON o2.id = c.order_id
+                   WHERE o2.own_service_id = s.id AND c.rating IS NOT NULL
+                 ) r) AS avg_rating,
+                (SELECT COUNT(*)::int FROM (
+                   SELECT o.rating FROM public.own_service_orders o
+                   WHERE o.own_service_id = s.id AND o.rating IS NOT NULL
+                   UNION ALL
+                   SELECT c.rating FROM public.own_service_cycles c
+                   JOIN public.own_service_orders o2 ON o2.id = c.order_id
+                   WHERE o2.own_service_id = s.id AND c.rating IS NOT NULL
+                 ) r) AS ratings
+         FROM public.own_services s WHERE s.active = TRUE ORDER BY s.sort_order, s.name`,
       );
-      return json(res, 200, { services: result.rows.map((row) => serializeOwnService(row)) });
+      return json(res, 200, {
+        services: result.rows.map((row) => ({
+          ...serializeOwnService(row),
+          avgRating: row.avg_rating ?? null,
+          ratings: Number(row.ratings || 0),
+        })),
+      });
     }
 
     const ownServiceMatch = url.pathname.match(/^\/api\/store\/own-services\/([^/]+)$/);
     if (ownServiceMatch && req.method === 'GET') {
       const slug = decodeURIComponent(ownServiceMatch[1]).trim().toLowerCase();
       const result = await client.query(
-        'SELECT * FROM public.own_services WHERE slug = $1 AND active = TRUE',
+        `SELECT s.*,
+                (SELECT AVG(r.rating)::float FROM (
+                   SELECT o.rating FROM public.own_service_orders o
+                   WHERE o.own_service_id = s.id AND o.rating IS NOT NULL
+                   UNION ALL
+                   SELECT c.rating FROM public.own_service_cycles c
+                   JOIN public.own_service_orders o2 ON o2.id = c.order_id
+                   WHERE o2.own_service_id = s.id AND c.rating IS NOT NULL
+                 ) r) AS avg_rating,
+                (SELECT COUNT(*)::int FROM (
+                   SELECT o.rating FROM public.own_service_orders o
+                   WHERE o.own_service_id = s.id AND o.rating IS NOT NULL
+                   UNION ALL
+                   SELECT c.rating FROM public.own_service_cycles c
+                   JOIN public.own_service_orders o2 ON o2.id = c.order_id
+                   WHERE o2.own_service_id = s.id AND c.rating IS NOT NULL
+                 ) r) AS ratings
+         FROM public.own_services s WHERE s.slug = $1 AND s.active = TRUE`,
         [slug],
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Serviço não encontrado.' });
-      return json(res, 200, { service: serializeOwnService(result.rows[0]) });
+      const reviewsResult = await client.query(
+        `SELECT rating, rating_comment, rated_at FROM (
+           SELECT o.rating, o.rating_comment, o.rated_at FROM public.own_service_orders o
+           WHERE o.own_service_id = $1 AND o.rating IS NOT NULL
+           UNION ALL
+           SELECT c.rating, c.rating_comment, c.rated_at FROM public.own_service_cycles c
+           JOIN public.own_service_orders o2 ON o2.id = c.order_id
+           WHERE o2.own_service_id = $1 AND c.rating IS NOT NULL
+         ) reviews ORDER BY rated_at DESC NULLS LAST LIMIT 6`,
+        [result.rows[0].id],
+      ).catch(() => ({ rows: [] }));
+      return json(res, 200, {
+        service: {
+          ...serializeOwnService(result.rows[0]),
+          avgRating: result.rows[0].avg_rating ?? null,
+          ratings: Number(result.rows[0].ratings || 0),
+          reviews: reviewsResult.rows.map((row) => ({
+            rating: Number(row.rating),
+            comment: row.rating_comment || null,
+            ratedAt: row.rated_at || null,
+          })),
+        },
+      });
     }
 
     if (url.pathname === '/api/store/own-service-orders' && req.method === 'POST') {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para contratar o serviço.' });
       if (!requireVerifiedEmail(res, sessionProfile)) return;
       const body = await readJson(req);
-      const serviceSlug = String(body.serviceSlug || '').trim().toLowerCase();
+      // B-01: a tela envia { slug }; a API também aceita { serviceSlug }.
+      const serviceSlug = String(body.serviceSlug || body.slug || '').trim().toLowerCase();
       if (!serviceSlug) return json(res, 400, { error: 'Informe o serviço desejado.' });
       const mpConfig = mercadoPagoConfig();
       if (!mpConfig.configured) return json(res, 503, { error: mpConfig.configError });
@@ -6364,10 +6771,72 @@ async function handleCatalogApi(req, res, url) {
         mpFeePercent: Number(service.mp_fee_percent ?? 4.99),
       });
       if (!margin.ok) return json(res, 409, { error: 'Este serviço está temporariamente indisponível. Fale com a Nextia.' });
+      // B-07: bot exige site/demonstração/contrato Nextia (sem venda vazia).
+      if ((service.requires_site === true || service.addon_code === 'addon-bot-whatsapp')
+        && !(await userHasNextiaSiteOrContract(client, sessionProfile.id))) {
+        return json(res, 409, {
+          error: 'O bot de WhatsApp funciona junto do seu site Nextia. Monte sua demonstração gratuita ou ative um plano e depois contrate o bot — assim ele já nasce ligado no seu número.',
+          code: 'REQUIRES_NEXTIA_SITE',
+          actionPath: '/loja/testar',
+        });
+      }
+      // B-07: quem já tem o add-on aberto não compra de novo (cobrança dupla).
+      if (service.addon_code && await clientAddonsTableExists(client)) {
+        const existingAddon = await client.query(
+          `SELECT id, status FROM public.client_addons
+           WHERE user_id = $1 AND addon_code = $2 AND status IN ('pendente', 'active', 'paused') LIMIT 1`,
+          [sessionProfile.id, service.addon_code],
+        ).catch(() => ({ rows: [] }));
+        if (existingAddon.rows[0]) {
+          return json(res, 409, {
+            error: 'Você já tem este recurso ativo ou aguardando pagamento. Gerencie em Meus Serviços — não cobramos duas vezes pelo mesmo bot.',
+            code: 'ADDON_ALREADY_EXISTS',
+          });
+        }
+      }
+      // B-18: idempotência — repetir/voltar com a mesma chave devolve o
+      // pedido já criado (com o checkout para retomar), sem duplicar.
+      const idempotencyKey = String(body.idempotencyKey || req.headers['x-idempotency-key'] || '').trim().slice(0, 120) || null;
+      if (idempotencyKey) {
+        const existingOrder = await client.query(
+          `SELECT o.id, o.public_code, o.status, o.total_cents, o.monthly_cents, o.price_cents,
+                  o.purchase_mode, o.billing_type, COALESCE(o.checkout_url, co.checkout_url) AS checkout_url,
+                  o.commercial_order_id
+           FROM public.own_service_orders o
+           LEFT JOIN public.commercial_orders co ON co.id = o.commercial_order_id
+           WHERE o.user_id = $1 AND o.idempotency_key = $2 LIMIT 1`,
+          [sessionProfile.id, idempotencyKey],
+        ).catch(() => ({ rows: [] }));
+        if (existingOrder.rows[0]) {
+          const existing = existingOrder.rows[0];
+          return json(res, 200, {
+            ownOrderId: existing.id, commercialOrderId: existing.commercial_order_id,
+            publicCode: existing.public_code, checkoutUrl: existing.checkout_url,
+            status: existing.status, setupCents: Number(existing.price_cents || 0),
+            monthlyCents: Number(existing.monthly_cents || 0), totalCents: Number(existing.total_cents || 0),
+            purchaseMode: existing.purchase_mode, recurring: existing.billing_type === 'recurring',
+            idempotent: true,
+          });
+        }
+      }
       const briefingCheck = sanitizeOwnServiceBriefing(service.briefing_schema, body.briefing);
       if (!briefingCheck.ok) return json(res, 400, { error: briefingCheck.errors[0], errors: briefingCheck.errors });
       const briefing = briefingCheck.briefing;
-      const briefingSummary = ownServiceBriefingSummary(service, briefing);
+      // B-13: arquivos do briefing (foto, vídeo, referências) validados e
+      // registrados no pedido para a equipe produzir sem depender de WhatsApp.
+      if (Array.isArray(body.briefingFiles) && body.briefingFiles.length > 0) {
+        const filesCheck = validateOwnServiceDeliveryPayload(
+          { files: body.briefingFiles.slice(0, 6) }, { required: false },
+        );
+        if (!filesCheck.ok) return json(res, 400, { error: filesCheck.error });
+        const totalChars = filesCheck.payload.files.reduce((sum, file) => sum + file.dataBase64.length, 0);
+        if (totalChars > 6 * 1024 * 1024) {
+          return json(res, 400, { error: 'Arquivos do briefing muito grandes no total. Envie até 6 arquivos somando cerca de 4 MB, ou compartilhe um link nas observações.' });
+        }
+        if (filesCheck.payload.files.length > 0) briefing._files = filesCheck.payload.files;
+      }
+      const briefingSummary = ownServiceBriefingSummary(service, briefing)
+        + (briefing._files ? ` · Arquivos enviados: ${briefing._files.map((file) => file.name).join(', ')}` : '');
       const requestedMode = String(body.purchaseMode || '').trim();
       if (requestedMode && !['avulso', 'mensal'].includes(requestedMode)) return json(res, 400, { error: 'Forma de compra inválida.' });
       if (requestedMode === 'avulso' && Number(service.one_time_price_cents || 0) <= 0) return json(res, 400, { error: 'Este serviço não tem opção avulsa.' });
@@ -6413,14 +6882,15 @@ async function handleCatalogApi(req, res, url) {
           `INSERT INTO public.own_service_orders
             (id, user_id, own_service_id, commercial_order_id, service_name_snapshot, billing_type,
              price_cents, monthly_cents, total_cents, time_cost_cents, briefing, briefing_summary,
-             purchase_mode, status, payment_status, status_history)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'aguardando_pagamento','aguardando',$14)
+             purchase_mode, status, payment_status, status_history, idempotency_key)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'aguardando_pagamento','aguardando',$14,$15)
            RETURNING public_code`,
           [ownOrderId, sessionProfile.id, service.id, commercialOrderId, service.name, totals.recurring ? 'recurring' : 'one_time',
             totals.setupCents, totals.monthlyCents, totals.totalCents,
             totals.purchaseMode === 'avulso' ? Number(service.one_time_time_cost_cents || 0) : Number(service.time_cost_cents || 0) + Number(service.monthly_time_cost_cents || 0),
             JSON.stringify(briefing), briefingSummary, totals.purchaseMode,
-            JSON.stringify([{ status: 'aguardando_pagamento', at: new Date().toISOString(), by: 'cliente' }])],
+            JSON.stringify([{ status: 'aguardando_pagamento', at: new Date().toISOString(), by: 'cliente' }]),
+            idempotencyKey],
         );
         publicCode = orderResult.rows[0].public_code;
         if (totals.recurring) {
@@ -6442,8 +6912,8 @@ async function handleCatalogApi(req, res, url) {
           if (addon) {
             await client.query(
               `INSERT INTO public.client_addons
-                (user_id, addon_code, addon_name, amount_cents, billing_cycle, status, order_id)
-               VALUES ($1,$2,$3,$4,$5,'pendente',$6)`,
+                (user_id, addon_code, addon_name, amount_cents, billing_cycle, status, order_id, billing_source)
+               VALUES ($1,$2,$3,$4,$5,'pendente',$6,'own_service')`,
               [sessionProfile.id, addon.code, addon.name, Number(addon.amount_cents || totals.monthlyCents), addon.billing_cycle || 'monthly', commercialOrderId],
             ).catch((addonError) => console.error('[Own Service Addon]', addonError.message || addonError));
           }
@@ -6506,12 +6976,17 @@ async function handleCatalogApi(req, res, url) {
         await client.query(`UPDATE public.commercial_orders SET status = 'failed', updated_at = NOW() WHERE id = $1`, [commercialOrderId]);
         await client.query(`UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`, [commercialOrderId]);
         await client.query(`UPDATE public.own_service_subscriptions SET status = 'falhou', updated_at = NOW() WHERE order_id = $1`, [ownOrderId]).catch(() => undefined);
+        await syncOwnServiceAddons(client, { commercialOrderId, userId: sessionProfile.id, clientStatus: 'cancelled' }).catch(() => undefined);
         return json(res, 502, { error: 'Não foi possível iniciar o pagamento agora. Tente novamente em instantes.', ownOrderId, publicCode, status: 'cancelado' });
       }
       await client.query(
         `UPDATE public.commercial_orders SET provider_reference = $2, checkout_url = $3, updated_at = NOW() WHERE id = $1`,
         [commercialOrderId, preferenceId, checkoutUrl],
       );
+      await client.query(
+        `UPDATE public.own_service_orders SET checkout_url = $2, updated_at = NOW() WHERE id = $1`,
+        [ownOrderId, checkoutUrl],
+      ).catch(() => undefined);
       return json(res, 201, {
         ownOrderId, commercialOrderId, publicCode, checkoutUrl,
         status: 'aguardando_pagamento',
@@ -6522,9 +6997,11 @@ async function handleCatalogApi(req, res, url) {
     if (url.pathname === '/api/store/my-own-services' && req.method === 'GET') {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para consultar seus serviços.' });
       const ordersResult = await client.query(
-        `SELECT o.*, s.slug AS service_slug, s.category AS service_category, s.photo_url, s.adjustments_included, s.delivery_days
+        `SELECT o.*, s.slug AS service_slug, s.category AS service_category, s.photo_url, s.adjustments_included, s.delivery_days,
+                co.checkout_url AS commercial_checkout_url
          FROM public.own_service_orders o
          JOIN public.own_services s ON s.id = o.own_service_id
+         LEFT JOIN public.commercial_orders co ON co.id = o.commercial_order_id
          WHERE o.user_id = $1
          ORDER BY o.created_at DESC`,
         [sessionProfile.id],
@@ -6572,14 +7049,53 @@ async function handleCatalogApi(req, res, url) {
             await client.query('ROLLBACK');
             return json(res, 400, { error: 'Escolha uma avaliação de 1 a 5 estrelas.' });
           }
-          if (order.status !== 'entregue') {
+          const comment = String(body.comment || '').trim().slice(0, 1000) || null;
+          // B-10/B-15: recorrente avalia por ciclo entregue (não depende do
+          // pedido guarda-chuva chegar a 'entregue'); uma avaliação por
+          // ciclo/pedido, sem sobrescrever em silêncio.
+          if (cycleId) {
+            const cycleResult = await client.query(
+              'SELECT * FROM public.own_service_cycles WHERE id = $1 AND order_id = $2 AND user_id = $3 FOR UPDATE',
+              [cycleId, orderId, sessionProfile.id],
+            );
+            const cycle = cycleResult.rows[0];
+            if (!cycle) {
+              await client.query('ROLLBACK');
+              return json(res, 404, { error: 'Ciclo não encontrado.' });
+            }
+            if (cycle.status !== 'entregue') {
+              await client.query('ROLLBACK');
+              return json(res, 409, { error: 'Você poderá avaliar este mês depois da entrega.' });
+            }
+            if (cycle.rating !== null && cycle.rating !== undefined) {
+              await client.query('ROLLBACK');
+              return json(res, 409, { error: 'Este mês já foi avaliado. Obrigado!' });
+            }
+            const updatedCycle = await client.query(
+              `UPDATE public.own_service_cycles SET rating = $2, rating_comment = $3, rated_at = NOW(), updated_at = NOW()
+               WHERE id = $1 RETURNING *`,
+              [cycleId, rating, comment],
+            );
+            await client.query('COMMIT');
+            return json(res, 200, { cycle: serializeOwnServiceCycle(updatedCycle.rows[0]) });
+          }
+          const deliveredCycle = await client.query(
+            `SELECT id FROM public.own_service_cycles
+             WHERE order_id = $1 AND user_id = $2 AND status = 'entregue' LIMIT 1`,
+            [orderId, sessionProfile.id],
+          ).catch(() => ({ rows: [] }));
+          if (order.status !== 'entregue' && !deliveredCycle.rows[0]) {
             await client.query('ROLLBACK');
             return json(res, 409, { error: 'Você poderá avaliar depois que o serviço for entregue.' });
+          }
+          if (order.rating !== null && order.rating !== undefined) {
+            await client.query('ROLLBACK');
+            return json(res, 409, { error: 'Este serviço já foi avaliado. Obrigado!' });
           }
           const updated = await client.query(
             `UPDATE public.own_service_orders SET rating = $2, rating_comment = $3, rated_at = NOW(), updated_at = NOW()
              WHERE id = $1 RETURNING *`,
-            [orderId, rating, String(body.comment || '').trim().slice(0, 1000) || null],
+            [orderId, rating, comment],
           );
           await client.query('COMMIT');
           return json(res, 200, { order: serializeOwnServiceOrder(updated.rows[0]) });
@@ -6605,6 +7121,14 @@ async function handleCatalogApi(req, res, url) {
               `UPDATE public.own_service_cycles SET status = 'entregue', delivery = COALESCE(delivery, preview), delivered_at = NOW(), updated_at = NOW()
                WHERE id = $1 RETURNING *`,
               [cycleId],
+            );
+            // B-10: pedido recorrente é guarda-chuva; 1ª entrega de ciclo
+            // conclui a timeline e libera a avaliação no painel.
+            await client.query(
+              `UPDATE public.own_service_orders
+               SET status = 'entregue', delivered_at = COALESCE(delivered_at, NOW()), updated_at = NOW()
+               WHERE id = $1 AND status NOT IN ('entregue', 'cancelado')`,
+              [orderId],
             );
             await client.query('COMMIT');
             return json(res, 200, { cycle: serializeOwnServiceCycle(updated.rows[0]) });
@@ -6677,7 +7201,91 @@ async function handleCatalogApi(req, res, url) {
       }
     }
 
-    const ownSubscriptionActionMatch = url.pathname.match(/^\/api\/store\/my-own-services\/subscriptions\/([^/]+)\/(cancel|pause|resume)$/);
+    // B-09: cliente cancela o pedido (cascata: assinatura + add-on +
+    // estorno) e retoma pagamento de pedido aguardando ("pagar agora").
+    const ownOrderCancelMatch = url.pathname.match(/^\/api\/store\/my-own-services\/([^/]+)\/(cancel-order|retry-payment)$/);
+    if (ownOrderCancelMatch && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para continuar.' });
+      const orderId = ownOrderCancelMatch[1];
+      const action = ownOrderCancelMatch[2];
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Serviço não encontrado.' });
+      const orderResult = await client.query(
+        `SELECT o.*, co.checkout_url AS commercial_checkout_url
+         FROM public.own_service_orders o
+         LEFT JOIN public.commercial_orders co ON co.id = o.commercial_order_id
+         WHERE o.id = $1 AND o.user_id = $2`,
+        [orderId, sessionProfile.id],
+      );
+      const order = orderResult.rows[0];
+      if (!order) return json(res, 404, { error: 'Serviço não encontrado.' });
+      if (action === 'retry-payment') {
+        if (order.status !== 'aguardando_pagamento') {
+          return json(res, 409, { error: 'Este pedido não está aguardando pagamento.' });
+        }
+        const checkoutUrl = order.checkout_url || order.commercial_checkout_url || null;
+        if (!checkoutUrl) return json(res, 409, { error: 'Checkout indisponível para este pedido. Fale com a Nextia pelo suporte.' });
+        return json(res, 200, { checkoutUrl, status: order.status });
+      }
+      // cancel-order
+      if (order.status === 'cancelado') return json(res, 409, { error: 'Este pedido já foi cancelado.' });
+      if (order.status === 'entregue') return json(res, 409, { error: 'Serviço já entregue não pode ser cancelado pelo painel. Fale com a Nextia pelo suporte.' });
+      const subsResult = await client.query(
+        'SELECT * FROM public.own_service_subscriptions WHERE order_id = $1',
+        [orderId],
+      ).catch(() => ({ rows: [] }));
+      for (const sub of subsResult.rows) {
+        if (sub.status !== 'cancelada' && sub.mp_subscription_id) {
+          const mpResult = await mpSetPreapprovalStatus(sub.mp_subscription_id, 'cancelled');
+          if (mpResult === 'falhou') {
+            return json(res, 502, { error: 'O Mercado Pago não confirmou o cancelamento da assinatura agora. Tente novamente em instantes.' });
+          }
+        }
+      }
+      await client.query('BEGIN');
+      try {
+        const history = [...(Array.isArray(order.status_history) ? order.status_history : []),
+          { status: 'cancelado', at: new Date().toISOString(), by: 'cliente' }];
+        const updated = await client.query(
+          `UPDATE public.own_service_orders
+           SET status = 'cancelado', cancelled_at = NOW(), cancel_reason = 'cliente', status_history = $2, updated_at = NOW()
+           WHERE id = $1 RETURNING *`,
+          [orderId, JSON.stringify(history)],
+        );
+        await client.query(
+          `UPDATE public.own_service_subscriptions
+           SET status = 'cancelada', cancel_at_period_end = TRUE, updated_at = NOW()
+           WHERE order_id = $1 AND status <> 'cancelada'`,
+          [orderId],
+        ).catch(() => undefined);
+        await client.query(
+          `UPDATE public.own_service_cycles SET status = 'cancelado', updated_at = NOW()
+           WHERE order_id = $1 AND status IN ('aguardando_producao', 'em_producao', 'previa_pronta', 'ajuste_solicitado')`,
+          [orderId],
+        ).catch(() => undefined);
+        await syncOwnServiceAddons(client, {
+          commercialOrderId: order.commercial_order_id, userId: sessionProfile.id, clientStatus: 'cancelled',
+        });
+        await client.query('COMMIT');
+        const refund = await refundOwnServiceOrder(client, order);
+        await client.query(
+          `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Pedido cancelado',$2,'service')`,
+          [sessionProfile.id, refund.refunded
+            ? `Seu pedido ${order.public_code} (${order.service_name_snapshot}) foi cancelado e o valor pago foi estornado pelo Mercado Pago.`
+            : refund.refundStatus === 'pendente_manual'
+              ? `Seu pedido ${order.public_code} (${order.service_name_snapshot}) foi cancelado. O estorno foi solicitado e nossa equipe conclui pelo Mercado Pago — você recebe a confirmação por aqui.`
+              : `Seu pedido ${order.public_code} (${order.service_name_snapshot}) foi cancelado. Nenhuma cobrança será feita.`],
+        ).catch(() => undefined);
+        return json(res, 200, {
+          order: serializeOwnServiceOrder(updated.rows[0]),
+          refundStatus: refund.refundStatus,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
+    }
+
+    const ownSubscriptionActionMatch = url.pathname.match(/^\/api\/store\/my-own-services\/subscriptions\/([^/]+)\/(cancel|pause|resume|authorize)$/);
     if (ownSubscriptionActionMatch && req.method === 'POST') {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para continuar.' });
       const subscriptionId = ownSubscriptionActionMatch[1];
@@ -6689,23 +7297,56 @@ async function handleCatalogApi(req, res, url) {
       );
       const subscription = subResult.rows[0];
       if (!subscription) return json(res, 404, { error: 'Assinatura não encontrada.' });
-      const mpConfig = mercadoPagoConfig();
-      const mpStatus = action === 'cancel' ? 'cancelled' : action === 'pause' ? 'paused' : 'authorized';
-      if (subscription.mp_subscription_id && mpConfig.configured) {
-        const response = await fetchWithTimeout(`${mpApiBaseUrl()}/preapproval/${encodeURIComponent(subscription.mp_subscription_id)}`, {
-          method: 'PUT',
-          headers: { Authorization: `Bearer ${mpConfig.accessToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: mpStatus }),
-        });
-        if (!response.ok) return json(res, 502, { error: 'O Mercado Pago não confirmou a alteração agora. Tente novamente em instantes.' });
+      if (action === 'authorize') {
+        // Retomar autorização: devolve o checkout existente ou cria o
+        // preapproval que faltou (com start_date após o ciclo já pago).
+        if (subscription.status !== 'aguardando_autorizacao') {
+          return json(res, 409, { error: 'Esta assinatura não está aguardando autorização.' });
+        }
+        if (subscription.checkout_url) {
+          return json(res, 200, { checkoutUrl: subscription.checkout_url, subscription: serializeOwnServiceSubscription(subscription) });
+        }
+        const commercialOrderId = await ownServiceCommercialOrderId(client, subscription.order_id);
+        const created = commercialOrderId
+          ? await ensureOwnServiceSubscription(client, { commercialOrderId, baseUrl: appBaseUrl(req) })
+          : { failed: true };
+        if (!created.checkoutUrl) {
+          return json(res, 502, { error: 'Não foi possível preparar a autorização agora. Tente novamente em instantes.' });
+        }
+        return json(res, 200, { checkoutUrl: created.checkoutUrl });
       }
-      const nextStatus = action === 'cancel' ? 'cancelada' : action === 'pause' ? 'pausada' : 'ativa';
-      const updated = await client.query(
-        `UPDATE public.own_service_subscriptions SET status = $2, cancel_at_period_end = $3, updated_at = NOW()
-         WHERE id = $1 RETURNING *`,
-        [subscriptionId, nextStatus, action === 'cancel'],
-      );
-      return json(res, 200, { subscription: serializeOwnServiceSubscription(updated.rows[0]) });
+      // B-06: guarda de estado — retomar sem autorização nunca vira ativa,
+      // pausar antes de autorizar não existe, cancelada é terminal.
+      const transition = ownSubscriptionTransition(subscription.status, action);
+      if (!transition.ok) return json(res, 409, { error: transition.error, code: 'SUBSCRIPTION_TRANSITION_INVALID' });
+      if (action === 'resume' && !subscription.mp_subscription_id) {
+        return json(res, 409, { error: 'Autorize a mensalidade no Mercado Pago antes de retomar a assinatura.', code: 'SUBSCRIPTION_NOT_AUTHORIZED' });
+      }
+      const mpStatus = action === 'cancel' ? 'cancelled' : action === 'pause' ? 'paused' : 'authorized';
+      if (subscription.mp_subscription_id && !mercadoPagoConfig().configured) {
+        return json(res, 503, { error: 'Mercado Pago indisponível agora. Tente novamente em instantes.' });
+      }
+      if (subscription.mp_subscription_id) {
+        const mpResult = await mpSetPreapprovalStatus(subscription.mp_subscription_id, mpStatus);
+        if (mpResult === 'falhou') return json(res, 502, { error: 'O Mercado Pago não confirmou a alteração agora. Tente novamente em instantes.' });
+      }
+      await client.query('BEGIN');
+      try {
+        const updated = await client.query(
+          `UPDATE public.own_service_subscriptions SET status = $2, cancel_at_period_end = $3, updated_at = NOW()
+           WHERE id = $1 RETURNING *`,
+          [subscriptionId, transition.to, action === 'cancel'],
+        );
+        // B-07: add-on (bot) acompanha pausa/retomada/cancelamento.
+        const commercialOrderId = await ownServiceCommercialOrderId(client, subscription.order_id);
+        const addonStatus = transition.to === 'ativa' ? 'active' : transition.to === 'pausada' ? 'paused' : 'cancelled';
+        await syncOwnServiceAddons(client, { commercialOrderId, userId: sessionProfile.id, clientStatus: addonStatus });
+        await client.query('COMMIT');
+        return json(res, 200, { subscription: serializeOwnServiceSubscription(updated.rows[0]) });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
     }
 
     // ===== Loja V2: segmentos, add-ons, planos e modelos =====
@@ -7472,11 +8113,30 @@ async function handleCatalogApi(req, res, url) {
          FROM public.own_service_orders GROUP BY status`,
       ).catch(() => ({ rows: [] }));
       const subsResult = await client.query(
-        `SELECT status, COUNT(*)::int AS total FROM public.own_service_subscriptions GROUP BY status`,
+        `SELECT status, COUNT(*)::int AS total, COALESCE(SUM(monthly_cents),0)::int AS monthly_cents
+         FROM public.own_service_subscriptions GROUP BY status`,
+      ).catch(() => ({ rows: [] }));
+      const paidRevenueResult = await client.query(
+        `SELECT COALESCE(SUM(total_cents),0)::int AS revenue_cents, COUNT(*)::int AS total
+         FROM public.own_service_orders
+         WHERE payment_status = 'pago' AND status <> 'cancelado'`,
+      ).catch(() => ({ rows: [] }));
+      const cyclesResult = await client.query(
+        `SELECT status, COUNT(*)::int AS total FROM public.own_service_cycles GROUP BY status`,
+      ).catch(() => ({ rows: [] }));
+      const overdueResult = await client.query(
+        `SELECT COUNT(*)::int AS total FROM public.own_service_orders
+         WHERE promised_delivery_at IS NOT NULL AND promised_delivery_at < NOW()
+           AND status IN ('briefing_recebido', 'em_producao', 'ajuste_solicitado')`,
       ).catch(() => ({ rows: [] }));
       const ratingResult = await client.query(
         `SELECT own_service_id, AVG(rating)::float AS avg_rating, COUNT(rating)::int AS ratings
-         FROM public.own_service_orders WHERE rating IS NOT NULL GROUP BY own_service_id`,
+         FROM (
+           SELECT own_service_id, rating FROM public.own_service_orders WHERE rating IS NOT NULL
+           UNION ALL
+           SELECT o.own_service_id, c.rating FROM public.own_service_cycles c
+           JOIN public.own_service_orders o ON o.id = c.order_id WHERE c.rating IS NOT NULL
+         ) ratings GROUP BY own_service_id`,
       ).catch(() => ({ rows: [] }));
       const ratingByService = new Map(ratingResult.rows.map((row) => [row.own_service_id, row]));
       return json(res, 200, {
@@ -7488,6 +8148,11 @@ async function handleCatalogApi(req, res, url) {
         metrics: {
           ordersByStatus: Object.fromEntries(metricsResult.rows.map((row) => [row.status, { total: Number(row.total), revenueCents: Number(row.revenue_cents) }])),
           subscriptionsByStatus: Object.fromEntries(subsResult.rows.map((row) => [row.status, Number(row.total)])),
+          paidRevenueCents: Number(paidRevenueResult.rows[0]?.revenue_cents || 0),
+          paidOrders: Number(paidRevenueResult.rows[0]?.total || 0),
+          mrrCents: Number(subsResult.rows.find((row) => row.status === 'ativa')?.monthly_cents || 0),
+          cyclesByStatus: Object.fromEntries(cyclesResult.rows.map((row) => [row.status, Number(row.total)])),
+          overdueOrders: Number(overdueResult.rows[0]?.total || 0),
         },
       });
     }
@@ -7521,6 +8186,7 @@ async function handleCatalogApi(req, res, url) {
         flowSteps: Array.isArray(body.flowSteps) ? body.flowSteps.map((entry) => String(entry).slice(0, 300)).slice(0, 10) : [],
         briefingSchema: Array.isArray(body.briefingSchema) ? body.briefingSchema : [],
         addonCode: String(body.addonCode || '').trim().slice(0, 80) || null,
+        requiresSite: body.requiresSite === true,
         active: body.active !== false,
         sortOrder: body.sortOrder === undefined ? 0 : Number(body.sortOrder),
       };
@@ -7534,14 +8200,14 @@ async function handleCatalogApi(req, res, url) {
            price_cents, monthly_cents, one_time_price_cents, one_time_time_cost_cents, one_time_label,
            time_cost_cents, monthly_time_cost_cents, min_margin_percent, mp_fee_percent,
            delivery_days, adjustments_included, preview_kind, benefits, monthly_includes, flow_steps,
-           briefing_schema, addon_code, active, sort_order)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+           briefing_schema, addon_code, active, sort_order, requires_site)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
          RETURNING *`,
         [fields.slug, fields.name, fields.category, fields.shortDescription, fields.description, fields.photoUrl, fields.icon, fields.badge, fields.billingType,
           fields.priceCents, fields.monthlyCents, fields.oneTimePriceCents, fields.oneTimeTimeCostCents, fields.oneTimeLabel,
           fields.timeCostCents, fields.monthlyTimeCostCents, fields.minMarginPercent, fields.mpFeePercent,
           fields.deliveryDays, fields.adjustmentsIncluded, fields.previewKind, JSON.stringify(fields.benefits), JSON.stringify(fields.monthlyIncludes), JSON.stringify(fields.flowSteps),
-          JSON.stringify(fields.briefingSchema), fields.addonCode, fields.active, fields.sortOrder],
+          JSON.stringify(fields.briefingSchema), fields.addonCode, fields.active, fields.sortOrder, fields.requiresSite],
       );
       return json(res, 201, { service: serializeOwnService(inserted.rows[0], { includeCost: true }) });
     }
@@ -7581,6 +8247,7 @@ async function handleCatalogApi(req, res, url) {
         flowSteps: body.flowSteps === undefined ? current.flow_steps : (Array.isArray(body.flowSteps) ? body.flowSteps.map((entry) => String(entry).slice(0, 300)).slice(0, 10) : []),
         briefingSchema: body.briefingSchema === undefined ? current.briefing_schema : (Array.isArray(body.briefingSchema) ? body.briefingSchema : []),
         addonCode: body.addonCode === undefined ? current.addon_code : (String(body.addonCode || '').trim().slice(0, 80) || null),
+        requiresSite: body.requiresSite === undefined ? current.requires_site === true : body.requiresSite === true,
         active: body.active === undefined ? current.active : body.active === true,
         sortOrder: body.sortOrder === undefined ? Number(current.sort_order) : Number(body.sortOrder),
       };
@@ -7596,13 +8263,13 @@ async function handleCatalogApi(req, res, url) {
            billing_type=$10, price_cents=$11, monthly_cents=$12, one_time_price_cents=$13, one_time_time_cost_cents=$14,
            one_time_label=$15, time_cost_cents=$16, monthly_time_cost_cents=$17, min_margin_percent=$18, mp_fee_percent=$19,
            delivery_days=$20, adjustments_included=$21, preview_kind=$22, benefits=$23, monthly_includes=$24,
-           flow_steps=$25, briefing_schema=$26, addon_code=$27, active=$28, sort_order=$29, updated_at=NOW()
+           flow_steps=$25, briefing_schema=$26, addon_code=$27, active=$28, sort_order=$29, requires_site=$30, updated_at=NOW()
          WHERE id=$1 RETURNING *`,
         [serviceId, fields.slug, fields.name, fields.category, fields.shortDescription, fields.description, fields.photoUrl, fields.icon, fields.badge,
           fields.billingType, fields.priceCents, fields.monthlyCents, fields.oneTimePriceCents, fields.oneTimeTimeCostCents,
           fields.oneTimeLabel, fields.timeCostCents, fields.monthlyTimeCostCents, fields.minMarginPercent, fields.mpFeePercent,
           fields.deliveryDays, fields.adjustmentsIncluded, fields.previewKind, JSON.stringify(fields.benefits), JSON.stringify(fields.monthlyIncludes),
-          JSON.stringify(fields.flowSteps), JSON.stringify(fields.briefingSchema), fields.addonCode, fields.active, fields.sortOrder],
+          JSON.stringify(fields.flowSteps), JSON.stringify(fields.briefingSchema), fields.addonCode, fields.active, fields.sortOrder, fields.requiresSite],
       );
       return json(res, 200, { service: serializeOwnService(updated.rows[0], { includeCost: true }) });
     }
@@ -7610,26 +8277,55 @@ async function handleCatalogApi(req, res, url) {
     if (url.pathname === '/api/admin/store/own-service-orders' && req.method === 'GET') {
       const status = String(url.searchParams.get('status') || '').trim();
       if (status && !OWN_SERVICE_STATUSES.includes(status)) return json(res, 400, { error: 'Status inválido.' });
+      const cycleStatus = String(url.searchParams.get('cycleStatus') || '').trim();
+      if (cycleStatus && !OWN_SERVICE_CYCLE_STATUSES.includes(cycleStatus)) return json(res, 400, { error: 'Status de ciclo inválido.' });
+      const search = String(url.searchParams.get('q') || '').trim().slice(0, 120);
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100) || 100));
+      const offset = Math.max(0, Number(url.searchParams.get('offset') || 0) || 0);
+      const conditions = [];
+      const params = [];
+      if (status) { params.push(status); conditions.push(`o.status = $${params.length}`); }
+      if (search) {
+        params.push(`%${search}%`);
+        conditions.push(`(o.public_code ILIKE $${params.length} OR o.service_name_snapshot ILIKE $${params.length} OR p.name ILIKE $${params.length} OR p.email ILIKE $${params.length})`);
+      }
+      if (cycleStatus) {
+        params.push(cycleStatus);
+        conditions.push(`EXISTS (SELECT 1 FROM public.own_service_cycles cyc WHERE cyc.order_id = o.id AND cyc.status = $${params.length})`);
+      }
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
       const result = await client.query(
         `SELECT o.*, s.slug AS service_slug, s.category AS service_category, s.photo_url, s.adjustments_included, s.delivery_days,
-                p.name AS customer_profile_name, p.email AS customer_email
+                p.name AS customer_profile_name, p.email AS customer_email,
+                co.checkout_url AS commercial_checkout_url, COUNT(*) OVER()::int AS total_count
          FROM public.own_service_orders o
          JOIN public.own_services s ON s.id = o.own_service_id
          JOIN public.profiles p ON p.id = o.user_id
-         ${status ? 'WHERE o.status = $1' : ''}
-         ORDER BY o.created_at DESC`,
-        status ? [status] : [],
+         LEFT JOIN public.commercial_orders co ON co.id = o.commercial_order_id
+         ${where}
+         ORDER BY (o.status IN ('entregue', 'cancelado')) ASC,
+                  o.promised_delivery_at ASC NULLS LAST, o.created_at ASC
+         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, limit, offset],
       );
-      const cyclesResult = await client.query(
+      const orderIds = result.rows.map((row) => row.id);
+      const cyclesResult = orderIds.length ? await client.query(
         `SELECT c.* FROM public.own_service_cycles c
-         JOIN public.own_service_orders o ON o.id = c.order_id
-         ${status ? 'WHERE o.status = $1' : ''}
+         WHERE c.order_id = ANY($1)
          ORDER BY c.cycle_number DESC, c.created_at DESC`,
-        status ? [status] : [],
-      ).catch(() => ({ rows: [] }));
+        [orderIds],
+      ).catch(() => ({ rows: [] })) : { rows: [] };
+      const subsResult = orderIds.length ? await client.query(
+        'SELECT * FROM public.own_service_subscriptions WHERE order_id = ANY($1) ORDER BY created_at DESC',
+        [orderIds],
+      ).catch(() => ({ rows: [] })) : { rows: [] };
       return json(res, 200, {
         orders: result.rows.map((row) => serializeOwnServiceOrder(row, { admin: true })),
         cycles: cyclesResult.rows.map((row) => serializeOwnServiceCycle(row)),
+        subscriptions: subsResult.rows.map((row) => serializeOwnServiceSubscription(row)),
+        total: Number(result.rows[0]?.total_count || 0),
+        limit,
+        offset,
       });
     }
 
@@ -7640,6 +8336,22 @@ async function handleCatalogApi(req, res, url) {
       const body = await readJson(req);
       const action = String(body.action || '').trim();
       const cycleId = body.cycleId && UUID_PATTERN.test(String(body.cycleId)) ? String(body.cycleId) : null;
+      // B-09: cancelar pedido cancela a assinatura no MP antes de mexer no
+      // banco — se o MP recusar, nada muda e o Admin tenta de novo.
+      if (action === 'cancelar' && !cycleId) {
+        const subsPre = await client.query(
+          `SELECT s.* FROM public.own_service_subscriptions s
+           JOIN public.own_service_orders o ON o.id = s.order_id
+           WHERE s.order_id = $1 AND s.status <> 'cancelada' AND s.mp_subscription_id IS NOT NULL`,
+          [orderId],
+        ).catch(() => ({ rows: [] }));
+        for (const sub of subsPre.rows) {
+          const mpResult = await mpSetPreapprovalStatus(sub.mp_subscription_id, 'cancelled');
+          if (mpResult === 'falhou') {
+            return json(res, 502, { error: 'O Mercado Pago não confirmou o cancelamento da assinatura agora. Tente novamente em instantes.' });
+          }
+        }
+      }
       await client.query('BEGIN');
       try {
         const orderResult = await client.query(
@@ -7657,6 +8369,16 @@ async function handleCatalogApi(req, res, url) {
           return json(res, 404, { error: 'Pedido não encontrado.' });
         }
         const adminNotes = body.adminNotes === undefined ? order.admin_notes : (String(body.adminNotes || '').trim().slice(0, 2000) || null);
+
+        // B-12: nota interna salva sozinha, sem precisar de outra ação.
+        if (!cycleId && (action === 'salvar_nota' || (action === '' && body.adminNotes !== undefined))) {
+          const updatedNote = await client.query(
+            'UPDATE public.own_service_orders SET admin_notes = $2, updated_at = NOW() WHERE id = $1 RETURNING *',
+            [orderId, adminNotes],
+          );
+          await client.query('COMMIT');
+          return json(res, 200, { order: serializeOwnServiceOrder({ ...order, ...updatedNote.rows[0] }, { admin: true }) });
+        }
 
         // Ações sobre um ciclo mensal (serviços recorrentes).
         if (cycleId) {
@@ -7712,6 +8434,13 @@ async function handleCatalogApi(req, res, url) {
             );
           }
           if (action === 'entregar') {
+            // B-10: entrega de ciclo conclui a timeline do pedido guarda-chuva.
+            await client.query(
+              `UPDATE public.own_service_orders
+               SET status = 'entregue', delivered_at = COALESCE(delivered_at, NOW()), updated_at = NOW()
+               WHERE id = $1 AND status NOT IN ('entregue', 'cancelado')`,
+              [orderId],
+            );
             await client.query(
               `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Entrega do mês pronta',$2,'service')`,
               [order.user_id, `A entrega do mês ${cycle.cycle_number} do seu serviço ${order.service_name_snapshot} está disponível em Meus Serviços.`],
@@ -7724,7 +8453,7 @@ async function handleCatalogApi(req, res, url) {
         const target = { iniciar_producao: 'em_producao', enviar_previa: 'previa_pronta', entregar: 'entregue', cancelar: 'cancelado' }[action];
         if (!target) {
           await client.query('ROLLBACK');
-          return json(res, 400, { error: 'Ação inválida. Use iniciar_producao, enviar_previa, entregar ou cancelar.' });
+          return json(res, 400, { error: 'Ação inválida. Use iniciar_producao, enviar_previa, entregar, cancelar ou salvar_nota.' });
         }
         if (!validateOwnServiceTransition(order.status, target)) {
           await client.query('ROLLBACK');
@@ -7755,10 +8484,30 @@ async function handleCatalogApi(req, res, url) {
         const updated = await client.query(
           `UPDATE public.own_service_orders
            SET status = $2, preview = $3, delivery = $4, admin_notes = $5, status_history = $6,
-               delivered_at = CASE WHEN $2 = 'entregue' THEN NOW() ELSE delivered_at END, updated_at = NOW()
+               delivered_at = CASE WHEN $2 = 'entregue' THEN NOW() ELSE delivered_at END,
+               cancelled_at = CASE WHEN $2 = 'cancelado' THEN NOW() ELSE cancelled_at END,
+               cancel_reason = CASE WHEN $2 = 'cancelado' THEN 'admin' ELSE cancel_reason END,
+               updated_at = NOW()
            WHERE id = $1 RETURNING *`,
           [orderId, target, preview ? JSON.stringify(preview) : null, delivery ? JSON.stringify(delivery) : null, adminNotes, JSON.stringify(history)],
         );
+        if (action === 'cancelar') {
+          // B-09: cascata completa — assinatura, ciclos abertos e add-on.
+          await client.query(
+            `UPDATE public.own_service_subscriptions
+             SET status = 'cancelada', cancel_at_period_end = TRUE, updated_at = NOW()
+             WHERE order_id = $1 AND status <> 'cancelada'`,
+            [orderId],
+          ).catch(() => undefined);
+          await client.query(
+            `UPDATE public.own_service_cycles SET status = 'cancelado', updated_at = NOW()
+             WHERE order_id = $1 AND status IN ('aguardando_producao', 'em_producao', 'previa_pronta', 'ajuste_solicitado')`,
+            [orderId],
+          ).catch(() => undefined);
+          await syncOwnServiceAddons(client, {
+            commercialOrderId: order.commercial_order_id, userId: order.user_id, clientStatus: 'cancelled',
+          });
+        }
         if (action === 'enviar_previa') {
           await client.query(
             `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Prévia pronta para aprovar',$2,'service')`,
@@ -7772,6 +8521,23 @@ async function handleCatalogApi(req, res, url) {
           );
         }
         await client.query('COMMIT');
+        if (action === 'cancelar') {
+          const refund = await refundOwnServiceOrder(client, order);
+          await client.query(
+            `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Pedido cancelado',$2,'service')`,
+            [order.user_id, refund.refunded
+              ? `Seu pedido ${order.public_code} (${order.service_name_snapshot}) foi cancelado pela Nextia e o valor pago foi estornado pelo Mercado Pago.`
+              : refund.refundStatus === 'pendente_manual'
+                ? `Seu pedido ${order.public_code} (${order.service_name_snapshot}) foi cancelado pela Nextia. O estorno foi solicitado e nossa equipe conclui pelo Mercado Pago.`
+                : `Seu pedido ${order.public_code} (${order.service_name_snapshot}) foi cancelado pela Nextia. Nenhuma cobrança será feita.`],
+          ).catch(() => undefined);
+          const refreshed = await client.query('SELECT * FROM public.own_service_orders WHERE id = $1', [orderId])
+            .catch(() => ({ rows: [] }));
+          return json(res, 200, {
+            order: serializeOwnServiceOrder({ ...order, ...(refreshed.rows[0] || updated.rows[0]) }, { admin: true }),
+            refundStatus: refund.refundStatus,
+          });
+        }
         return json(res, 200, { order: serializeOwnServiceOrder({ ...order, ...updated.rows[0] }, { admin: true }) });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
@@ -8905,7 +9671,7 @@ async function handleCatalogApi(req, res, url) {
       const body = await readJson(req);
       const resourceId = String(body.data?.id || url.searchParams.get('data.id') || '');
       const eventType = String(body.type || url.searchParams.get('type') || '');
-      if (!resourceId || !['payment', 'subscription_preapproval'].includes(eventType)) return json(res, 200, { status: 'ignored' });
+      if (!resourceId || !['payment', 'subscription_preapproval', 'subscription_authorized_payment'].includes(eventType)) return json(res, 200, { status: 'ignored' });
       if (!verifyMercadoPagoSignature(req, resourceId)) {
         return json(res, 401, { error: 'Assinatura do webhook inválida.' });
       }
@@ -8924,20 +9690,78 @@ async function handleCatalogApi(req, res, url) {
       );
       if (!eventInsert.rows[0]) return json(res, 200, { status: 'already_processed' });
       const webhookEventId = eventInsert.rows[0].id;
-      const lookupUrl = eventType === 'payment'
-        ? `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(resourceId)}`
-        : `${mpApiBaseUrl()}/preapproval/${encodeURIComponent(resourceId)}`;
-      const providerResponse = await fetchWithTimeout(lookupUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
-      if (!providerResponse.ok) {
-        await client.query(
-          `UPDATE public.provider_webhook_events SET status = 'failed', error_message = $2 WHERE id = $1`,
-          [webhookEventId, `Mercado Pago respondeu HTTP ${providerResponse.status}`],
+      // B-02: cobrança recorrente do MP chega como
+      // subscription_authorized_payment: busca o authorized_payment,
+      // resolve o payment_id e segue com o pagamento real (valor/status).
+      let providerData;
+      let paymentResourceId = eventType === 'payment' ? resourceId : null;
+      let authorizedPreapprovalId = null;
+      if (eventType === 'subscription_authorized_payment') {
+        const authorizedResponse = await fetchWithTimeout(
+          `${mpApiBaseUrl()}/authorized_payments/${encodeURIComponent(resourceId)}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
         );
-        return json(res, 502, { error: 'Não foi possível validar o evento.' });
+        if (!authorizedResponse.ok) {
+          await client.query(
+            `UPDATE public.provider_webhook_events SET status = 'failed', error_message = $2 WHERE id = $1`,
+            [webhookEventId, `Mercado Pago respondeu HTTP ${authorizedResponse.status} em authorized_payments`],
+          );
+          return json(res, 502, { error: 'Não foi possível validar o evento.' });
+        }
+        const authorizedData = await authorizedResponse.json();
+        authorizedPreapprovalId = authorizedData.preapproval_id ? String(authorizedData.preapproval_id) : null;
+        const authorizedPaymentId = authorizedData.payment_id || authorizedData.payment?.id || null;
+        if (!authorizedPaymentId) {
+          await client.query(`UPDATE public.provider_webhook_events SET status='ignored',processed_at=NOW(),error_message='authorized_payment sem payment_id' WHERE id=$1`, [webhookEventId]);
+          return json(res, 200, { status: 'ignored' });
+        }
+        paymentResourceId = String(authorizedPaymentId);
+        const paymentResponse = await fetchWithTimeout(
+          `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(paymentResourceId)}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+        );
+        if (!paymentResponse.ok) {
+          await client.query(
+            `UPDATE public.provider_webhook_events SET status = 'failed', error_message = $2 WHERE id = $1`,
+            [webhookEventId, `Mercado Pago respondeu HTTP ${paymentResponse.status} em payments`],
+          );
+          return json(res, 502, { error: 'Não foi possível validar o evento.' });
+        }
+        providerData = await paymentResponse.json();
+        if (!providerData.external_reference && authorizedData.external_reference) {
+          providerData = { ...providerData, external_reference: authorizedData.external_reference };
+        }
+      } else {
+        const lookupUrl = eventType === 'payment'
+          ? `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(resourceId)}`
+          : `${mpApiBaseUrl()}/preapproval/${encodeURIComponent(resourceId)}`;
+        const providerResponse = await fetchWithTimeout(lookupUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+        if (!providerResponse.ok) {
+          await client.query(
+            `UPDATE public.provider_webhook_events SET status = 'failed', error_message = $2 WHERE id = $1`,
+            [webhookEventId, `Mercado Pago respondeu HTTP ${providerResponse.status}`],
+          );
+          return json(res, 502, { error: 'Não foi possível validar o evento.' });
+        }
+        providerData = await providerResponse.json();
       }
-      const providerData = await providerResponse.json();
-      const externalReference = String(providerData.external_reference || '');
-      if (externalReference.startsWith('contract:') && eventType === 'payment') {
+      let externalReference = String(providerData.external_reference || '');
+      if (!externalReference && authorizedPreapprovalId) {
+        const ownSubLookup = await client.query(
+          'SELECT id FROM public.own_service_subscriptions WHERE mp_subscription_id = $1 LIMIT 1',
+          [authorizedPreapprovalId],
+        ).catch(() => ({ rows: [] }));
+        if (ownSubLookup.rows[0]) {
+          externalReference = `ownservice:${ownSubLookup.rows[0].id}:subscription`;
+        } else {
+          const contractLookup = await client.query(
+            'SELECT id FROM public.commercial_plan_contracts WHERE subscription_id = $1 LIMIT 1',
+            [authorizedPreapprovalId],
+          ).catch(() => ({ rows: [] }));
+          if (contractLookup.rows[0]) externalReference = `contract:${contractLookup.rows[0].id}:subscription`;
+        }
+      }
+      if (externalReference.startsWith('contract:') && (eventType === 'payment' || eventType === 'subscription_authorized_payment')) {
         const [, contractId, phase] = externalReference.split(':');
         if (phase === 'subscription') {
           const contractLookup = await client.query('SELECT subscription_id FROM public.commercial_plan_contracts WHERE id=$1', [contractId]);
@@ -8952,7 +9776,7 @@ async function handleCatalogApi(req, res, url) {
           }
           await client.query('BEGIN');
           try {
-            const outcome = await syncRecurringPayment(client, { contractId, resourceId, providerEventId, providerData, nextBillingAt });
+            const outcome = await syncRecurringPayment(client, { contractId, resourceId: paymentResourceId || resourceId, providerEventId, providerData, nextBillingAt });
             await client.query(`UPDATE public.provider_webhook_events SET status='processed',processed_at=NOW(),error_message=NULL WHERE id=$1`, [webhookEventId]);
             await client.query('COMMIT');
             return json(res, 200, { status: outcome.duplicate ? 'already_processed' : outcome.renewed ? 'renewed' : 'payment_failed' });
@@ -9091,7 +9915,7 @@ async function handleCatalogApi(req, res, url) {
           const syncResult = await syncOwnServiceSubscription(client, {
             subscriptionId: ownSubscriptionId,
             providerData,
-            paymentId: eventType === 'payment' ? resourceId : null,
+            paymentId: paymentResourceId,
           });
           await client.query(`UPDATE public.provider_webhook_events SET status='processed',processed_at=NOW(),error_message=NULL WHERE id=$1`, [webhookEventId]);
           await client.query('COMMIT');
@@ -9107,7 +9931,7 @@ async function handleCatalogApi(req, res, url) {
         return json(res, 200, { status: 'ignored' });
       }
       try {
-        const outcome = await processOrderPayment(client, { providerData, resourceId, eventType, externalReference });
+        const outcome = await processOrderPayment(client, { providerData, resourceId: paymentResourceId || resourceId, eventType: 'payment', externalReference });
         await client.query(
           `UPDATE public.provider_webhook_events SET status = $2, processed_at = NOW(), error_message = $3 WHERE id = $1`,
           [webhookEventId, outcome.status === 'ignored' ? 'ignored' : 'processed', outcome.reason === 'order_not_found' ? 'Pedido não encontrado' : null],
@@ -12448,6 +13272,35 @@ async function serveStatic(req, res) {
   const isNavigation = !extname(requestedPath);
   let seoEntry = resolveSeoEntry(url.pathname, manifest.entries);
   let knownRoute = isKnownPublicSeoPath(url.pathname, manifest);
+  // B-04: link direto de serviço próprio abre com título/preço reais.
+  const ownServicePathMatch = url.pathname.match(/^\/loja\/([a-z0-9-]+)$/);
+  if (ownServicePathMatch && !seoEntry) {
+    let client;
+    try {
+      client = dbClient();
+      await client.connect();
+      await ensureStoreSchema(client).catch(() => undefined);
+      const ownResult = await client.query(
+        'SELECT name, short_description, photo_url, billing_type, price_cents, monthly_cents FROM public.own_services WHERE slug = $1 AND active = TRUE',
+        [ownServicePathMatch[1]],
+      );
+      const own = ownResult.rows[0];
+      if (own) {
+        const price = own.billing_type === 'recurring'
+          ? `R$ ${(Number(own.monthly_cents) / 100).toFixed(2).replace('.', ',')}/mês`
+          : `R$ ${(Number(own.price_cents) / 100).toFixed(2).replace('.', ',')}`;
+        seoEntry = {
+          path: url.pathname,
+          title: `${own.name} — ${price} | Nextia`,
+          description: own.short_description || `${own.name} feito pela equipe Nextia, com prévia para aprovar.`,
+          image: own.photo_url || undefined,
+          indexable: true,
+        };
+        knownRoute = true;
+      }
+    } catch { /* mantém rota dinâmica conhecida da SPA */ }
+    finally { try { await client?.end(); } catch { /* conexão não chegou a abrir */ } }
+  }
   const contentMatch = url.pathname.match(/^\/conteudos\/([a-z0-9-]+)$/);
   if (contentMatch && !seoEntry) {
     let client;

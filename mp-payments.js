@@ -117,19 +117,24 @@ export function recurringTerms({ billingCycle = 'monthly', monthlyCents = 0, ann
   };
 }
 
-export function buildPreapprovalPayload({ reason, externalReference, payerEmail, backUrl, notificationUrl, terms }) {
+export function buildPreapprovalPayload({ reason, externalReference, payerEmail, backUrl, notificationUrl, terms, startDate = null }) {
+  const autoRecurring = {
+    frequency: terms.frequency,
+    frequency_type: terms.frequencyType,
+    transaction_amount: terms.periodAmountCents / 100,
+    currency_id: 'BRL',
+  };
+  // B-03: quando o 1º período já foi pago no checkout, a recorrência só
+  // começa no fim desse período — sem start_date o MP cobraria de novo já.
+  const start = startDate ? new Date(startDate) : null;
+  if (start && !Number.isNaN(start.getTime())) autoRecurring.start_date = start.toISOString();
   return {
     reason,
     external_reference: externalReference,
     payer_email: payerEmail,
     back_url: backUrl,
     notification_url: notificationUrl,
-    auto_recurring: {
-      frequency: terms.frequency,
-      frequency_type: terms.frequencyType,
-      transaction_amount: terms.periodAmountCents / 100,
-      currency_id: 'BRL',
-    },
+    auto_recurring: autoRecurring,
   };
 }
 

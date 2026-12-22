@@ -47,6 +47,22 @@ const FAQS: [string, string][] = [
     'Fale com o suporte pelo painel ou WhatsApp em até 7 dias do recebimento, com fotos do produto. Avaliamos o caso e providenciamos a correção, troca ou reembolso conforme o problema.',
   ],
   [
+    'Como funcionam os serviços feitos pela equipe Nextia (posts, vídeos, tabela de preços...)?',
+    'Você responde um briefing rápido na página do serviço, vê uma prévia ilustrativa na hora e paga pelo Mercado Pago. A equipe produz, envia a prévia real para você aprovar em Meus Serviços (com rodadas de ajuste incluídas) e entrega os arquivos finais no painel. Dá para enviar foto, logo ou vídeo junto do briefing.',
+  ],
+  [
+    'Serviço mensal: quando cobra de novo? Posso pausar ou cancelar?',
+    'No primeiro pagamento entram a montagem (quando houver) + a 1ª mensalidade. Depois você autoriza a mensalidade em Meus Serviços e a próxima cobrança só acontece no fim do período já pago — nunca duas vezes o mesmo mês. Você pode pausar ou cancelar quando quiser no painel; ao cancelar, não há nova cobrança e os recursos mensais (como o bot de WhatsApp) são desligados.',
+  ],
+  [
+    'Onde vejo a prévia, a entrega e avalio o serviço?',
+    'Tudo em Meus Serviços: andamento, prévia para aprovar ou pedir ajuste, arquivos da entrega de cada mês e avaliação com estrelas após a entrega. Se o pagamento ficar pendente, o botão "Pagar agora" continua lá para retomar.',
+  ],
+  [
+    'O bot de WhatsApp funciona sem site Nextia?',
+    'O bot funciona junto do seu site Nextia (ele usa seus serviços, preços e agenda). Se você ainda não tem site, monte a demonstração gratuita primeiro e depois contrate o bot — ele já nasce ligado no seu número, sem cobrança duplicada no plano.',
+  ],
+  [
     'Preciso confirmar meu e-mail para pedir?',
     'Sim. A confirmação do e-mail protege sua conta e garante que você receba os avisos do pedido. Se ainda não confirmou, reenvie o link em Minha conta, no painel.',
   ],
@@ -55,7 +71,7 @@ const FAQS: [string, string][] = [
 export default function HelpPage() {
   function handleNia() {
     if (!openNiaChat()) {
-      window.location.href = '/painel/suporte';
+      window.location.href = getWhatsAppLink('geral');
     }
   }
 

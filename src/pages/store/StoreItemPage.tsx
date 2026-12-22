@@ -62,6 +62,7 @@ import {
 import { useCommercialPlans } from '../../hooks/useCommercialPlans';
 import {
   beginTemplateDemo,
+  fetchOwnService,
   readOrderDraft,
   saveChosenTemplate,
   saveOrderDraft,
@@ -72,7 +73,6 @@ import {
 } from '../../hooks/useStoreProducts';
 import { useAuth } from '../../context/AuthContext';
 import OwnServiceDetail from './OwnServiceDetail';
-import { findFallbackOwnService } from '../../data/ownServices';
 
 /** Serviços de site: ganham modelos por segmento, add-ons e comparativo. */
 const SITE_SERVICE_SLUGS = ['salao-agendamento', 'site-start', 'site-pro', 'site-business'];
@@ -125,7 +125,21 @@ export default function StoreItemPage() {
   const plans = useCommercialPlans();
   const { user } = useAuth();
   const localItem = slug ? findDigitalService(slug) : undefined;
-  const { product: apiItem, loading: apiLoading } = useStoreProduct(localItem || (slug && findFallbackOwnService(slug)) ? undefined : slug);
+  const premiumItem = slug ? findPremiumModel(slug) : undefined;
+  const { product: apiItem, loading: apiLoading } = useStoreProduct(localItem || premiumItem ? undefined : slug);
+  // B-08: quem decide se é serviço próprio é a API (serviço novo do Admin
+  // abre; serviço desligado responde 404 e não abre pelo fallback local).
+  const [ownServiceState, setOwnServiceState] = useState<'loading' | 'found' | 'absent'>(localItem || premiumItem || !slug ? 'absent' : 'loading');
+  useEffect(() => {
+    if (!slug || localItem || premiumItem) { setOwnServiceState('absent'); return; }
+    const controller = new AbortController();
+    setOwnServiceState('loading');
+    fetchOwnService(slug, controller.signal)
+      .then((result) => setOwnServiceState(result.service ? 'found' : 'absent'))
+      .catch(() => setOwnServiceState('absent'));
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug]);
   const item: StoreItem | undefined = localItem || apiItem || (slug ? findPremiumModel(slug) : undefined);
   const { segments } = useStoreSegments();
   const { detail: plansDetail } = usePlansDetail();
@@ -199,7 +213,7 @@ export default function StoreItemPage() {
     }
   }
 
-  if (!localItem && apiLoading) {
+  if (!localItem && (apiLoading || ownServiceState === 'loading')) {
     return (
       <StoreShell activeNav="loja" hideBottomNav hideFooter>
         <div className="w-full animate-pulse" aria-label="Carregando item">
@@ -212,6 +226,10 @@ export default function StoreItemPage() {
         </div>
       </StoreShell>
     );
+  }
+
+  if (slug && ownServiceState === 'found') {
+    return <OwnServiceDetail slug={slug} />;
   }
 
   if (item && isPremiumModel(item)) {
@@ -348,11 +366,6 @@ export default function StoreItemPage() {
     );
   }
 
-
-  // Serviços próprios estilo Fiverr têm página própria (prévia + briefing).
-  if (!item && slug && findFallbackOwnService(slug)) {
-    return <OwnServiceDetail slug={slug} />;
-  }
 
   if (!item) {
     return (

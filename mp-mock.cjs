@@ -1,6 +1,6 @@
 // Mock mínimo da API do Mercado Pago para o staging da Nextia (sem dinheiro real).
 const http = require('http');
-const prefs = new Map(); const payments = new Map(); const preapprovals = new Map();
+const prefs = new Map(); const payments = new Map(); const preapprovals = new Map(); const authorizedPayments = new Map();
 let seq = 0;
 const fee = (amt) => Math.round(amt * 0.0499 * 100) / 100;
 function send(res, code, obj) { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(b); }
@@ -24,8 +24,21 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/mock/pay-subscription' && req.method === 'POST') {
     const b = await body(req); const id = `pay-${Date.now()}-${++seq}`;
-    const payment = { id, status: 'approved', status_detail: 'accredited', external_reference: b.external_reference, transaction_amount: Number(b.amount), currency_id: 'BRL', fee_details: [{ type: 'mercadopago_fee', amount: fee(Number(b.amount)) }], date_approved: new Date().toISOString() };
-    payments.set(id, payment); return send(res, 201, payment);
+    const payment = { id, status: b.status || 'approved', status_detail: 'accredited', external_reference: b.external_reference, transaction_amount: Number(b.amount), currency_id: 'BRL', fee_details: [{ type: 'mercadopago_fee', amount: fee(Number(b.amount)) }], date_approved: new Date().toISOString() };
+    payments.set(id, payment);
+    // Espelha o MP real: cobrança recorrente gera um authorized_payment
+    // ligado ao preapproval, apontando para o payment_id.
+    const authorizedId = `authpay-${Date.now()}-${++seq}`;
+    const preapprovalId = b.preapproval_id || [...preapprovals.values()].find((pre) => pre.external_reference === b.external_reference)?.id || null;
+    const authorized = { id: authorizedId, preapproval_id: preapprovalId, payment_id: id, external_reference: b.external_reference, status: payment.status === 'approved' ? 'processed' : 'rejected', transaction_amount: Number(b.amount), currency_id: 'BRL', date_created: new Date().toISOString() };
+    authorizedPayments.set(authorizedId, authorized);
+    return send(res, 201, { ...payment, authorized_payment_id: authorizedId, preapproval_id: preapprovalId });
+  }
+  const authPayMatch = p.match(/^\/authorized_payments\/([^/]+)$/);
+  if (authPayMatch && req.method === 'GET') { const auth = authorizedPayments.get(authPayMatch[1]); return auth ? send(res, 200, auth) : send(res, 404, { message: 'authorized payment not found' }); }
+  if (p === '/authorized_payments/search' && req.method === 'GET') {
+    const preId = u.searchParams.get('preapproval_id') || '';
+    return send(res, 200, { results: [...authorizedPayments.values()].filter((x) => !preId || x.preapproval_id === preId) });
   }
   const payMatch = p.match(/^\/v1\/payments\/([^/]+)$/);
   if (payMatch && req.method === 'GET') { const pay = payments.get(payMatch[1]); return pay ? send(res, 200, pay) : send(res, 404, { message: 'payment not found' }); }
@@ -51,7 +64,7 @@ const server = http.createServer(async (req, res) => {
   }
   const preMatch = p.match(/^\/preapproval\/([^/]+)$/);
   if (preMatch && req.method === 'GET') { const pre = preapprovals.get(preMatch[1]); return pre ? send(res, 200, pre) : send(res, 404, { message: 'preapproval not found' }); }
-  if (preMatch && req.method === 'PUT') { const b = await body(req); const pre = preapprovals.get(preMatch[1]); if (!pre) return send(res, 404, { message: 'preapproval not found' }); if (b.status) pre.status = b.status; return send(res, 200, pre); }
+  if (preMatch && req.method === 'PUT') { const b = await body(req); const pre = preapprovals.get(preMatch[1]); if (!pre) return send(res, 404, { message: 'preapproval not found' }); if (b.status) pre.status = b.status; if (b.auto_recurring) pre.auto_recurring = { ...pre.auto_recurring, ...b.auto_recurring }; return send(res, 200, pre); }
   return send(res, 404, { message: 'mock: rota nao encontrada', path: p });
 });
 server.listen(8080, () => console.log('mp-mock ouvindo em 8080'));

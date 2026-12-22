@@ -35,6 +35,8 @@ export interface OwnServiceData {
   flowSteps: string[];
   briefingSchema: OwnServiceBriefingField[];
   addonCode?: string | null;
+  requiresSite?: boolean;
+  reviews?: Array<{ rating: number; comment: string | null; ratedAt: string | null }>;
   active?: boolean;
   sortOrder?: number;
   // Admin
@@ -202,6 +204,7 @@ export const FALLBACK_OWN_SERVICES: OwnServiceData[] = [
       { key: 'hours', label: 'Horário de atendimento humano', type: 'text', required: true },
       notesField],
     addonCode: 'addon-bot-whatsapp',
+    requiresSite: true,
     sortOrder: 207,
   },
   {
@@ -448,10 +451,18 @@ export function findFallbackOwnService(slug: string): OwnServiceData | undefined
 /** Chave do rascunho de pedido de serviço próprio (sessionStorage). */
 export const OWN_SERVICE_DRAFT_KEY = 'nextia.own-service.draft';
 
+export interface OwnServiceDraftFile {
+  name: string;
+  mime: string;
+  dataBase64: string;
+}
+
 export interface OwnServiceDraft {
   slug: string;
   purchaseMode: 'padrao' | 'avulso' | 'mensal';
   briefing: Record<string, string>;
+  briefingFiles?: OwnServiceDraftFile[];
+  idempotencyKey?: string;
 }
 
 export function ownServicePriceSummary(service: OwnServiceData, mode: 'padrao' | 'avulso' | 'mensal') {

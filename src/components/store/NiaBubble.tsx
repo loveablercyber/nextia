@@ -24,7 +24,8 @@ interface NiaBubbleProps {
 export default function NiaBubble({ message, ctaLabel = 'Falar com a Nia' }: NiaBubbleProps) {
   function handleClick() {
     if (!openNiaChat()) {
-      window.location.href = '/painel/suporte';
+      // Visitante não cai em login: a página de ajuda tem WhatsApp e FAQ.
+      window.location.href = '/ajuda';
     }
   }
 

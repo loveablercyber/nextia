@@ -36,7 +36,7 @@ interface AdminOwnOrder {
   monthlyCents: number;
   totalCents: number;
   timeCostCents?: number;
-  briefing: Record<string, string>;
+  briefing: Record<string, unknown> & { _files?: DeliveryFile[] };
   briefingSummary: string;
   status: string;
   paymentStatus: string;
@@ -51,7 +51,20 @@ interface AdminOwnOrder {
   customerName: string | null;
   customerEmail: string | null;
   timeline: TimelineStep[];
+  checkoutUrl?: string | null;
+  refundStatus?: string | null;
+  promisedDeliveryAt?: string | null;
   createdAt: string;
+}
+
+interface AdminOwnSubscription {
+  id: string;
+  orderId: string;
+  status: string;
+  monthlyCents: number;
+  checkoutUrl: string | null;
+  currentPeriodEnd: string | null;
+  lastPaymentStatus?: string | null;
 }
 
 interface AdminOwnCycle {
@@ -65,6 +78,8 @@ interface AdminOwnCycle {
   delivery: DeliveryPayload | null;
   adjustmentsUsed: number;
   adjustmentNotes: Array<{ note: string; at: string }>;
+  rating?: number | null;
+  promisedDeliveryAt?: string | null;
 }
 
 const STATUS_FILTERS = [
@@ -135,6 +150,8 @@ function draftToPayload(draft: PayloadDraft): DeliveryPayload {
 export default function AdminOwnServiceOrdersPage() {
   const [orders, setOrders] = useState<AdminOwnOrder[]>([]);
   const [cycles, setCycles] = useState<AdminOwnCycle[]>([]);
+  const [subscriptions, setSubscriptions] = useState<AdminOwnSubscription[]>([]);
+  const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -149,17 +166,21 @@ export default function AdminOwnServiceOrdersPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const query = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
-      const data = await requestJson<{ orders: AdminOwnOrder[]; cycles: AdminOwnCycle[] }>(`/api/admin/store/own-service-orders${query}`);
+      const params = new URLSearchParams();
+      if (statusFilter) params.set("status", statusFilter);
+      if (search.trim()) params.set("q", search.trim());
+      const query = params.toString() ? `?${params.toString()}` : "";
+      const data = await requestJson<{ orders: AdminOwnOrder[]; cycles: AdminOwnCycle[]; subscriptions?: AdminOwnSubscription[] }>(`/api/admin/store/own-service-orders${query}`);
       setOrders(data.orders || []);
       setCycles(data.cycles || []);
+      setSubscriptions(data.subscriptions || []);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Não foi possível carregar a fila de produção.");
     } finally {
       setLoading(false);
     }
-  }, [statusFilter]);
+  }, [statusFilter, search]);
 
   useEffect(() => {
     void load();
@@ -167,6 +188,7 @@ export default function AdminOwnServiceOrdersPage() {
 
   const selected = useMemo(() => orders.find((order) => order.id === selectedId) || null, [orders, selectedId]);
   const selectedCycles = useMemo(() => (selected ? cycles.filter((cycle) => cycle.orderId === selected.id) : []), [cycles, selected]);
+  const selectedSubscription = useMemo(() => (selected ? subscriptions.find((sub) => sub.orderId === selected.id) || null : null), [subscriptions, selected]);
   const currentCycle = selectedCycles[0] || null;
 
   const queueCounts = useMemo(() => {
@@ -299,6 +321,11 @@ export default function AdminOwnServiceOrdersPage() {
       {error && <p className="rounded-2xl bg-red-50 px-4 py-3 text-base font-bold text-red-700" role="alert">{error}</p>}
       {success && <p className="rounded-2xl bg-emerald-50 px-4 py-3 text-base font-bold text-emerald-800" role="status">{success}</p>}
 
+      <label className="block max-w-xl text-sm font-black uppercase tracking-wide text-slate-500">
+        Buscar por código, serviço ou cliente
+        <input value={search} onChange={(e) => setSearch(e.target.value)} className="mt-1 min-h-12 w-full rounded-xl border-2 border-slate-200 px-3 text-base font-semibold normal-case tracking-normal text-slate-800 outline-none focus:border-[#7b2ff7]" placeholder="Ex.: SRV-1234, posts, Maria, email@..." />
+      </label>
+
       <div className="flex flex-wrap gap-2" role="group" aria-label="Filtrar por etapa">
         {STATUS_FILTERS.map((filter) => (
           <button
@@ -335,6 +362,11 @@ export default function AdminOwnServiceOrdersPage() {
                     <span className="block text-lg font-black text-slate-900">{order.serviceName}</span>
                     <span className="block text-sm font-semibold text-slate-500">{order.publicCode} · {order.customerName || order.customerEmail || "Cliente"} · {formatDate(order.createdAt)}</span>
                     <span className="mt-1.5 inline-flex rounded-full bg-violet-100 px-3 py-1 text-sm font-black text-violet-800">{STATUS_LABELS[order.status] || order.status}</span>
+                    {order.promisedDeliveryAt && !["entregue", "cancelado"].includes(order.status) && (
+                      <span className={`ml-2 inline-flex rounded-full px-3 py-1 text-sm font-black ${new Date(order.promisedDeliveryAt).getTime() < Date.now() ? "bg-red-100 text-red-800" : "bg-slate-100 text-slate-700"}`}>
+                        Prazo: {formatDate(order.promisedDeliveryAt)}{new Date(order.promisedDeliveryAt).getTime() < Date.now() ? " (atrasado)" : ""}
+                      </span>
+                    )}
                     {order.rating && (
                       <span className="ml-2 inline-flex items-center gap-1 text-sm font-black text-amber-500"><Star className="h-4 w-4" fill="currentColor" aria-hidden="true" /> {order.rating}/5</span>
                     )}
@@ -362,7 +394,18 @@ export default function AdminOwnServiceOrdersPage() {
                     <p className="mt-1 text-base font-semibold text-slate-600">
                       {formatBRL(selected.totalCents)}{selected.monthlyCents > 0 ? ` + ${formatBRL(selected.monthlyCents)}/mês` : ""} · pagamento: {selected.paymentStatus === "pago" ? "confirmado" : selected.paymentStatus}
                       {selected.purchaseMode === "avulso" ? " · compra avulsa" : selected.purchaseMode === "mensal" ? " · pacote mensal" : ""}
+                      {selected.promisedDeliveryAt ? ` · prazo: ${formatDate(selected.promisedDeliveryAt)}` : ""}
                     </p>
+                    {selectedSubscription && (
+                      <p className="mt-1 text-base font-semibold text-slate-600">
+                        Assinatura: {selectedSubscription.status} · {formatBRL(selectedSubscription.monthlyCents)}/mês
+                        {selectedSubscription.currentPeriodEnd ? ` · período até ${formatDate(selectedSubscription.currentPeriodEnd)}` : ""}
+                        {selectedSubscription.lastPaymentStatus && selectedSubscription.lastPaymentStatus !== "aprovado" ? ` · última cobrança: ${selectedSubscription.lastPaymentStatus}` : ""}
+                      </p>
+                    )}
+                    {selected.refundStatus && (
+                      <p className="mt-1 text-base font-bold text-amber-800">Estorno: {selected.refundStatus === "estornado" ? "concluído no Mercado Pago" : selected.refundStatus === "pendente_manual" ? "pendente — concluir no Mercado Pago" : selected.refundStatus}</p>
+                    )}
                   </div>
                   <span className="rounded-full bg-violet-100 px-3 py-1.5 text-sm font-black text-violet-800">{STATUS_LABELS[selected.status] || selected.status}</span>
                 </div>
@@ -381,6 +424,15 @@ export default function AdminOwnServiceOrdersPage() {
                 <div className="mt-5 rounded-2xl bg-slate-50 p-4">
                   <p className="text-base font-black text-slate-800">Briefing do cliente</p>
                   <p className="mt-1 whitespace-pre-line text-base leading-6 text-slate-600">{selected.briefingSummary || "Sem briefing registrado."}</p>
+                  {selected.briefing?._files && selected.briefing._files.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {selected.briefing._files.map((file) => (
+                        <button key={file.name} type="button" onClick={() => downloadFile(file)} className="inline-flex min-h-10 items-center gap-1.5 rounded-full border-2 border-violet-200 bg-white px-3 text-sm font-black text-[#7b2ff7] transition hover:bg-violet-50">
+                          <Download className="h-4 w-4" aria-hidden="true" /> {file.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {selected.adjustmentNotes.length > 0 && (
@@ -458,6 +510,11 @@ export default function AdminOwnServiceOrdersPage() {
                             </button>
                           </>
                         )}
+                        {currentCycle.status !== "entregue" && currentCycle.status !== "cancelado" && (
+                          <button type="button" disabled={acting} onClick={() => void runAction("cancelar", { cycleId: currentCycle.id })} className="inline-flex min-h-11 items-center gap-2 rounded-full border-2 border-red-200 px-4 text-base font-black text-red-700 transition hover:bg-red-50 disabled:opacity-60">
+                            <XCircle className="h-5 w-5" aria-hidden="true" /> Cancelar ciclo do mês {currentCycle.cycleNumber}
+                          </button>
+                        )}
                         {currentCycle.status === "previa_pronta" && (
                           <>
                             {renderPayloadForm(deliveryDraft, setDeliveryDraft, "delivery", `Entrega do mês ${currentCycle.cycleNumber}`)}
@@ -483,11 +540,14 @@ export default function AdminOwnServiceOrdersPage() {
                   <label className={labelClass}>Observações internas (só Admin)
                     <textarea value={adminNotes} onChange={(e) => setAdminNotes(e.target.value)} rows={2} className={`${inputClass} py-2`} placeholder="Ex.: cliente prefere artes às segundas" />
                   </label>
+                  <button type="button" disabled={acting} onClick={() => void runAction("salvar_nota")} className="inline-flex min-h-11 items-center gap-2 rounded-full border-2 border-violet-200 px-4 text-base font-black text-[#7b2ff7] transition hover:bg-violet-50 disabled:opacity-60">
+                    Salvar observação
+                  </button>
 
                   {selected.status !== "entregue" && selected.status !== "cancelado" && (
                     confirmCancel ? (
                       <div className="rounded-2xl bg-red-50 px-4 py-3" role="alertdialog" aria-label="Confirmar cancelamento">
-                        <p className="text-base font-bold text-red-800">Cancelar este pedido? O cliente verá o pedido como cancelado. Estornos são feitos no Mercado Pago.</p>
+                        <p className="text-base font-bold text-red-800">Cancelar este pedido? A assinatura e os recursos ligados são desligados, o cliente é avisado e, se já houve pagamento, o estorno é solicitado no Mercado Pago (se falhar, fica pendente aqui para concluir manualmente).</p>
                         <div className="mt-2 flex flex-wrap gap-2">
                           <button type="button" disabled={acting} onClick={() => void runAction("cancelar")} className="inline-flex min-h-11 items-center gap-2 rounded-full bg-red-600 px-4 text-base font-black text-white transition hover:bg-red-700 disabled:opacity-60">
                             Sim, cancelar pedido

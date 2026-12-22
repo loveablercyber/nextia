@@ -71,9 +71,11 @@ function loadSiteIndex() {
 function searchTerms(value) {
   return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('pt-BR').match(/[a-z0-9]{3,}/g) || [];
 }
+// Páginas do site antigo que a Nia nunca deve sugerir (a loja é o caminho).
+const OLD_PAGE_PATHS = new Set(['planos', 'solucoes', 'cases', 'portfolio', 'nextia-bio', 'contato', 'orcamento', 'modelos', 'sites', 'crie-seu-site', 'automacao-whatsapp'].map((slug) => `/${slug}`));
 export function relevantSitePages(message, currentPage = null, limit = 6) {
   const terms = new Set(searchTerms(message));
-  const scored = siteIndex.map((page) => {
+  const scored = siteIndex.filter((page) => !OLD_PAGE_PATHS.has(page.path)).map((page) => {
     const haystack = searchTerms(`${page.path} ${page.title} ${page.description}`);
     const score = haystack.reduce((total, term) => total + (terms.has(term) ? 1 : 0), 0) + (page.path === currentPage?.path ? 5 : 0);
     return { page, score };
@@ -84,23 +86,74 @@ function moneyFromCents(value) {
   return value != null && Number.isFinite(Number(value)) ? `R$ ${(Number(value) / 100).toFixed(2).replace('.', ',')}` : null;
 }
 export async function commercialKnowledge(client, message, currentPage = null) {
-  const [servicesResult, plansResult, bioPlansResult] = await Promise.all([
+  const [servicesResult, plansResult, bioPlansResult, ownServicesResult, addonsResult] = await Promise.all([
     client.query(`SELECT slug,name,category,price_cents,price_label,recurring
       FROM public.commercial_services WHERE active=TRUE ORDER BY sort_order,name`),
     client.query(`SELECT id,name,monthly_amount_cents,activation_amount_cents
       FROM public.commercial_plans WHERE active=TRUE ORDER BY sort_order,name`),
     client.query(`SELECT id,name,amount_cents,activation_amount_cents
       FROM public.commercial_bio_plans WHERE active=TRUE ORDER BY sort_order,name`),
+    // B-05: os 22 serviços próprios da loja, com preço real do Admin.
+    client.query(`SELECT slug,name,category,short_description,billing_type,price_cents,monthly_cents,
+        one_time_price_cents,delivery_days,requires_site
+      FROM public.own_services WHERE active=TRUE ORDER BY sort_order,name`)
+      .catch(() => ({ rows: [] })),
+    client.query(`SELECT code,name,description,amount_cents,billing_cycle
+      FROM public.commercial_addons WHERE active=TRUE AND code LIKE 'addon-%' ORDER BY sort_order,name`)
+      .catch(() => ({ rows: [] })),
   ]);
   const terms = new Set(searchTerms(message));
+  const normalized = String(message).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const asksAboutBio = terms.has('bio');
-  const asksAboutSite = /\b(site|sites|pagina|paginas|presenca digital)\b/i.test(String(message).normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
-  const asksPrice = /\b(preco|precos|valor|valores|custa|custam|barato|barata|plano|planos|mensalidade|investimento)\b/i.test(String(message).normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
-  const rankedServices = servicesResult.rows.map((service) => {
-    const haystack = searchTerms(`${service.slug} ${service.name} ${service.category}`);
-    const score = haystack.reduce((total, term) => total + (terms.has(term) ? 1 : 0), 0) + (asksAboutSite && service.slug === 'sites' ? 5 : 0);
+  const asksAboutSite = /\b(site|sites|pagina|paginas|presenca digital)\b/i.test(normalized);
+  const asksPrice = /\b(preco|precos|valor|valores|custa|custam|barato|barata|plano|planos|mensalidade|investimento)\b/i.test(normalized);
+  const currentSlug = String(currentPage?.path || '').match(/^\/loja\/([a-z0-9-]+)/)?.[1] || null;
+
+  const ownRanked = ownServicesResult.rows.map((service) => {
+    const haystack = searchTerms(`${service.slug} ${service.name} ${service.category} ${service.short_description || ''}`);
+    let score = haystack.reduce((total, term) => total + (terms.has(term) ? 1 : 0), 0);
+    if (currentSlug && service.slug === currentSlug) score += 10;
+    // Sinônimos que o cliente usa e o catálogo não repete.
+    if (/\b(posts?|instagram|artes?)\b/i.test(normalized) && service.slug === 'posts-instagram') score += 4;
+    if (/\b(bot|whatsapp|atendimento automatico)\b/i.test(normalized) && service.slug === 'bot-atendimento-whatsapp') score += 4;
+    if (/\b(reels?|videos? curtos?)\b/i.test(normalized) && service.slug === 'edicao-reels') score += 3;
+    if (/\b(planilha|financeir[ao]|organizacao financeira)\b/i.test(normalized) && service.slug === 'organizacao-financeira') score += 3;
     return { service, score };
   }).sort((a, b) => b.score - a.score);
+  const ownServices = ownRanked.filter(({ score }) => score > 0).slice(0, 6).map(({ service }) => ({
+    slug: service.slug,
+    name: service.name,
+    category: service.category,
+    description: service.short_description || '',
+    billingType: service.billing_type,
+    setup: Number(service.price_cents) > 0 ? moneyFromCents(service.price_cents) : null,
+    monthly: Number(service.monthly_cents) > 0 ? moneyFromCents(service.monthly_cents) : null,
+    oneTime: Number(service.one_time_price_cents) > 0 ? moneyFromCents(service.one_time_price_cents) : null,
+    deliveryDays: Number(service.delivery_days || 0),
+    requiresSite: service.requires_site === true,
+    path: `/loja/${service.slug}`,
+  }));
+  // Catálogo completo resumido: a Nia conhece todos os serviços ativos,
+  // mesmo quando a pergunta é genérica ("quais serviços vocês têm?").
+  const ownServicesCatalog = ownServicesResult.rows.map((service) => ({
+    name: service.name,
+    price: service.billing_type === 'recurring'
+      ? `${moneyFromCents(service.monthly_cents)}/mês${Number(service.price_cents) > 0 ? ` + ${moneyFromCents(service.price_cents)} de montagem` : ''}`
+      : moneyFromCents(service.price_cents),
+    path: `/loja/${service.slug}`,
+  }));
+
+  // Serviços comerciais antigos que conflitam com a loja saem do
+  // conhecimento (ex.: automação de WhatsApp "a partir de R$ 590" × bot
+  // da loja R$ 49/mês). O caminho certo é sempre a loja.
+  const conflictingSlugs = new Set(['automacao-whatsapp']);
+  const rankedServices = servicesResult.rows
+    .filter((service) => !conflictingSlugs.has(service.slug))
+    .map((service) => {
+      const haystack = searchTerms(`${service.slug} ${service.name} ${service.category}`);
+      const score = haystack.reduce((total, term) => total + (terms.has(term) ? 1 : 0), 0) + (asksAboutSite && service.slug === 'sites' ? 5 : 0);
+      return { service, score };
+    }).sort((a, b) => b.score - a.score);
   const services = rankedServices.filter(({ service, score }) => score > 0 && !(asksAboutBio && service.slug === 'nextia-bio')).slice(0, 5).map(({ service }) => ({
     slug: service.slug,
     name: service.name,
@@ -108,13 +161,32 @@ export async function commercialKnowledge(client, message, currentPage = null) {
     price: moneyFromCents(service.price_cents),
     priceLabel: service.price_label,
     recurring: service.recurring === true,
-    path: `/${service.slug}`,
+    path: service.slug === 'sites' ? '/loja/testar' : '/loja',
   }));
+  const addons = addonsResult.rows
+    .map((addon) => {
+      const haystack = searchTerms(`${addon.code} ${addon.name} ${addon.description || ''}`);
+      const score = haystack.reduce((total, term) => total + (terms.has(term) ? 1 : 0), 0);
+      return { addon, score };
+    })
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map(({ addon }) => ({
+      code: addon.code,
+      name: addon.name,
+      price: moneyFromCents(addon.amount_cents),
+      billingCycle: addon.billing_cycle,
+      path: '/loja',
+    }));
   const pages = relevantSitePages(message, currentPage);
   return {
     pages: asksAboutBio && !pages.some((page) => page.path === '/loja/bio-agendamento')
       ? [{ path: '/loja/bio-agendamento', title: 'Bio de agendamento', description: 'Serviço Bio na loja Nextia, com planos, preços e contratação.' }, ...pages]
       : pages,
+    ownServices,
+    ownServicesCatalog,
+    addons,
     services,
     plans: (!asksAboutBio && (asksAboutSite || asksPrice) ? plansResult.rows : []).map((plan) => ({
       id: plan.id,
@@ -135,7 +207,7 @@ export async function commercialKnowledge(client, message, currentPage = null) {
         })),
       },
     } : {}),
-    pricingPolicy: 'Valores marcados como “a partir de” são preços iniciais do escopo padrão. Não prometa preço final sem conhecer o escopo e não confunda ativação com mensalidade.',
+    pricingPolicy: 'Preços dos serviços próprios (ownServices/ownServicesCatalog) são os preços reais e fechados da loja: responda com eles e indique a página /loja/<slug>. Não existe página /planos: planos de site são contratados em /loja/testar. Valores marcados como “a partir de” são preços iniciais do escopo padrão. Não confunda ativação/montagem com mensalidade.',
   };
 }
 async function settings(client) {
@@ -245,7 +317,7 @@ export async function handleVisualAgentApi(req, res, url, { dbClient, getSession
       const stored = await client.query('SELECT summary FROM public.visual_agent_sessions WHERE session_key=$1', [key]); summary = stored.rows[0]?.summary || '';
     }
     const knowledge = await commercialKnowledge(client, message, currentPage);
-    const actionPaths = new Set([...allowedPages, ...knowledge.pages.map((page) => page.path)]);
+    const actionPaths = new Set([...allowedPages, ...knowledge.pages.map((page) => page.path), ...(knowledge.ownServices || []).map((service) => service.path), ...(knowledge.ownServicesCatalog || []).map((service) => service.path)].filter((path) => !OLD_PAGE_PATHS.has(path)));
     const context = {
       message, scope, summary, history: recent, currentPage,
       assistant: { name: current.config.agentName, personality: current.config.personality },

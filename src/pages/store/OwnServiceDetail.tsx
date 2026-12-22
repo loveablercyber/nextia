@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, CalendarClock, Check, Headset, ShieldCheck, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarClock, Check, Headset, ShieldCheck, Sparkles, Star, Upload } from 'lucide-react';
 import Seo from '../../components/seo/Seo';
 import StoreShell from '../../components/store/StoreShell';
 import NiaBubble from '../../components/store/NiaBubble';
@@ -13,6 +13,7 @@ import {
   ownServicePriceSummary,
   type OwnServiceData,
   type OwnServiceDraft,
+  type OwnServiceDraftFile,
 } from '../../data/ownServices';
 import { fetchOwnService } from '../../hooks/useStoreProducts';
 
@@ -25,6 +26,7 @@ export default function OwnServiceDetail({ slug }: { slug: string }) {
   const [briefing, setBriefing] = useState<Record<string, string>>({});
   const [purchaseMode, setPurchaseMode] = useState<PurchaseMode>('padrao');
   const [error, setError] = useState('');
+  const [briefingFiles, setBriefingFiles] = useState<OwnServiceDraftFile[]>([]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -41,6 +43,7 @@ export default function OwnServiceDetail({ slug }: { slug: string }) {
           if (draft && draft.slug === slug) {
             setBriefing(draft.briefing || {});
             if (draft.purchaseMode) setPurchaseMode(draft.purchaseMode);
+            if (Array.isArray(draft.briefingFiles)) setBriefingFiles(draft.briefingFiles);
           }
         } catch {
           // sem rascunho válido
@@ -96,13 +99,44 @@ export default function OwnServiceDetail({ slug }: { slug: string }) {
       document.getElementById('briefing-servico')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
-    const draft: OwnServiceDraft = { slug: service!.slug, purchaseMode, briefing };
+    const draft: OwnServiceDraft = {
+      slug: service!.slug,
+      purchaseMode,
+      briefing,
+      briefingFiles,
+      idempotencyKey: window.crypto?.randomUUID ? window.crypto.randomUUID() : `own-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    };
     try {
       window.sessionStorage.setItem(OWN_SERVICE_DRAFT_KEY, JSON.stringify(draft));
     } catch {
       // segue mesmo sem persistência: a página de pedido pede o briefing de novo
     }
     navigate(`/loja/${service!.slug}/pedir-servico`);
+  }
+
+  async function handleBriefingFiles(fileList: FileList | null) {
+    if (!fileList) return;
+    const selected = Array.from(fileList).slice(0, 6);
+    const totalBytes = selected.reduce((sum, file) => sum + file.size, 0);
+    if (totalBytes > 4 * 1024 * 1024) {
+      setError('Arquivos muito grandes no total. Envie até 6 arquivos somando cerca de 4 MB, ou compartilhe um link nas observações.');
+      return;
+    }
+    try {
+      const files = await Promise.all(selected.map(async (file) => {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('read'));
+          reader.readAsDataURL(file);
+        });
+        return { name: file.name, mime: file.type || 'application/octet-stream', dataBase64: dataUrl.split(',')[1] || '' };
+      }));
+      setBriefingFiles(files);
+      setError('');
+    } catch {
+      setError('Não foi possível ler os arquivos. Tente de novo.');
+    }
   }
 
   return (
@@ -129,6 +163,20 @@ export default function OwnServiceDetail({ slug }: { slug: string }) {
           <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-50 px-3 py-1.5 text-sm font-black text-[#7b2ff7]"><CalendarClock className="h-4 w-4" /> Entrega em até {service.deliveryDays} dias</span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-50 px-3 py-1.5 text-sm font-black text-[#7b2ff7]"><Headset className="h-4 w-4" /> Suporte real</span>
         </div>
+
+        {service.ratings ? (
+          <p className="mt-4 flex items-center gap-2 text-base font-black text-slate-700">
+            <Star className="h-5 w-5 text-amber-400" fill="currentColor" aria-hidden="true" />
+            {(service.avgRating || 0).toFixed(1).replace('.', ',')} · {service.ratings} avaliação(ões) de clientes
+          </p>
+        ) : null}
+        {service.requiresSite && (
+          <p className="mt-4 rounded-2xl bg-amber-50 px-4 py-3 text-base font-bold text-amber-900">
+            Este serviço funciona junto do seu site Nextia. Se você ainda não tem,{' '}
+            <Link to="/loja/testar" className="font-black text-[#7b2ff7] underline">monte sua demonstração gratuita</Link>{' '}
+            primeiro — depois o bot já nasce ligado no seu número.
+          </p>
+        )}
 
         <div className="mt-6 rounded-3xl border border-violet-100 bg-white p-5 shadow-sm">
           {dualMode ? (
@@ -243,6 +291,21 @@ export default function OwnServiceDetail({ slug }: { slug: string }) {
                   )}
                 </label>
               ))}
+              <label className="block">
+                <span className="text-base font-black text-slate-800">Arquivos para a produção (opcional)</span>
+                <span className="mt-0.5 block text-sm font-semibold text-slate-500">Foto, logo, vídeo ou referências — até 6 arquivos (PNG, JPG, PDF, ZIP ou MP4), somando cerca de 4 MB.</span>
+                <span className="mt-1.5 flex min-h-12 cursor-pointer items-center gap-2 rounded-2xl border-2 border-dashed border-violet-300 bg-white px-4 text-base font-bold text-[#7b2ff7]">
+                  <Upload className="h-5 w-5" aria-hidden="true" />
+                  {briefingFiles.length ? briefingFiles.map((file) => file.name).join(', ') : 'Enviar arquivos'}
+                </span>
+                <input
+                  type="file"
+                  multiple
+                  accept="image/png,image/jpeg,image/webp,image/svg+xml,application/pdf,application/zip,video/mp4"
+                  className="sr-only"
+                  onChange={(event) => void handleBriefingFiles(event.target.files)}
+                />
+              </label>
               {error && <p className="rounded-2xl bg-red-50 px-4 py-3 text-base font-bold text-red-700" role="alert">{error}</p>}
             </div>
             <div className="lg:sticky lg:top-6">
@@ -251,6 +314,22 @@ export default function OwnServiceDetail({ slug }: { slug: string }) {
             </div>
           </div>
         </div>
+
+        {service.reviews && service.reviews.length > 0 && (
+          <div className="mt-8">
+            <h2 className="text-2xl font-black text-[#1D0B3D]">Avaliações de clientes</h2>
+            <div className="mt-3 space-y-3">
+              {service.reviews.map((review, index) => (
+                <blockquote key={index} className="rounded-3xl border border-violet-100 bg-white p-4">
+                  <span className="flex gap-0.5 text-amber-400" aria-label={`${review.rating} de 5 estrelas`}>
+                    {Array.from({ length: review.rating }).map((_, star) => <Star key={star} className="h-5 w-5" fill="currentColor" aria-hidden="true" />)}
+                  </span>
+                  {review.comment && <p className="mt-1.5 text-base leading-6 text-slate-700">“{review.comment}”</p>}
+                </blockquote>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="mt-8 rounded-3xl border border-violet-200 bg-violet-50 p-5">
           <h2 className="text-xl font-black text-[#1D0B3D]">Como funciona, passo a passo</h2>

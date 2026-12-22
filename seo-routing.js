@@ -22,9 +22,19 @@ export function resolveSeoEntry(pathname, entries = []) {
   return entries.find((entry) => normalizeSeoPath(entry.path) === path) || null;
 }
 
+// Rotas dinâmicas da loja (B-04): detalhe e pedido de qualquer item —
+// inclusive serviço próprio criado no Admin — são rotas reais da SPA e
+// nunca podem responder 404 no link direto/atualização da página.
+const STORE_DYNAMIC_PATH = /^\/loja\/[a-z0-9][a-z0-9-]*(\/(pedir|pedir-servico))?$/;
+
+export function isStoreDynamicPath(pathname) {
+  return STORE_DYNAMIC_PATH.test(normalizeSeoPath(pathname));
+}
+
 export function isKnownPublicSeoPath(pathname, manifest) {
   const path = normalizeSeoPath(pathname);
   if (isPrivateSeoPath(path)) return true;
+  if (isStoreDynamicPath(path)) return true;
   return Boolean(resolveSeoEntry(path, manifest?.entries || []) || resolveSeoRedirect(path, manifest?.redirects || []));
 }
 

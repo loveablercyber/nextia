@@ -13,7 +13,7 @@ describe('visual agent security and scope', () => {
   it('never exposes non-whitelisted navigation', () => {
     expect(validateAction({ type: 'open_page', path: 'https://evil.example', label: 'Ir' })).toBeNull();
     expect(validateAction({ type: 'open_page', path: '/painel/pedidos', label: 'Pedidos' })).toEqual({ type: 'open_page', path: '/painel/pedidos', label: 'Pedidos' });
-    expect(validateAction({ type: 'open_page', path: '/nextia-bio', label: 'Nextia Bio' })).toEqual({ type: 'open_page', path: '/nextia-bio', label: 'Nextia Bio' });
+    expect(validateAction({ type: 'open_page', path: '/nextia-bio', label: 'Nextia Bio' })).toBeNull();
   });
 
   it('returns authenticated and guest FAQ actions safely', () => {
@@ -52,6 +52,8 @@ describe('visual agent security and scope', () => {
     const client = { query: vi.fn()
       .mockResolvedValueOnce({ rows: [{ slug: 'sites', name: 'Sites profissionais', category: 'digital', price_cents: 19700, price_label: 'ativação a partir de', recurring: false }] })
       .mockResolvedValueOnce({ rows: [{ id: 'start', name: 'Nextia Start', monthly_amount_cents: 5900, activation_amount_cents: 19700 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] }) };
     const knowledge = await commercialKnowledge(client, 'Quanto custa um site barato?');
     expect(knowledge.services[0]).toMatchObject({ slug: 'sites', price: 'R$ 197,00', priceLabel: 'ativação a partir de' });
@@ -68,16 +70,18 @@ describe('visual agent security and scope', () => {
         { id: 'start', name: 'Plano Start', amount_cents: 4900, activation_amount_cents: 19700 },
         { id: 'pro', name: 'Plano Pro', amount_cents: 8200, activation_amount_cents: 24700 },
         { id: 'business', name: 'Plano Premium', amount_cents: 13200, activation_amount_cents: 29700 },
-      ] }) };
+      ] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] }) };
 
     const knowledge = await commercialKnowledge(client, 'plano anual do Nextia Bio');
 
     expect(client.query).toHaveBeenCalledWith(expect.stringContaining('commercial_bio_plans'));
     expect(knowledge.plans).toEqual([]);
     expect(knowledge.services).toEqual([]);
-    expect(knowledge.pages.some((page) => page.path === '/nextia-bio')).toBe(true);
+    expect(knowledge.pages.some((page) => page.path === '/loja/bio-agendamento')).toBe(true);
     expect(knowledge.nextiaBio).toEqual({
-      path: '/nextia-bio',
+      path: '/loja/bio-agendamento',
       billingCycles: { monthly: 'ciclo mensal', annual: 'ciclo anual' },
       plans: [
         { id: 'start', name: 'Plano Start', amount: 'R$ 49,00', activation: 'R$ 197,00' },
@@ -85,6 +89,23 @@ describe('visual agent security and scope', () => {
         { id: 'business', name: 'Plano Premium', amount: 'R$ 132,00', activation: 'R$ 297,00' },
       ],
     });
+  });
+
+  it('knows own store services with real prices and never suggests old pages', async () => {
+    const client = { query: vi.fn()
+      .mockResolvedValueOnce({ rows: [{ slug: 'automacao-whatsapp', name: 'Automação WhatsApp', category: 'digital', price_cents: 59000, price_label: 'a partir de', recurring: false }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'start', name: 'Nextia Start', monthly_amount_cents: 5900, activation_amount_cents: 19700 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [
+        { slug: 'posts-instagram', name: 'Pacote de posts para Instagram', category: 'redes-sociais', short_description: '12 artes por mês', billing_type: 'recurring', price_cents: 0, monthly_cents: 14900, one_time_price_cents: 0, delivery_days: 5, requires_site: false },
+        { slug: 'bot-atendimento-whatsapp', name: 'Bot de atendimento no WhatsApp', category: 'whatsapp', short_description: 'Atende 24h', billing_type: 'recurring', price_cents: 0, monthly_cents: 4900, one_time_price_cents: 0, delivery_days: 2, requires_site: true },
+      ] })
+      .mockResolvedValueOnce({ rows: [] }) };
+    const posts = await commercialKnowledge(client, 'Quanto custa o pacote de posts?', { path: '/loja/posts-instagram' });
+    expect(posts.ownServices[0]).toMatchObject({ slug: 'posts-instagram', monthly: 'R$ 149,00', path: '/loja/posts-instagram' });
+    expect(posts.ownServicesCatalog).toHaveLength(2);
+    expect(posts.pages.some((page) => page.path === '/planos')).toBe(false);
+    expect(posts.services.some((service) => service.slug === 'automacao-whatsapp')).toBe(false);
   });
 
   it('clamps untrusted admin configuration', () => {

@@ -4,6 +4,8 @@
 // abordagem de test-loja.mjs) + contrato das rotas/migrações no código-fonte.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { buildPreapprovalPayload } from './mp-payments.js';
+import { isKnownPublicSeoPath, isStoreDynamicPath } from './seo-routing.js';
 
 const serverSrc = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
 const acquisitionSrc = fs.readFileSync(new URL('./acquisition-api.js', import.meta.url), 'utf8');
@@ -51,7 +53,7 @@ const v2 = new Function(`
     validateOwnServiceTransition, validateOwnServiceCycleTransition,
     validateOwnServiceDeliveryPayload, serializeOwnService, serializeOwnServiceOrder,
     serializeOwnServiceCycle, serializeOwnServiceSubscription, ownServiceTimeline,
-    nextOwnServiceCycleWindow,
+    nextOwnServiceCycleWindow, ownSubscriptionTransition, ownSubscriptionWebhookDecision, ownServiceRevenueCents,
   };
 `)();
 const {
@@ -73,7 +75,7 @@ const {
   validateOwnServiceTransition, validateOwnServiceCycleTransition,
   validateOwnServiceDeliveryPayload, serializeOwnService, serializeOwnServiceOrder,
   serializeOwnServiceCycle, serializeOwnServiceSubscription, ownServiceTimeline,
-  nextOwnServiceCycleWindow,
+  nextOwnServiceCycleWindow, ownSubscriptionTransition, ownSubscriptionWebhookDecision, ownServiceRevenueCents,
 } = v2;
 
 const v1Block = extract(
@@ -2375,7 +2377,7 @@ check('serviços próprios: rotas cliente/Admin e pagamento registrados no servi
     "url.pathname === '/api/store/own-services' && req.method === 'GET'",
     "url.pathname === '/api/store/own-service-orders'",
     "url.pathname === '/api/store/my-own-services' && req.method === 'GET'",
-    "(approve-preview|request-adjustment|rate)", "action === 'approve-preview'", "(cancel|pause|resume)",
+    "(approve-preview|request-adjustment|rate)", "action === 'approve-preview'", "(cancel|pause|resume|authorize)",
     "url.pathname === '/api/admin/store/own-services' && req.method === 'GET'",
     "url.pathname === '/api/admin/store/own-services' && req.method === 'POST'",
     "url.pathname === '/api/admin/store/own-service-orders' && req.method === 'GET'",
@@ -2722,5 +2724,132 @@ check('páginas legais dentro da loja, sem conteúdo do site antigo', () => {
     assert.ok(!src.includes('to="/solucoes"'), `${file} sem link para o site antigo`);
   }
 });
+
+
+// --- Defeito 22/12: prévia dos modelos era só conteúdo estático ---
+check('prévia dos modelos funciona: agendamento/pedido/orçamento e botões vivos', () => {
+  const flows = fs.readFileSync(new URL('./src/components/store/PreviewFlows.tsx', import.meta.url), 'utf8');
+  const renderer = fs.readFileSync(new URL('./src/components/store/SiteRenderer.tsx', import.meta.url), 'utf8');
+  const previewPage = fs.readFileSync(new URL('./src/pages/store/TemplatePreviewPage.tsx', import.meta.url), 'utf8');
+  assert.ok(previewPage.includes('interactive'), 'página de prévia liga o modo interativo');
+  assert.ok(renderer.includes('setFlow({ type: \'main\' })'), 'CTA principal abre o fluxo');
+  assert.ok(renderer.includes('setFlow({ type: \'main\', serviceIndex: index })'), 'botão do card abre o fluxo no serviço');
+  assert.ok(renderer.includes("setFlow({ type: 'whatsapp' })") && renderer.includes("setFlow({ type: 'address' })"), 'WhatsApp e endereço funcionam');
+  assert.ok(renderer.includes('scrollToSection(id)'), 'menu âncora rola para as seções');
+  assert.ok(renderer.includes('Enviar mensagem') && renderer.includes('Mensagem enviada!'), 'formulário de contato confirma');
+  assert.ok(renderer.includes('Depoimentos de clientes'), 'depoimentos e galeria na prévia');
+  for (const seg of ['saloes', 'barbearia', 'clinica-estetica', 'unhas-design', 'clinicas-saude', 'academias', 'pet-shops']) {
+    assert.ok(flows.includes(`'${seg}'`), `agendamento no segmento ${seg}`);
+  }
+  assert.ok(flows.includes("segmentSlug === 'restaurantes'") && flows.includes("'menu'"), 'restaurante: cardápio/pedido/reserva');
+  assert.ok(flows.includes("'lojas-varejo', 'floricultura'"), 'loja/floricultura: catálogo e carrinho');
+  assert.ok(flows.includes("'contabilidade', 'advocacia'"), 'contabilidade/advocacia: orçamento/reunião');
+  assert.ok(flows.includes('Confirmar agendamento') && flows.includes('Horário reservado!'), 'agendamento completo até a confirmação');
+  assert.ok(flows.includes('nextOpenDays') && flows.includes('slotsFor'), 'dias e horários gerados por segmento');
+  assert.ok(flows.includes('Demonstração: teste o fluxo'), 'fluxo rotulado como demonstração');
+  assert.ok(flows.includes('chega na hora no seu painel e no seu WhatsApp'), 'confirmação explica o efeito real');
+});
+
+
+// ===== Frente B (auditoria serviços próprios + Nia) =====
+const readSrc = (rel) => fs.readFileSync(new URL(`./${rel}`, import.meta.url), 'utf8');
+check('B-01: tela envia serviceSlug+slug e backend aceita os dois', () => {
+  const orderPage = readSrc('src/pages/store/OwnServiceOrderPage.tsx');
+  assert.ok(orderPage.includes('serviceSlug: service!.slug'));
+  assert.ok(orderPage.includes('slug: service!.slug'));
+  assert.ok(serverSrc.includes('body.serviceSlug || body.slug'));
+});
+check('B-02: webhook aceita subscription_authorized_payment e reconcilia assinaturas próprias', () => {
+  assert.ok(serverSrc.includes('subscription_authorized_payment'));
+  assert.ok(serverSrc.includes('/authorized_payments/'));
+  assert.ok(serverSrc.includes('ownCyclesOpened'));
+  assert.ok(readSrc('mp-mock.cjs').includes('/authorized_payments/'));
+});
+check('B-03: preapproval começa depois do 1º mês pago (start_date)', () => {
+  const payload = buildPreapprovalPayload({
+    reason: 'Nextia posts', payerEmail: 'a@b.com',
+    terms: { frequency: 1, frequencyType: 'months', periodAmountCents: 14900 },
+    backUrl: 'https://x/', externalReference: 'ownservice:1:subscription',
+    startDate: '2027-01-22T00:00:00.000Z',
+  });
+  assert.equal(payload.auto_recurring.start_date, '2027-01-22T00:00:00.000Z');
+  assert.ok(serverSrc.includes('startDate: subscription.current_period_end'));
+});
+check('B-04: link direto /loja/<slug> abre; liga/desliga vale sem fallback local', () => {
+  assert.equal(isStoreDynamicPath('/loja/posts-instagram'), true);
+  assert.equal(isKnownPublicSeoPath('/loja/posts-instagram'), true);
+  assert.equal(isKnownPublicSeoPath('/loja/posts-instagram/pedir-servico'), true);
+  assert.equal(isKnownPublicSeoPath('/pagina-que-nao-existe'), false);
+  const item = readSrc('src/pages/store/StoreItemPage.tsx');
+  assert.ok(item.includes('fetchOwnService'));
+  assert.ok(!item.includes('findFallbackOwnService'));
+  assert.ok(readSrc('src/hooks/useStoreProducts.ts').includes('response.status === 404'));
+});
+check('B-05: Nia conhece serviços próprios e não sugere páginas antigas', () => {
+  const nia = readSrc('visual-agent-api.js');
+  assert.ok(nia.includes('ownServicesCatalog'));
+  assert.ok(nia.includes('automacao-whatsapp'));
+  assert.ok(nia.includes('OLD_PAGE_PATHS'));
+  assert.ok(!nia.includes("'/planos'"));
+});
+check('B-06: pausar/retomar/cancelar com guarda de estado', () => {
+  assert.equal(ownSubscriptionTransition('ativa', 'pause').ok, true);
+  assert.equal(ownSubscriptionTransition('pausada', 'pause').ok, false);
+  assert.equal(ownSubscriptionTransition('pausada', 'resume').ok, true);
+  assert.equal(ownSubscriptionTransition('aguardando_autorizacao', 'resume').ok, false);
+  assert.equal(ownSubscriptionTransition('cancelada', 'resume').ok, false);
+  assert.equal(ownSubscriptionTransition('cancelada', 'cancel').ok, false);
+  assert.equal(ownSubscriptionWebhookDecision('cancelada', 'authorized').apply, false);
+  assert.equal(ownSubscriptionWebhookDecision('pausada', 'authorized').apply, true);
+});
+check('B-07: bot sem cobrança dupla, exige site, cancelar desliga add-on', () => {
+  assert.ok(serverSrc.includes("COALESCE(billing_source, 'contract') <> 'own_service'"));
+  assert.ok(serverSrc.includes('REQUIRES_NEXTIA_SITE'));
+  assert.ok(serverSrc.includes('syncOwnServiceAddons'));
+  const migration = readSrc('database/migrations/0061_servicos_proprios_correcoes.sql');
+  assert.ok(migration.includes('requires_site'));
+  assert.ok(migration.includes("billing_source = 'own_service'"));
+});
+check('B-09/B-10: cancelar pedido com estorno, pagar agora, avaliação por ciclo', () => {
+  assert.ok(serverSrc.includes('(cancel-order|retry-payment)'));
+  assert.ok(serverSrc.includes('refundOwnServiceOrder'));
+  assert.ok(serverSrc.includes('pendente_manual'));
+  const panel = readSrc('src/components/store/OwnServicesPanel.tsx');
+  assert.ok(panel.includes('Pagar agora'));
+  assert.ok(panel.includes('cancel-order'));
+  assert.ok(panel.includes('Autorizar mensalidade'));
+});
+check('B-11: receita sem cancelados + MRR no Admin', () => {
+  assert.equal(ownServiceRevenueCents({
+    entregue: { revenueCents: 14900 },
+    cancelado: { revenueCents: 4900 },
+    aguardando_pagamento: { revenueCents: 9900 },
+  }), 14900);
+  assert.ok(serverSrc.includes('mrrCents'));
+  assert.ok(readSrc('src/pages/admin/AdminOwnServicesPage.tsx').includes('MRR'));
+});
+check('B-12/B-13/B-18: fila com prazo/busca, arquivos no briefing, idempotência', () => {
+  assert.ok(serverSrc.includes('promised_delivery_at'));
+  assert.ok(serverSrc.includes('cycleStatus'));
+  assert.ok(serverSrc.includes('briefingFiles'));
+  assert.ok(serverSrc.includes('idempotency_key'));
+  assert.ok(serverSrc.includes('salvar_nota'));
+  assert.ok(readSrc('src/pages/store/OwnServiceDetail.tsx').includes('briefingFiles'));
+  const orders = readSrc('src/pages/admin/AdminOwnServiceOrdersPage.tsx');
+  assert.ok(orders.includes('Prazo:'));
+  assert.ok(orders.includes('Salvar observação'));
+});
+check('B-14/B-15/B-16: falha de renovação, avaliação pública, FAQ', () => {
+  assert.ok(serverSrc.includes('last_payment_status'));
+  assert.ok(serverSrc.includes('avgRating'));
+  assert.ok(readSrc('src/pages/store/OwnServiceDetail.tsx').includes('Avaliações de clientes'));
+  const help = readSrc('src/pages/store/HelpPage.tsx');
+  assert.ok(help.includes('bot de WhatsApp funciona sem site'));
+  assert.ok(help.includes('pausar ou cancelar'));
+});
+check('0061 registrada no boot (ensureStoreSchema)', () => {
+  assert.ok(serverSrc.includes('0061_servicos_proprios_correcoes.sql'));
+});
+
 
 console.log(`\n${passed} testes passaram.`);

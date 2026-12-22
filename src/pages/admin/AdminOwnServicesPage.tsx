@@ -7,6 +7,11 @@ import { OWN_SERVICE_CATEGORY_LABELS, type OwnServiceData } from "../../data/own
 interface Metrics {
   ordersByStatus: Record<string, { total: number; revenueCents: number }>;
   subscriptionsByStatus: Record<string, number>;
+  paidRevenueCents?: number;
+  paidOrders?: number;
+  mrrCents?: number;
+  cyclesByStatus?: Record<string, number>;
+  overdueOrders?: number;
 }
 
 interface ServiceForm {
@@ -36,6 +41,7 @@ interface ServiceForm {
   flowSteps: string;
   briefingSchema: string;
   addonCode: string;
+  requiresSite: boolean;
   active: boolean;
   sortOrder: string;
 }
@@ -75,7 +81,7 @@ function emptyForm(): ServiceForm {
     price: "", monthly: "", oneTimePrice: "", oneTimeLabel: "", timeCost: "", monthlyTimeCost: "",
     oneTimeTimeCost: "", minMargin: "25", mpFee: "4,99", deliveryDays: "5", adjustments: "2",
     previewKind: "generic", benefits: "", monthlyIncludes: "", flowSteps: "", briefingSchema: "",
-    addonCode: "", active: true, sortOrder: "230",
+    addonCode: "", requiresSite: false, active: true, sortOrder: "230",
   };
 }
 
@@ -107,6 +113,7 @@ function formFromService(service: OwnServiceData): ServiceForm {
     flowSteps: service.flowSteps.join("\n"),
     briefingSchema: JSON.stringify(service.briefingSchema, null, 2),
     addonCode: service.addonCode || "",
+    requiresSite: service.requiresSite === true,
     active: service.active !== false,
     sortOrder: String(service.sortOrder ?? 0),
   };
@@ -142,12 +149,18 @@ export default function AdminOwnServicesPage() {
   }, [load]);
 
   const totals = useMemo(() => {
-    if (!metrics) return { orders: 0, revenue: 0, activeSubs: 0 };
+    if (!metrics) return { orders: 0, revenue: 0, activeSubs: 0, mrr: 0, pausedSubs: 0, cancelledSubs: 0, cyclesQueue: 0, overdue: 0 };
     const entries = Object.values(metrics.ordersByStatus);
     return {
       orders: entries.reduce((sum, entry) => sum + entry.total, 0),
-      revenue: entries.reduce((sum, entry) => sum + entry.revenueCents, 0),
+      // Receita honesta: só pedidos pagos (backend), sem cancelados.
+      revenue: metrics.paidRevenueCents ?? 0,
       activeSubs: metrics.subscriptionsByStatus.ativa || 0,
+      mrr: metrics.mrrCents ?? 0,
+      pausedSubs: metrics.subscriptionsByStatus.pausada || 0,
+      cancelledSubs: metrics.subscriptionsByStatus.cancelada || 0,
+      cyclesQueue: (metrics.cyclesByStatus?.aguardando_producao || 0) + (metrics.cyclesByStatus?.em_producao || 0),
+      overdue: metrics.overdueOrders ?? 0,
     };
   }, [metrics]);
 
@@ -231,6 +244,7 @@ export default function AdminOwnServicesPage() {
       flowSteps: linesToList(form.flowSteps),
       briefingSchema,
       addonCode: form.addonCode.trim(),
+      requiresSite: form.requiresSite,
       active: form.active,
       sortOrder: Number(form.sortOrder) || 0,
     };
@@ -286,18 +300,26 @@ export default function AdminOwnServicesPage() {
       {error && <p className="rounded-2xl bg-red-50 px-4 py-3 text-base font-bold text-red-700" role="alert">{error}</p>}
       {success && <p className="rounded-2xl bg-emerald-50 px-4 py-3 text-base font-bold text-emerald-800" role="status">{success}</p>}
 
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-3xl border border-slate-200 bg-white p-4">
           <p className="text-sm font-black uppercase tracking-wide text-slate-400">Pedidos de serviços</p>
           <p className="mt-1 text-3xl font-black text-slate-900">{totals.orders}</p>
+          <p className="mt-1 text-sm font-semibold text-slate-500">Fila de ciclos: {totals.cyclesQueue} · atrasados: {totals.overdue}</p>
         </div>
         <div className="rounded-3xl border border-slate-200 bg-white p-4">
-          <p className="text-sm font-black uppercase tracking-wide text-slate-400">Receita contratada</p>
+          <p className="text-sm font-black uppercase tracking-wide text-slate-400">Receita recebida (pagos)</p>
           <p className="mt-1 text-3xl font-black text-slate-900">{formatBRL(totals.revenue)}</p>
+          <p className="mt-1 text-sm font-semibold text-slate-500">Sem cancelados e sem aguardando pagamento</p>
         </div>
         <div className="rounded-3xl border border-slate-200 bg-white p-4">
-          <p className="text-sm font-black uppercase tracking-wide text-slate-400">Assinaturas ativas</p>
-          <p className="mt-1 text-3xl font-black text-slate-900">{totals.activeSubs}</p>
+          <p className="text-sm font-black uppercase tracking-wide text-slate-400">MRR (assinaturas ativas)</p>
+          <p className="mt-1 text-3xl font-black text-slate-900">{formatBRL(totals.mrr)}/mês</p>
+          <p className="mt-1 text-sm font-semibold text-slate-500">{totals.activeSubs} ativa(s)</p>
+        </div>
+        <div className="rounded-3xl border border-slate-200 bg-white p-4">
+          <p className="text-sm font-black uppercase tracking-wide text-slate-400">Assinaturas</p>
+          <p className="mt-1 text-3xl font-black text-slate-900">{totals.activeSubs} ativas</p>
+          <p className="mt-1 text-sm font-semibold text-slate-500">{totals.pausedSubs} pausada(s) · {totals.cancelledSubs} cancelada(s)</p>
         </div>
       </div>
 
@@ -482,6 +504,10 @@ export default function AdminOwnServicesPage() {
               <label className="flex items-center gap-3 pt-6 text-base font-black text-slate-800">
                 <input type="checkbox" checked={form.active} onChange={(e) => setForm({ ...form, active: e.target.checked })} className="h-6 w-6 rounded accent-[#7b2ff7]" />
                 Ativo na vitrine
+              </label>
+              <label className="flex items-center gap-3 pt-6 text-base font-black text-slate-800">
+                <input type="checkbox" checked={form.requiresSite} onChange={(e) => setForm({ ...form, requiresSite: e.target.checked })} className="h-6 w-6 rounded accent-[#7b2ff7]" />
+                Exige site Nextia (ex.: bot)
               </label>
             </div>
 

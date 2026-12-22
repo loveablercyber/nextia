@@ -201,4 +201,67 @@ check('consulta do painel: pedidos do cliente com serviço ligado', () => {
   assert.equal(myOrders.rows[1].service_slug, 'posts-instagram');
 });
 
+
+// ===== Migração 0061 (correções Frente B) =====
+await db.exec(`
+  CREATE TABLE IF NOT EXISTS public.client_addons (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID, addon_code TEXT,
+    addon_name TEXT DEFAULT '', billing_cycle TEXT DEFAULT 'monthly', amount_cents INT DEFAULT 0,
+    status TEXT DEFAULT 'active', order_id UUID, contract_id UUID,
+    started_at TIMESTAMPTZ, paused_at TIMESTAMPTZ, cancelled_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
+  );
+  CREATE TABLE IF NOT EXISTS public.commercial_plan_contracts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID, status TEXT DEFAULT 'active',
+    billing_cycle TEXT DEFAULT 'monthly', monthly_amount_cents INT DEFAULT 0,
+    plan_period_amount_cents INT, created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
+  );
+`);
+const botService = (await db.query("SELECT id FROM public.own_services WHERE slug = 'bot-atendimento-whatsapp'")).rows[0];
+const botCommercialOrder = (await db.query(
+  `INSERT INTO public.commercial_orders (user_id, item_type, item_id, status, total_cents)
+   VALUES ($1, 'own_service', 'bot-atendimento-whatsapp', 'paid', 4900) RETURNING id`,
+  [user.id],
+)).rows[0];
+await db.query(
+  `INSERT INTO public.own_service_orders
+     (user_id, own_service_id, commercial_order_id, service_name_snapshot, billing_type, monthly_cents, total_cents, status, payment_status)
+   VALUES ($1, $2, $3, 'Bot de atendimento no WhatsApp', 'recurring', 4900, 4900, 'briefing_recebido', 'pago')`,
+  [user.id, botService.id, botCommercialOrder.id],
+);
+// Cenário B-07 antigo: bot somado no contrato (5900 + 4900) E na assinatura.
+const contract = (await db.query(
+  `INSERT INTO public.commercial_plan_contracts (user_id, monthly_amount_cents, plan_period_amount_cents)
+   VALUES ($1, 10800, 5900) RETURNING id`,
+  [user.id],
+)).rows[0];
+await db.query(
+  `INSERT INTO public.client_addons (user_id, addon_code, amount_cents, status, order_id, contract_id)
+   VALUES ($1, 'addon-bot-whatsapp', 4900, 'active', $2, $3)`,
+  [user.id, botCommercialOrder.id, contract.id],
+);
+const migration0061 = readFileSync(`${SRC}/database/migrations/0061_servicos_proprios_correcoes.sql`, 'utf8');
+await db.exec(migration0061);
+await db.exec(migration0061);
+const botAfter = (await db.query("SELECT requires_site FROM public.own_services WHERE slug = 'bot-atendimento-whatsapp'")).rows[0];
+const addonAfter = (await db.query("SELECT billing_source, contract_id FROM public.client_addons WHERE addon_code = 'addon-bot-whatsapp'")).rows[0];
+const contractAfter = (await db.query('SELECT monthly_amount_cents FROM public.commercial_plan_contracts WHERE id = $1', [contract.id])).rows[0];
+check('0061: bot exige site, add-on vira own_service e contrato para de cobrar duas vezes', () => {
+  assert.equal(botAfter.requires_site, true);
+  assert.equal(addonAfter.billing_source, 'own_service');
+  assert.equal(addonAfter.contract_id, null);
+  assert.equal(Number(contractAfter.monthly_amount_cents), 5900);
+});
+const columns0061 = await db.query(`
+  SELECT table_name, column_name FROM information_schema.columns
+  WHERE table_schema = 'public' AND (
+    (table_name = 'own_service_orders' AND column_name IN ('checkout_url', 'idempotency_key', 'refund_status', 'promised_delivery_at'))
+    OR (table_name = 'own_service_cycles' AND column_name IN ('rating', 'promised_delivery_at'))
+    OR (table_name = 'own_service_subscriptions' AND column_name IN ('last_payment_status', 'next_billing_at'))
+  )
+`);
+check('0061: colunas de checkout/estorno/prazo/avaliação por ciclo existem', () => {
+  assert.equal(columns0061.rows.length, 8);
+});
+
 console.log(`\n${passed} testes de Postgres passaram.`);
