@@ -107,6 +107,7 @@ export const STORE_CATEGORIES = [
   'Tudo',
   'Salão',
   'Sites',
+  'Modelos Premium',
   'Redes Sociais',
   'WhatsApp',
   'Design & Marca',
@@ -116,7 +117,6 @@ export const STORE_CATEGORIES = [
   'Gráfica',
   'Personalizados',
   'Modelos',
-  'Modelos Premium',
 ] as const;
 
 export const API_CATEGORY_LABELS: Record<string, string> = {

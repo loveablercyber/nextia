@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, useLocation, Navigate, useParams } from 'react-router-dom';
 import { useEffect, Suspense, lazy } from 'react';
 import { captureAttribution } from './lib/leadAttribution';
+import { isClientSiteRoute } from './lib/niaVisibility';
 import Layout from './components/layout/Layout';
 import StoreHomePage from './pages/store/StoreHomePage';
 import Seo from './components/seo/Seo';
@@ -855,7 +856,10 @@ function AppRoutes() {
 
 function VisualAgentMount() {
   const { pathname } = useLocation();
+  // Nia é só da loja Nextia (Antonio 22/12): fora de prévia de modelo,
+  // demonstração de 7 dias, demo pública e sites/lojas de clientes.
   if (/^\/(admin|painel|bio|tecnico)(?:\/|$)/.test(pathname) || pathname === '/crie-seu-site') return null;
+  if (isClientSiteRoute(pathname, window.location.hostname)) return null;
   return <Suspense fallback={null}><VisualAgentWidget /></Suspense>;
 }
 

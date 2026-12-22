@@ -18,6 +18,8 @@ import Seo from '../../components/seo/Seo';
 import StoreShell from '../../components/store/StoreShell';
 import SiteRenderer from '../../components/store/SiteRenderer';
 import AddonSelector, { computeAddonTotals } from '../../components/store/AddonSelector';
+import CardCarousel, { ScrollRow } from '../../components/store/CardCarousel';
+import PlanComparison, { PlanIncludedList } from '../../components/store/PlanComparison';
 import {
   formatBRL,
   readStoredSegmentSlug,
@@ -133,6 +135,7 @@ export default function StoreDemoPage() {
   const [error, setError] = useState('');
   const [accountExists, setAccountExists] = useState(false);
   const [demo, setDemo] = useState<DemoResult | null>(null);
+  const [comparePlans, setComparePlans] = useState(false);
 
   useEffect(() => {
     captureAttribution();
@@ -401,7 +404,8 @@ export default function StoreDemoPage() {
           <h2 className="flex items-center gap-2 text-2xl font-black text-[#1D0B3D]">
             <LayoutTemplate className="h-7 w-7 text-[#7b2ff7]" aria-hidden="true" /> 1. Seu modelo
           </h2>
-          <div className="mt-4 flex gap-2 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" role="tablist" aria-label="Tipo de negócio">
+          <div className="mt-4">
+            <ScrollRow label="Tipo de negócio">
             {segments.map((entry) => (
               <button
                 key={entry.slug}
@@ -416,11 +420,12 @@ export default function StoreDemoPage() {
                 {entry.label}
               </button>
             ))}
+            </ScrollRow>
           </div>
 
           {templatesLoading ? (
-            <div className="mt-4 grid gap-4 sm:grid-cols-2" aria-label="Carregando modelos">
-              {Array.from({ length: 4 }).map((_, index) => (
+            <div className="mx-auto mt-4 max-w-[760px]" aria-label="Carregando modelos">
+              {Array.from({ length: 1 }).map((_, index) => (
                 <div key={index} className="h-52 animate-pulse rounded-3xl bg-violet-100" />
               ))}
             </div>
@@ -429,7 +434,8 @@ export default function StoreDemoPage() {
               Nenhum modelo disponível para este segmento por enquanto. Escolha outro tipo de negócio acima.
             </p>
           ) : (
-            <div className="mt-4 grid gap-4 sm:grid-cols-2" role="radiogroup" aria-label="Modelos do segmento">
+            <div className="mt-4" role="radiogroup" aria-label="Modelos do segmento">
+              <CardCarousel label="Modelos do segmento">
               {templates.map((entry) => {
                 const selected = template?.slug === entry.slug;
                 return (
@@ -476,6 +482,7 @@ export default function StoreDemoPage() {
                   </article>
                 );
               })}
+              </CardCarousel>
             </div>
           )}
           <p className="mt-3 text-base font-semibold text-slate-500">
@@ -599,6 +606,24 @@ export default function StoreDemoPage() {
                 </button>
               );
             })}
+          </div>
+
+          {/* O que está incluso no plano selecionado + comparativo completo */}
+          <div className="mt-5">
+            <PlanIncludedList detail={plansDetail} planId={planColumn?.id || planId} />
+            <button
+              type="button"
+              onClick={() => setComparePlans((open) => !open)}
+              aria-expanded={comparePlans}
+              className="mt-4 inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-[#7b2ff7] px-6 text-base font-black text-[#7b2ff7] transition hover:bg-violet-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7b2ff7]"
+            >
+              {comparePlans ? 'Esconder comparação de planos' : 'Comparar todos os planos'}
+            </button>
+            {comparePlans && (
+              <div className="mt-4">
+                <PlanComparison detail={plansDetail} segmentSlug={segmentSlug} hideCtas title="Diferença entre os planos" />
+              </div>
+            )}
           </div>
 
           <div className="mt-5">

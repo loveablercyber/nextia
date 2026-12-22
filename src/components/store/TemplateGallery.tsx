@@ -1,7 +1,8 @@
-import { Link, useNavigate } from 'react-router-dom';
-import { Eye, LayoutTemplate, Palette, Shapes, Zap } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Eye, LayoutTemplate, Palette, Shapes } from 'lucide-react';
 import type { StoreSegment, StoreTemplate } from '../../data/storeCatalog';
-import { beginTemplateDemo, useStoreTemplates } from '../../hooks/useStoreProducts';
+import { saveChosenTemplate, useStoreTemplates } from '../../hooks/useStoreProducts';
+import CardCarousel from './CardCarousel';
 import SiteRenderer from './SiteRenderer';
 
 const CARD_LAYOUT_LABELS: Record<StoreTemplate['cardLayout'], string> = {
@@ -37,12 +38,8 @@ interface TemplateGalleryProps {
 
 export default function TemplateGallery({ segment, selectedAddonCodes = [], selectedTemplateSlug, onSelectTemplate, title }: TemplateGalleryProps) {
   const { templates, source, loading } = useStoreTemplates(segment.slug);
-  const navigate = useNavigate();
-
-  function handleTest(template: StoreTemplate) {
-    onSelectTemplate?.(template);
-    navigate(beginTemplateDemo(template, selectedAddonCodes));
-  }
+  // Modelo + add-ons marcados ficam salvos para o teste de 7 dias da prévia.
+  const previewHref = (template: StoreTemplate) => `/loja/modelos/${template.slug}`;
 
   return (
     <section aria-label={title || `Modelos para ${segment.label}`} className="w-full">
@@ -54,12 +51,12 @@ export default function TemplateGallery({ segment, selectedAddonCodes = [], sele
         {source === 'fallback' && !loading && <span className="text-sm font-semibold text-slate-500">Modelos do catálogo local</span>}
       </div>
       <p className="mt-1 text-base leading-6 text-slate-600">
-        Cada prévia abaixo é o site de verdade renderizado — cores, capa e serviços mudam de modelo para modelo. Toque em “Ver prévia” para abrir em tela cheia.
+        Cada prévia abaixo é o site de verdade renderizado — cores, capa e serviços mudam de modelo para modelo. Use as setas para ver um modelo de cada vez e toque no botão para abrir a prévia viva e testar grátis por 7 dias.
       </p>
 
       {loading ? (
-        <div className="mt-5 grid gap-5 sm:grid-cols-2 xl:grid-cols-4" aria-label="Carregando modelos">
-          {Array.from({ length: 4 }).map((_, index) => (
+        <div className="mx-auto mt-5 max-w-[760px]" aria-label="Carregando modelos">
+          {Array.from({ length: 1 }).map((_, index) => (
             <div key={index} className="animate-pulse overflow-hidden rounded-3xl border border-violet-100 bg-white" aria-hidden="true">
               <div className="h-56 bg-violet-100" />
               <div className="space-y-3 p-5">
@@ -75,7 +72,8 @@ export default function TemplateGallery({ segment, selectedAddonCodes = [], sele
           Nenhum modelo disponível para este segmento por enquanto.
         </p>
       ) : (
-        <div className="mt-5 grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="mt-5">
+          <CardCarousel label={title || `Modelos para ${segment.label}`}>
           {templates.map((template) => {
             const selected = selectedTemplateSlug === template.slug;
             return (
@@ -84,15 +82,14 @@ export default function TemplateGallery({ segment, selectedAddonCodes = [], sele
                 className={`flex h-full flex-col overflow-hidden rounded-3xl border-2 bg-white shadow-[0_10px_30px_rgba(43,16,85,0.08)] ${selected ? 'border-[#7b2ff7] ring-2 ring-violet-200' : 'border-violet-100'}`}
               >
                 {/* Prévia real em miniatura: renderiza o site em escala reduzida */}
-                <div className="relative h-56 overflow-hidden bg-slate-100" aria-hidden="true">
+                <div className="relative h-72 overflow-hidden bg-slate-100 sm:h-80" aria-hidden="true">
                   <div className="pointer-events-none absolute left-0 top-0 w-[200%] origin-top-left scale-50">
                     <SiteRenderer template={template} segment={segment} compact showExampleBadge={false} />
                   </div>
-                  <span className="absolute bottom-3 right-3 rounded-full bg-[#2A1454]/85 px-3 py-1 text-xs font-bold text-white">Prévia real</span>
                 </div>
 
                 <div className="flex flex-1 flex-col p-5">
-                  <h4 className="text-xl font-black leading-snug text-[#1D0B3D]">{template.name}</h4>
+                  <h4 className="text-2xl font-black leading-snug text-[#1D0B3D]">{template.name}</h4>
                   <p className="mt-1 text-base leading-6 text-slate-600">{template.description}</p>
 
                   <p className="mt-3 flex items-center gap-2" aria-label="Cores do modelo">
@@ -119,24 +116,21 @@ export default function TemplateGallery({ segment, selectedAddonCodes = [], sele
                         {selected ? 'Modelo escolhido' : 'Usar este modelo'}
                       </button>
                     )}
+                    {/* Botão único (Antonio 22/12): abre a prévia viva do modelo,
+                        onde o teste grátis de 7 dias fica a um toque. */}
                     <Link
-                      to={`/loja/modelos/${template.slug}`}
-                      className="inline-flex min-h-12 items-center justify-center gap-2 rounded-full border-2 border-[#7b2ff7] px-5 text-base font-black text-[#7b2ff7] transition hover:bg-violet-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7b2ff7]"
+                      to={previewHref(template)}
+                      onClick={() => saveChosenTemplate(template, selectedAddonCodes)}
+                      className="inline-flex min-h-13 items-center justify-center gap-2 rounded-full bg-emerald-600 px-5 text-lg font-black text-white shadow-md shadow-emerald-600/25 transition hover:bg-emerald-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
                     >
-                      <Eye className="h-5 w-5" aria-hidden="true" /> Ver prévia
+                      <Eye className="h-6 w-6" aria-hidden="true" /> Ver prévia e testar grátis 7 dias
                     </Link>
-                    <button
-                      type="button"
-                      onClick={() => handleTest(template)}
-                      className="inline-flex min-h-12 items-center justify-center gap-2 rounded-full bg-emerald-600 px-5 text-base font-black text-white shadow-md shadow-emerald-600/25 transition hover:bg-emerald-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
-                    >
-                      <Zap className="h-5 w-5" aria-hidden="true" /> Testar este modelo
-                    </button>
                   </div>
                 </div>
               </article>
             );
           })}
+          </CardCarousel>
         </div>
       )}
     </section>

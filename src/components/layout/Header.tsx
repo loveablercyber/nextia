@@ -20,6 +20,7 @@ export default function Header() {
   const { user } = useAuth();
   const transparent = location.pathname === '/' && !scrolled;
 
+  useEffect(() => { setOpenGroup(null); setMobileOpen(false); }, [location.pathname]);
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 16);
     window.addEventListener('scroll', onScroll, { passive: true });
@@ -32,8 +33,9 @@ export default function Header() {
         <Link to="/" className="flex min-h-11 shrink-0 items-center gap-2" aria-label="Nextia - início"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#1677FF]"><Zap className="h-5 w-5 text-white" /></span><span className="text-2xl font-black">Nextia</span></Link>
         <nav className="hidden items-center gap-1 xl:flex" aria-label="Navegação principal">
           {groups.map((group) => <div key={group.label} className="group relative">
-            <button className="flex min-h-11 items-center gap-1 whitespace-nowrap px-2 text-base font-semibold">{group.label}<ChevronDown className="h-4 w-4" /></button>
-            <div className="invisible absolute left-0 top-full w-64 translate-y-1 border border-slate-200 bg-white p-2 text-[#07162B] opacity-0 shadow-xl transition-all group-hover:visible group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
+            {/* Clique abre/fecha (antes só hover: no desktop o botão não respondia) */}
+            <button type="button" onClick={() => setOpenGroup(openGroup === group.label ? null : group.label)} aria-expanded={openGroup === group.label} aria-haspopup="true" className="flex min-h-11 items-center gap-1 whitespace-nowrap px-2 text-base font-semibold">{group.label}<ChevronDown className={clsx('h-4 w-4 transition-transform', openGroup === group.label && 'rotate-180')} /></button>
+            <div className={clsx('absolute left-0 top-full z-50 w-64 border border-slate-200 bg-white p-2 text-[#07162B] shadow-xl transition-all', openGroup === group.label ? 'visible translate-y-0 opacity-100' : 'invisible translate-y-1 opacity-0 group-hover:visible group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100')}>
               {group.links.map(([label, to]) => <Link key={to} to={to} onClick={() => { setMobileOpen(false); setOpenGroup(null); }} className="block min-h-11 px-3 py-2.5 text-base font-semibold hover:bg-[#EAF3FF] hover:text-[#1677FF]">{label}</Link>)}
             </div>
           </div>)}

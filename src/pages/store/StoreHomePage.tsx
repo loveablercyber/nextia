@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { storePhoto } from '../../data/storePhotos';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
   Calculator,
@@ -27,6 +27,7 @@ import Seo from '../../components/seo/Seo';
 import StoreShell from '../../components/store/StoreShell';
 import StoreCard from '../../components/store/StoreCard';
 import TemplateGallery from '../../components/store/TemplateGallery';
+import CardCarousel, { ScrollRow } from '../../components/store/CardCarousel';
 import PlanComparison from '../../components/store/PlanComparison';
 import {
   FALLBACK_PREMIUM_MODELS,
@@ -102,7 +103,19 @@ export default function StoreHomePage() {
     return () => controller.abort();
   }, []);
 
-  const [category, setCategory] = useState<string>('Tudo');
+  const [searchParams] = useSearchParams();
+  const { hash } = useLocation();
+  const [category, setCategory] = useState<string>(() => searchParams.get('categoria') || 'Tudo');
+  // Menu "Modelos Premium"/"Sites" chega com ?categoria=...#modelos-premium
+  useEffect(() => {
+    const fromQuery = searchParams.get('categoria');
+    if (fromQuery) setCategory(fromQuery);
+  }, [searchParams]);
+  useEffect(() => {
+    if (!hash) return;
+    const target = document.querySelector(hash);
+    if (target) window.setTimeout(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }), 350);
+  }, [hash]);
   const [searchTerm, setSearchTerm] = useState('');
   const [sortMode, setSortMode] = useState<'relevancia' | 'preco-asc' | 'preco-desc' | 'nome' | 'avaliacao'>('relevancia');
   const [segmentSlug, setSegmentSlug] = useState<string>(() => readStoredSegmentSlug());
@@ -122,7 +135,11 @@ export default function StoreHomePage() {
   }, [products, ownServices]);
 
   const items = useMemo(() => {
-    const merged = [...digitalServices, ...products, ...ownServices];
+    // Planos (Start/Pro/Business) não são itens da vitrine/menu (Antonio
+    // 22/12): aparecem só dentro do serviço/contratação. O detalhe direto
+    // /loja/site-* continua existindo para links já compartilhados.
+    const PLAN_ITEM_SLUGS = ['site-start', 'site-pro', 'site-business'];
+    const merged = [...digitalServices, ...products, ...ownServices].filter((item) => !PLAN_ITEM_SLUGS.includes(item.slug));
     merged.sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99));
     // Flagship sempre em destaque no topo da grade.
     const flagshipIndex = merged.findIndex((item) => item.slug === 'salao-agendamento');
@@ -190,11 +207,8 @@ export default function StoreHomePage() {
             <p className="text-lg font-semibold text-white/90">Sua loja de serviços prontos para o seu negócio</p>
 
             {/* Seletor de segmento rolável */}
-            <div
-              className="mt-4 flex w-full gap-2 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              role="tablist"
-              aria-label="Escolher segmento do seu negócio"
-            >
+            <div className="mt-4 w-full">
+              <ScrollRow label="Escolher segmento do seu negócio" dark>
               {segments.map((entry) => {
                 const Icon = SEGMENT_ICONS[entry.iconName] || Sparkles;
                 const selected = entry.slug === segment.slug;
@@ -214,6 +228,7 @@ export default function StoreHomePage() {
                   </button>
                 );
               })}
+              </ScrollRow>
             </div>
 
             <h1 className="mt-4 text-4xl font-black leading-tight sm:text-5xl lg:text-6xl">{segment.heroTitle}</h1>
@@ -324,7 +339,8 @@ export default function StoreHomePage() {
           </label>
         </div>
 
-        <div className="mt-5 flex w-full gap-2 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" role="tablist" aria-label="Filtrar por categoria">
+        <div className="mt-5 w-full">
+          <ScrollRow label="Filtrar por categoria">
           {visibleCategories.map((entry) => (
             <button
               key={entry}
@@ -339,6 +355,7 @@ export default function StoreHomePage() {
               {entry}
             </button>
           ))}
+          </ScrollRow>
         </div>
 
         {error && (
@@ -348,8 +365,8 @@ export default function StoreHomePage() {
         )}
 
         {loading ? (
-          <div className="mt-6 grid w-full grid-cols-2 gap-4 md:grid-cols-3 md:gap-6 xl:grid-cols-4" aria-label="Carregando serviços">
-            {Array.from({ length: 8 }).map((_, index) => (
+          <div className="mx-auto mt-6 max-w-[760px]" aria-label="Carregando serviços">
+            {Array.from({ length: 1 }).map((_, index) => (
               <CardSkeleton key={index} />
             ))}
           </div>
@@ -360,16 +377,18 @@ export default function StoreHomePage() {
               : 'Nenhum item nesta categoria por enquanto. Volte em breve ou veja tudo na loja.'}
           </p>
         ) : (
-          <div className="mt-6 grid w-full grid-cols-2 gap-4 md:grid-cols-3 md:gap-6 xl:grid-cols-4">
-            {items.map((item) => (
-              <StoreCard
-                key={item.slug}
-                item={item}
-                plans={plans}
-                displayName={item.slug === 'salao-agendamento' ? `Site para ${segment.label}` : undefined}
-                displayPrice={item.slug === 'salao-agendamento' ? flagshipPrice : undefined}
-              />
-            ))}
+          <div className="mt-6">
+            <CardCarousel label="Serviços e produtos da loja">
+              {items.map((item) => (
+                <StoreCard
+                  key={item.slug}
+                  item={item}
+                  plans={plans}
+                  displayName={item.slug === 'salao-agendamento' ? `Site para ${segment.label}` : undefined}
+                  displayPrice={item.slug === 'salao-agendamento' ? flagshipPrice : undefined}
+                />
+              ))}
+            </CardCarousel>
           </div>
         )}
       </section>
@@ -386,7 +405,7 @@ export default function StoreHomePage() {
       </section>
       {/* Modelos Premium — venda na Nextia (licença por projeto) */}
       {premiumModels.length > 0 && (
-        <section className="w-full px-4 py-10 sm:px-6 lg:px-10 lg:py-14" aria-label="Modelos Premium">
+        <section id="modelos-premium" className="w-full scroll-mt-4 px-4 py-10 sm:px-6 lg:px-10 lg:py-14" aria-label="Modelos Premium">
           <div className="flex w-full flex-wrap items-end justify-between gap-3">
             <div>
               <h2 className="text-3xl font-black text-[#1D0B3D]">Modelos Premium</h2>
@@ -396,7 +415,8 @@ export default function StoreHomePage() {
               </p>
             </div>
           </div>
-          <div className="mt-6 grid w-full gap-4 [grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]">
+          <div className="mt-6">
+            <CardCarousel label="Modelos Premium">
             {premiumModels.map((item) => (
               <article key={item.slug} className="flex flex-col overflow-hidden rounded-3xl border border-violet-100 bg-white shadow-sm">
                 <Link to={`/loja/${item.slug}`} className="block">
@@ -404,7 +424,7 @@ export default function StoreHomePage() {
                 </Link>
                 <div className="flex flex-1 flex-col p-5">
                   <span className="inline-flex w-fit rounded-full bg-amber-100 px-3 py-1 text-sm font-black text-amber-800">Premium · site pronto</span>
-                  <h3 className="mt-3 text-xl font-black leading-snug text-[#1D0B3D]">{item.name}</h3>
+                  <h3 className="mt-3 text-2xl font-black leading-snug text-[#1D0B3D]">{item.name}</h3>
                   <p className="mt-2 flex-1 text-base leading-6 text-slate-600">{item.shortDescription}</p>
                   <p className="mt-4 text-3xl font-black text-[#7b2ff7]">{formatBRL(item.premiumPrices?.licenseSaleCents || item.priceCents || 0)}</p>
                   <p className="text-sm font-semibold text-slate-500">
@@ -419,6 +439,7 @@ export default function StoreHomePage() {
                 </div>
               </article>
             ))}
+            </CardCarousel>
           </div>
         </section>
       )}

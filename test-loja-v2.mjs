@@ -2855,4 +2855,79 @@ check('0061 registrada no boot (ensureStoreSchema)', () => {
 });
 
 
+
+// ===== Interface desktop/menu/cards/planos + Nia (Antonio 22/12) =====
+check('menu: Modelos Premium ao lado de Sites, segmentos no dropdown/lista', () => {
+  const shell = readSrc('src/components/store/StoreShell.tsx');
+  assert.ok(shell.includes('>Sites<') || shell.includes('Sites\n'));
+  assert.ok(shell.includes('Modelos Premium'));
+  assert.ok(shell.indexOf('Sites') < shell.indexOf('Modelos Premium'));
+  assert.ok(shell.includes('/loja/segmentos/${segment.slug}'));
+  assert.ok(shell.includes('aria-expanded={sitesOpen}'), 'dropdown abre no clique');
+  assert.ok(shell.includes('Menu da loja'), 'lista acessível no mobile');
+  assert.ok(shell.includes('Abrir menu'), 'hambúrguer mobile');
+});
+check('menu/vitrine: sem Start/Pro/Business como item de menu', () => {
+  const shell = readSrc('src/components/store/StoreShell.tsx');
+  assert.ok(!/Start|Business/.test(shell.replace(/Planos \(Start\/Pro\/Business\)[^\n]*/, '')));
+  const home = readSrc('src/pages/store/StoreHomePage.tsx');
+  assert.ok(home.includes("PLAN_ITEM_SLUGS = ['site-start', 'site-pro', 'site-business']"));
+  const catalog = readSrc('src/data/storeCatalog.ts');
+  const cats = catalog.slice(catalog.indexOf('STORE_CATEGORIES'), catalog.indexOf('] as const', catalog.indexOf('STORE_CATEGORIES')));
+  assert.ok(cats.indexOf("'Sites'") < cats.indexOf("'Modelos Premium'"));
+  assert.ok(cats.indexOf("'Modelos Premium'") < cats.indexOf("'Redes Sociais'"), 'Modelos Premium ao lado de Sites');
+});
+check('modelo: botão único que abre a prévia viva com teste de 7 dias', () => {
+  const gallery = readSrc('src/components/store/TemplateGallery.tsx');
+  assert.ok(gallery.includes('Ver prévia e testar grátis 7 dias'));
+  assert.ok(!gallery.includes('Testar este modelo'));
+  assert.ok(!gallery.includes('> Ver prévia<'));
+  assert.ok(gallery.includes('/loja/modelos/${template.slug}'));
+  const lv = readSrc('src/pages/loja-virtual/LojaVirtualHomePage.tsx');
+  assert.equal((lv.match(/Criar minha loja com este modelo/g) || []).length, 1, 'loja virtual sem botão duplicado');
+});
+check('planos: inclusos na demonstração e no checkout, com comparativo', () => {
+  const comparison = readSrc('src/components/store/PlanComparison.tsx');
+  assert.ok(comparison.includes('export function PlanIncludedList'));
+  assert.ok(comparison.includes('O que está incluso no'));
+  assert.ok(comparison.includes('hideCtas'));
+  const demo = readSrc('src/pages/store/StoreDemoPage.tsx');
+  assert.ok(demo.includes('<PlanIncludedList'));
+  assert.ok(demo.includes('Comparar todos os planos'));
+  const checkout = readSrc('src/pages/CheckoutPage.tsx');
+  assert.ok(checkout.includes('<PlanIncludedList'));
+  assert.ok(checkout.includes('Comparar todos os planos'));
+  assert.ok(!checkout.includes('benefits.slice(0, 4)'), 'benefícios completos, sem corte');
+});
+check('carrossel: 1 item por visualização com setas anterior/próximo', () => {
+  const carousel = readSrc('src/components/store/CardCarousel.tsx');
+  assert.ok(carousel.includes('min-w-full'), 'um item ocupa a visualização inteira');
+  assert.ok(carousel.includes(': anterior') && carousel.includes(': próximo'));
+  assert.ok(carousel.includes('snap-mandatory'));
+  assert.ok(carousel.includes('export function ScrollRow'), 'fileiras de chips com setas no desktop');
+  for (const file of ['src/pages/store/StoreHomePage.tsx', 'src/components/store/TemplateGallery.tsx', 'src/pages/store/StoreDemoPage.tsx', 'src/pages/loja-virtual/LojaVirtualHomePage.tsx']) {
+    assert.ok(readSrc(file).includes('CardCarousel'), `${file} usa o carrossel`);
+  }
+  const home = readSrc('src/pages/store/StoreHomePage.tsx');
+  assert.ok(!home.includes('grid-cols-2 gap-4 md:grid-cols-3'), 'vitrine sem grade espremida');
+});
+check('desktop: header antigo abre dropdown no clique', () => {
+  const header = readSrc('src/components/layout/Header.tsx');
+  assert.ok(header.includes('onClick={() => setOpenGroup(openGroup === group.label ? null : group.label)}'));
+});
+check('nia: fora de prévia/demo/site de cliente, dentro da loja', () => {
+  const visibility = readSrc('src/lib/niaVisibility.ts');
+  for (const route of ["'/loja/testar'", "'/loja/modelos/'", "'/demonstracao/'", "'/demo/'", "'/modelos/'", "'/bio/'", "'/loja-virtual/'"]) {
+    assert.ok(visibility.includes(route), `rota de cliente sem Nia: ${route}`);
+  }
+  assert.ok(visibility.includes('NEXTIA_HOSTS'), 'subdomínio de cliente sem Nia');
+  const app = readSrc('src/App.tsx');
+  assert.ok(app.includes('isClientSiteRoute(pathname, window.location.hostname)'), 'montagem da Nia por rota');
+  const popup = readSrc('src/components/marketing/MarketingPopup.tsx');
+  assert.ok(popup.includes('isClientSiteRoute'), 'popup também fora do site do cliente');
+  // A loja continua montando a Nia (sem exclusão de /loja ou /).
+  assert.ok(!visibility.includes("pathname === '/loja'"));
+});
+
+
 console.log(`\n${passed} testes passaram.`);

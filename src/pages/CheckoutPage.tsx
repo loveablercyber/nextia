@@ -3,6 +3,7 @@ import { AlertCircle, ArrowLeft, Check, CreditCard, Globe, Loader2, Lock, Sparkl
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import Seo from '../components/seo/Seo';
 import AddonSelector from '../components/store/AddonSelector';
+import PlanComparison, { PlanIncludedList } from '../components/store/PlanComparison';
 import { useServiceCatalog } from '../hooks/useServiceCatalog';
 import { useCommercialPlans } from '../hooks/useCommercialPlans';
 import { readChosenTemplate } from '../hooks/useStoreProducts';
@@ -55,6 +56,7 @@ export default function CheckoutPage() {
   const navigate = useNavigate();
   const { user } = useAuth();
 
+  const [comparePlans, setComparePlans] = useState(false);
   const services = useServiceCatalog();
   const plans = useCommercialPlans();
 
@@ -124,6 +126,7 @@ export default function CheckoutPage() {
 
   const service = useMemo(() => services.find((item: { slug: string }) => item.slug === params.get('service')), [params, services]);
   const plan = useMemo(() => plans.find((item) => item.id === params.get('plan') && item.price > 0), [params, plans]);
+  const checkoutPlanId = params.get('plan') || draft?.plan_id || '';
 
   const selection = useMemo(() => {
     if (linkedQuote) {
@@ -453,6 +456,26 @@ export default function CheckoutPage() {
             <h1 className="mt-2 text-3xl font-black">{selection!.name}</h1>
             <p className="mt-4 text-lg leading-8 text-slate-600">{selection!.summary}</p>
 
+            {/* O que está incluso no plano contratado + comparativo (Antonio 22/12) */}
+            {checkoutPlanId && (
+              <div className="mt-6">
+                <PlanIncludedList planId={checkoutPlanId} />
+                <button
+                  type="button"
+                  onClick={() => setComparePlans((open) => !open)}
+                  aria-expanded={comparePlans}
+                  className="mt-4 inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-[#7b2ff7] px-6 text-base font-black text-[#7b2ff7] transition hover:bg-violet-50"
+                >
+                  {comparePlans ? 'Esconder comparação de planos' : 'Comparar todos os planos'}
+                </button>
+                {comparePlans && (
+                  <div className="mt-4">
+                    <PlanComparison hideCtas title="Diferença entre os planos" />
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* User Login/Registration Banner if unauthenticated */}
             {!user && (
               <div className="mt-6 rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900 flex items-start gap-3">
@@ -686,7 +709,7 @@ export default function CheckoutPage() {
             </div>
 
             <ul className="mt-6 space-y-3">
-              {selection!.benefits.slice(0, 4).map((item: string) => (
+              {selection!.benefits.map((item: string) => (
                 <li key={item} className="flex gap-2 text-base">
                   <Check className="mt-0.5 h-5 w-5 shrink-0 text-[#35B7FF]" />
                   {item}

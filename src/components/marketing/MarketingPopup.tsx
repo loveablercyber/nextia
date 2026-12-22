@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLocation } from 'react-router-dom';
+import { isClientSiteRoute } from '../../lib/niaVisibility';
 
 type Popup = {
   id: string;
@@ -37,7 +38,7 @@ export default function MarketingPopup() {
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
-    if (EXCLUDED.test(pathname)) {
+    if (EXCLUDED.test(pathname) || isClientSiteRoute(pathname, window.location.hostname)) {
       setPopup(null);
       setVisible(false);
       return;

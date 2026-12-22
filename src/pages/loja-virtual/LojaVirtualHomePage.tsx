@@ -1,3 +1,4 @@
+import CardCarousel from '../../components/store/CardCarousel';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
@@ -271,7 +272,8 @@ export default function LojaVirtualHomePage() {
             Nenhum modelo disponível para este tipo por enquanto. Escolha outro tipo acima.
           </p>
         ) : (
-          <div className="mt-6 grid w-full gap-6 lg:grid-cols-3">
+          <div className="mt-6">
+            <CardCarousel label="Modelos de loja">
             {templates.map((template) => (
               <article key={template.slug} className={`${cardCls} flex flex-col p-4 sm:p-5 ${creatingTemplate?.slug === template.slug ? 'ring-4 ring-[#7b2ff7]/40' : ''}`}>
                 <StoreTemplatePreview template={template} typeLabel={selectedTypeLabel} compact />
@@ -292,6 +294,7 @@ export default function LojaVirtualHomePage() {
                 </button>
               </article>
             ))}
+            </CardCarousel>
           </div>
         )}
 

@@ -3,6 +3,7 @@ import { ArrowLeft, Gift, ShieldCheck, Zap } from 'lucide-react';
 import Seo from '../../components/seo/Seo';
 import StoreShell from '../../components/store/StoreShell';
 import TemplateGallery from '../../components/store/TemplateGallery';
+import { ScrollRow } from '../../components/store/CardCarousel';
 import { formatBRL } from '../../data/storeCatalog';
 import { usePlansDetail, useStoreSegments } from '../../hooks/useStoreProducts';
 
@@ -62,7 +63,8 @@ export default function StoreSegmentPage() {
           </p>
         </div>
 
-        <div className="mt-4 flex gap-2 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="Outros segmentos">
+        <div className="mt-4">
+          <ScrollRow label="Outros segmentos">
           {segments.map((entry) => (
             <Link
               key={entry.slug}
@@ -77,6 +79,7 @@ export default function StoreSegmentPage() {
               {entry.label}
             </Link>
           ))}
+          </ScrollRow>
         </div>
       </div>
 

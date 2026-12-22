@@ -14,6 +14,8 @@ interface PlanComparisonProps {
   /** Segmento atual (para a oferta de salões ir ao funil com o contexto certo). */
   segmentSlug?: string;
   title?: string;
+  /** Esconde Testar/Contratar (dentro da seleção de plano/checkout, onde o CTA já existe). */
+  hideCtas?: boolean;
 }
 
 function checkoutHref(planId: string, addonCodes: string[], template?: StoreTemplate | null): string {
@@ -23,7 +25,7 @@ function checkoutHref(planId: string, addonCodes: string[], template?: StoreTemp
   return `/checkout?${params.toString()}`;
 }
 
-export default function PlanComparison({ detail: detailProp, selectedAddonCodes = [], chosenTemplate, segmentSlug, title }: PlanComparisonProps) {
+export default function PlanComparison({ detail: detailProp, selectedAddonCodes = [], chosenTemplate, segmentSlug, title, hideCtas = false }: PlanComparisonProps) {
   const fetched = usePlansDetail();
   const detail = detailProp ?? fetched.detail;
   const source = detailProp ? 'api' : fetched.source;
@@ -141,14 +143,16 @@ export default function PlanComparison({ detail: detailProp, selectedAddonCodes 
                 ))}
               </tr>
             ))}
-            <tr className="border-t border-violet-100">
-              <td className="sticky left-0 bg-white p-3" />
-              {detail.columns.map((column) => (
-                <td key={column.id} className={`p-3 align-top ${columnHighlight(column.id)}`}>
-                  {columnCtas(column.id)}
-                </td>
-              ))}
-            </tr>
+            {!hideCtas && (
+              <tr className="border-t border-violet-100">
+                <td className="sticky left-0 bg-white p-3" />
+                {detail.columns.map((column) => (
+                  <td key={column.id} className={`p-3 align-top ${columnHighlight(column.id)}`}>
+                    {columnCtas(column.id)}
+                  </td>
+                ))}
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -198,7 +202,7 @@ export default function PlanComparison({ detail: detailProp, selectedAddonCodes 
                       );
                     })}
                   </ul>
-                  <div className="mt-4">{columnCtas(column.id)}</div>
+                  {!hideCtas && <div className="mt-4">{columnCtas(column.id)}</div>}
                 </div>
               )}
             </div>
@@ -207,5 +211,49 @@ export default function PlanComparison({ detail: detailProp, selectedAddonCodes 
       </div>
 
     </section>
+  );
+}
+
+
+/**
+ * O que está incluso em UM plano (selecionado na demonstração/checkout):
+ * lista completa e legível, com o que não está incluso marcado — a
+ * diferença entre planos fica clara sem sair da tela. Preços do catálogo.
+ */
+export function PlanIncludedList({ detail: detailProp, planId }: { detail?: PlansDetail; planId: string }) {
+  const fetched = usePlansDetail();
+  const detail = detailProp ?? fetched.detail;
+  const column = detail.columns.find((entry) => entry.id === planId) || detail.columns[0];
+  if (!column) return null;
+  const features = [...detail.features].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  return (
+    <div className="rounded-3xl border border-violet-100 bg-white p-5 sm:p-6" aria-label={`O que está incluso no plano ${column.name}`}>
+      <h3 className="text-xl font-black text-[#1D0B3D]">
+        O que está incluso no {column.name}
+        <span className="ml-2 text-lg font-black text-[#7b2ff7]">
+          {formatBRL(column.monthlyCents)}/mês
+          <span className="text-base font-semibold text-slate-500"> + {formatBRL(column.activationCents)} de ativação</span>
+        </span>
+      </h3>
+      <ul className="mt-4 grid gap-x-8 gap-y-2.5 sm:grid-cols-2">
+        {features.map((feature) => {
+          const value = feature.values[column.id];
+          return (
+            <li key={feature.key} className="flex items-start gap-2.5 text-base leading-6">
+              {value?.included ? (
+                <Check className="mt-0.5 h-6 w-6 shrink-0 text-emerald-600" aria-hidden="true" />
+              ) : (
+                <Minus className="mt-0.5 h-6 w-6 shrink-0 text-slate-300" aria-hidden="true" />
+              )}
+              <span className={value?.included ? 'font-semibold text-slate-800' : 'text-slate-400'}>
+                {feature.label}
+                {value?.note && <span className="font-black text-[#1D0B3D]"> — {value.note}</span>}
+                {!value?.included && <span className="sr-only"> (não incluído neste plano)</span>}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
