@@ -6964,7 +6964,7 @@ async function handleCatalogApi(req, res, url) {
                 COUNT(*) FILTER(WHERE status='entregue')::int AS delivered
          FROM public.addon_service_requests`,
       ).catch(() => ({ rows: [{ open: 0, overdue: 0, delivered: 0 }] }));
-      return json(res, 200, { requests: result.rows, summary: summary.rows[0] });
+      return json(res, 200, { requests: result.rows.map((row) => ({ ...row, addon_name: row.title })), summary: summary.rows[0] });
     }
 
     const adminServiceRequestMatch = url.pathname.match(/^\/api\/admin\/store\/service-requests\/([^/]+)$/);
@@ -6991,7 +6991,7 @@ async function handleCatalogApi(req, res, url) {
         const updated = await client.query(
           `UPDATE public.addon_service_requests SET status=$2, delivery_note=$3, delivery_url=$4,
              delivered_at=CASE WHEN $2='entregue' THEN NOW() ELSE delivered_at END,
-             assigned_to=COALESCE($5, assigned_to),
+             assigned_user_id=COALESCE($5, assigned_user_id),
              history=history || $6::jsonb, updated_at=NOW()
            WHERE id=$1 RETURNING *`,
           [existing.id, nextStatus, deliveryNote, deliveryUrl,
@@ -7014,7 +7014,7 @@ async function handleCatalogApi(req, res, url) {
           `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,$2,$3,'project')`,
           [existing.user_id,
             nextStatus === 'entregue' ? 'Serviço entregue' : 'Atualização do seu serviço',
-            `${existing.addon_name || existing.request_type}: ${{
+            `${existing.title || existing.request_type}: ${{
               solicitado: 'solicitação registrada', em_producao: 'em produção',
               aguardando_cliente: 'aguardando você', entregue: deliveryNote || 'entregue', cancelado: 'cancelado',
             }[nextStatus]}.`],
@@ -7030,7 +7030,7 @@ async function handleCatalogApi(req, res, url) {
         `SELECT * FROM public.addon_service_requests WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100`,
         [sessionProfile.id],
       ).catch(() => ({ rows: [] }));
-      return json(res, 200, { requests: result.rows });
+      return json(res, 200, { requests: result.rows.map((row) => ({ ...row, addon_name: row.title })) });
     }
 
     if (url.pathname === '/api/admin/store/metrics' && req.method === 'GET') {
@@ -7124,7 +7124,7 @@ async function handleCatalogApi(req, res, url) {
         const professionalId = String(url.searchParams.get('professionalId') || '');
         const service = settings.services.find((item) => item.id === serviceId) || settings.services[0] || null;
         const existing = (await client.query(
-          `SELECT starts_at,ends_at,professional_id FROM public.site_appointments
+          `SELECT starts_at,ends_at,professional_name FROM public.site_appointments
            WHERE site_id=$1 AND status IN ('pending','confirmed')
              AND starts_at >= $2::date AND starts_at < ($2::date + INTERVAL '1 day')`,
           [site.id, date],
@@ -7132,7 +7132,7 @@ async function handleCatalogApi(req, res, url) {
         return json(res, 200, {
           businessName: site.business_name, date,
           services: settings.services, professionals: settings.professionals,
-          slots: availableSlots(settings, date, existing, { service, professionalId: professionalId || null }),
+          slots: availableSlots(settings, date, existing, { service, professionalName: settings.professionals.find((item) => item.id === professionalId)?.name || '' }),
         });
       }
       if (publicBookingMatch[2] === 'appointments' && req.method === 'POST') {
@@ -7154,12 +7154,12 @@ async function handleCatalogApi(req, res, url) {
           || settings.professionals[0] || { id: 'equipe', name: 'Equipe' };
         const dateKey = startsAt.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
         const existing = (await client.query(
-          `SELECT starts_at,ends_at,professional_id FROM public.site_appointments
+          `SELECT starts_at,ends_at,professional_name FROM public.site_appointments
            WHERE site_id=$1 AND status IN ('pending','confirmed')
              AND starts_at >= $2::date AND starts_at < ($2::date + INTERVAL '1 day')`,
           [site.id, dateKey],
         ).catch(() => ({ rows: [] }))).rows;
-        const slots = availableSlots(settings, dateKey, existing, { service, professionalId: professional.id });
+        const slots = availableSlots(settings, dateKey, existing, { service, professionalName: professional.name });
         if (!slots.some((slot) => new Date(slot.startsAt).getTime() === startsAt.getTime())) {
           return json(res, 409, { error: 'Este horário não está mais disponível. Escolha outro.', code: 'SLOT_UNAVAILABLE' });
         }
@@ -7168,12 +7168,12 @@ async function handleCatalogApi(req, res, url) {
         try {
           const inserted = await client.query(
             `INSERT INTO public.site_appointments
-              (site_id,service_id,service_name,professional_id,professional_name,customer_name,
-               customer_phone,customer_email,starts_at,ends_at,status,notes,price_cents)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,$12) RETURNING *`,
-            [site.id, service.id, service.name, professional.id, professional.name, customerName,
+              (site_id,public_code,service_name,professional_name,customer_name,
+               customer_phone,customer_email,starts_at,ends_at,status,notes,source)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,'site') RETURNING *`,
+            [site.id, `AG-${randomUUID().slice(0, 8).toUpperCase()}`, service.name, professional.name, customerName,
               customerPhone || null, customerEmail || null, startsAt.toISOString(), endsAt.toISOString(),
-              notes || null, service.priceCents ?? null],
+              notes || ''],
           );
           const ownerId = await siteOwnerUserId(client, site.id);
           if (ownerId) {
@@ -7312,8 +7312,8 @@ async function handleCatalogApi(req, res, url) {
       const inserted = await client.query(
         `INSERT INTO public.site_blog_posts(site_id,slug,title,excerpt,body,cover_url,status,published_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,CASE WHEN $7='published' THEN NOW() ELSE NULL END) RETURNING *`,
-        [site.id, slug, title, String(body.excerpt || '').trim().slice(0, 400) || null, postBody,
-          String(body.coverUrl || '').trim().slice(0, 500) || null, publish ? 'published' : 'draft'],
+        [site.id, slug, title, String(body.excerpt || '').trim().slice(0, 400), postBody,
+          String(body.coverUrl || '').trim().slice(0, 500), publish ? 'published' : 'draft'],
       );
       return json(res, 201, { post: inserted.rows[0] });
     }
@@ -7370,8 +7370,8 @@ async function handleCatalogApi(req, res, url) {
       const publish = body.publish !== false;
       try {
         const inserted = await client.query(
-          `INSERT INTO public.site_custom_pages(site_id,slug,title,body,status,published_at)
-           VALUES ($1,$2,$3,$4,$5,CASE WHEN $5='published' THEN NOW() ELSE NULL END) RETURNING *`,
+          `INSERT INTO public.site_custom_pages(site_id,slug,title,body,status)
+           VALUES ($1,$2,$3,$4,$5) RETURNING *`,
           [site.id, slug, title, pageBody, publish ? 'published' : 'draft'],
         );
         return json(res, 201, { page: inserted.rows[0] });
@@ -7397,7 +7397,6 @@ async function handleCatalogApi(req, res, url) {
         `UPDATE public.site_custom_pages SET
            title=COALESCE(NULLIF($3,''),title), body=COALESCE(NULLIF($4,''),body),
            status=COALESCE($5,status),
-           published_at=CASE WHEN $5='published' THEN COALESCE(published_at,NOW()) ELSE published_at END,
            updated_at=NOW()
          WHERE id=$1 AND site_id=$2 RETURNING *`,
         [myPageMatch[1], site.id,

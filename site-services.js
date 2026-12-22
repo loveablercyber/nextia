@@ -364,7 +364,7 @@ export async function ensureClientSubdomain(client, { userId, site }) {
     `SELECT * FROM public.client_domains WHERE user_id=$1
      ORDER BY (site_id=$2) DESC, created_at DESC LIMIT 1`,
     [userId, site.id],
-  ).catch(() => ({ rows: [] }));
+  ).catch((err) => { console.error('[Subdomain] lookup falhou', err.message); return { rows: [] }; });
   if (existing.rows[0]) {
     if (!existing.rows[0].site_id) {
       await client.query('UPDATE public.client_domains SET site_id=$2,updated_at=NOW() WHERE id=$1',
@@ -382,7 +382,7 @@ export async function ensureClientSubdomain(client, { userId, site }) {
        VALUES ($1,$2,$3,'subdominio_ativo','automatico')
        ON CONFLICT(subdomain) DO NOTHING RETURNING *`,
       [userId, site.id, subdomain],
-    ).catch(() => ({ rows: [] }));
+    ).catch((err) => { console.error('[Subdomain] insert falhou', subdomain, err.message); return { rows: [] }; });
     if (inserted.rows[0]) return inserted.rows[0];
   }
   return null;

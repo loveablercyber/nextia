@@ -222,7 +222,7 @@ export async function handleSitePlatformApi(req, res, url, deps) {
           ? client.query(`SELECT id,slug,title,excerpt,body,cover_url,published_at FROM public.site_blog_posts
               WHERE site_id=$1 AND status='published' ORDER BY published_at DESC LIMIT 20`, [site.id]).catch(() => ({ rows: [] }))
           : Promise.resolve({ rows: [] }),
-        client.query(`SELECT id,slug,title,body,published_at FROM public.site_custom_pages
+        client.query(`SELECT id,slug,title,body FROM public.site_custom_pages
             WHERE site_id=$1 AND status='published' ORDER BY created_at LIMIT 20`, [site.id]).catch(() => ({ rows: [] })),
       ]);
       const subdomain = domain.rows[0]?.subdomain || null;
