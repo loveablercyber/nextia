@@ -2612,4 +2612,59 @@ check('checkout aceita o modelo da loja (site_templates) sem preço próprio', (
   assert.ok(serverSrc.includes('!template.storeTemplate'), 'preço continua sendo o do plano');
 });
 
+
+check('imagens: nenhum item compartilha foto; premium com prévia real própria embutida', () => {
+  const catalogSrc = fs.readFileSync(new URL('./src/data/storeCatalog.ts', import.meta.url), 'utf8');
+  const ownSrc = fs.readFileSync(new URL('./src/data/ownServices.ts', import.meta.url), 'utf8');
+  const virtualSrc = fs.readFileSync(new URL('./src/hooks/useVirtualStore.ts', import.meta.url), 'utf8');
+  const migration0059 = fs.readFileSync(new URL('./database/migrations/0059_imagens_proprias_itens.sql', import.meta.url), 'utf8');
+  const photosData = fs.readFileSync(new URL('./store-photos-data.js', import.meta.url), 'utf8');
+  const items = [];
+  // Digitais + premium (fallback local)
+  for (const match of catalogSrc.matchAll(/slug: '(salao-agendamento|bio-agendamento|site-start|site-pro|site-business|google-meu-negocio|logo-profissional)',(?:[^\n]*\n){0,8}?\s*photoUrl: '([^']+)'/g)) {
+    items.push([match[1], match[2]]);
+  }
+  for (const match of catalogSrc.matchAll(/\{ slug: '(premium-[a-z0-9-]+)', name: '[^']+', shortDescription: '[^']+', description: '[^']+', category: 'Modelos Premium', kind: 'produto', photoUrl: '([^']+)'/g)) {
+    items.push([match[1], match[2]]);
+  }
+  // Serviços próprios
+  for (const match of ownSrc.matchAll(/slug: '([a-z0-9-]+)', name: '[^']+', category: '[^']+',\s*\n\s*shortDescription: '[^']+',\s*\n\s*description: '[^']+',\s*\n\s*photoUrl: '([^']+)'/g)) {
+    items.push([match[1], match[2]]);
+  }
+  // Produtos de fornecedor + modelos por segmento (migração 0059) e donos naturais das fotos antigas
+  for (const match of migration0059.matchAll(/\('([a-z0-9-]+)', '(\/loja\/itens\/[a-z0-9-]+\.jpg)'\)/g)) {
+    items.push([match[1], match[2]]);
+  }
+  items.push(
+    ['cartoes-visita-100', '/loja/cartoes.jpg'],
+    ['panfletos-500', '/loja/panfletos.jpg'],
+    ['banner-lona', '/loja/banner.jpg'],
+    ['uniforme-salao', '/loja/uniforme.jpg'],
+    ['caneca-personalizada', '/loja/caneca.jpg'],
+    ['ecobag-personalizada', '/loja/ecobag.jpg'],
+  );
+  // Produtos demo da Loja Virtual
+  for (const match of virtualSrc.matchAll(/slug: '([a-z0-9-]+)',(?:[^\n]*\n){0,4}?\s*photoUrl: '(\/loja\/itens\/demo-[a-z0-9-]+\.jpg)'/g)) {
+    items.push([match[1], match[2]]);
+  }
+  const bySlug = new Map(items);
+  assert.ok(bySlug.size >= 130, `inventário de itens com foto: ${bySlug.size}`);
+  const byPhoto = new Map();
+  for (const [slug, photo] of bySlug) {
+    assert.ok(!byPhoto.has(photo), `foto repetida ${photo}: ${byPhoto.get(photo)} x ${slug}`);
+    byPhoto.set(photo, slug);
+    if (photo.startsWith('/loja/itens/')) {
+      assert.ok(photosData.includes(`'${photo}': 'data:image/jpeg;base64,`), `foto embutida no servidor: ${photo}`);
+    }
+  }
+  const premium = [...bySlug].filter(([slug]) => slug.startsWith('premium-'));
+  assert.equal(premium.length, 24, '24 modelos premium');
+  for (const [slug, photo] of premium) {
+    assert.equal(photo, `/loja/itens/${slug}.jpg`, `prévia real própria: ${slug}`);
+  }
+  assert.ok(serverSrc.includes("'0059_imagens_proprias_itens.sql'"), 'migração 0059 registrada');
+  const storePhotosSrc = fs.readFileSync(new URL('./src/data/storePhotos.ts', import.meta.url), 'utf8');
+  assert.ok(!storePhotosSrc.includes('base64'), 'fotos fora do bundle do frontend');
+});
+
 console.log(`\n${passed} testes passaram.`);

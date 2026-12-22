@@ -51,6 +51,7 @@ await run('local-support.sql', readFileSync(join(ROOT, 'database/local-support.s
 
 const files = readdirSync(join(ROOT, 'database/migrations')).filter((f) => f.endsWith('.sql')).sort();
 check('0057 está na cadeia', files.includes('0057_modelos_segmentos_addons_efeito.sql'));
+check('0058 está na cadeia', files.includes('0058_contrato_plano_salao.sql'));
 for (const f of files) await run(f, readFileSync(join(ROOT, 'database/migrations', f), 'utf8'));
 // Reaplicação: as migrações da loja (0036+) são reaplicadas pelo
 // ensureStoreSchema em runtime — precisam ser idempotentes.

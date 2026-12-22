@@ -8,15 +8,6 @@
 ALTER TABLE public.site_addons
   ADD COLUMN IF NOT EXISTS configuration JSONB NOT NULL DEFAULT '{}'::jsonb;
 
--- 3) O contrato precisa aceitar o plano 'salao' (0055 criou o plano em
---    commercial_plans, mas o CHECK antigo só listava start/pro/business —
---    a ativação do salão pelo checkout falhava com 23514).
-ALTER TABLE public.commercial_plan_contracts
-  DROP CONSTRAINT IF EXISTS commercial_plan_contracts_plan_id_check;
-ALTER TABLE public.commercial_plan_contracts
-  ADD CONSTRAINT commercial_plan_contracts_plan_id_check
-  CHECK (plan_id IN ('start', 'pro', 'business', 'salao'));
-
 UPDATE public.module_definitions
 SET eligible_segments = ARRAY['saloes','barbearia','clinica-estetica','unhas-design','clinicas-saude','pet-shops','academias','restaurantes','contabilidade','advocacia','clinicas','hoteis','saloes-de-beleza','prestadores-de-servicos'],
     updated_at = NOW()

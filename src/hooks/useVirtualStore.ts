@@ -621,8 +621,8 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
       description: 'Vestido midi em viscose leve, com caimento solto e estampa floral exclusiva. Ideal para o dia a dia e ocasiões especiais.',
       priceCents: 18990,
       stock: 14,
-      photoUrl: '/loja/uniforme.jpg',
-      photos: ['/loja/uniforme.jpg', '/loja/ecobag.jpg'],
+      photoUrl: '/loja/itens/demo-vestido-midi-floral.jpg',
+      photos: ['/loja/itens/demo-vestido-midi-floral.jpg'],
       variations: [
         {
           name: 'Tamanho',
@@ -650,8 +650,8 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
       description: 'Camiseta 100% algodão penteado, gola reforçada e modelagem que não deforma na lavagem.',
       priceCents: 5990,
       stock: 40,
-      photoUrl: '/loja/ecobag.jpg',
-      photos: ['/loja/ecobag.jpg'],
+      photoUrl: '/loja/itens/demo-camiseta-basica-premium.jpg',
+      photos: ['/loja/itens/demo-camiseta-basica-premium.jpg'],
       variations: [
         {
           name: 'Tamanho',
@@ -671,8 +671,8 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
       description: 'Jeans com elastano de alta recuperação, cintura média e lavagem escura que combina com tudo.',
       priceCents: 15990,
       stock: 4,
-      photoUrl: '/loja/premium.jpg',
-      photos: ['/loja/premium.jpg'],
+      photoUrl: '/loja/itens/demo-calca-jeans-skinny.jpg',
+      photos: ['/loja/itens/demo-calca-jeans-skinny.jpg'],
       variations: [
         {
           name: 'Numeração',
@@ -692,8 +692,8 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
       description: 'Bolsa transversal com alça regulável, bolso interno com zíper e acabamento premium.',
       priceCents: 22990,
       stock: 9,
-      photoUrl: '/loja/notebook.jpg',
-      photos: ['/loja/notebook.jpg', '/loja/caneca.jpg'],
+      photoUrl: '/loja/itens/demo-bolsa-transversal-couro.jpg',
+      photos: ['/loja/itens/demo-bolsa-transversal-couro.jpg'],
       variations: [
         {
           name: 'Cor',
@@ -712,8 +712,8 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
       description: 'Tricô macio e quentinho para os dias frios, com gola redonda e punho canelado.',
       priceCents: 11990,
       stock: 0,
-      photoUrl: '/loja/hero.jpg',
-      photos: ['/loja/hero.jpg'],
+      photoUrl: '/loja/itens/demo-blusa-trico-manga-longa.jpg',
+      photos: ['/loja/itens/demo-blusa-trico-manga-longa.jpg'],
       variations: [
         {
           name: 'Tamanho',
@@ -732,8 +732,8 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
       description: 'Argola banhada a ouro 18k, antialérgica, com fecho click seguro.',
       priceCents: 4990,
       stock: 25,
-      photoUrl: '/loja/caneca.jpg',
-      photos: ['/loja/caneca.jpg'],
+      photoUrl: '/loja/itens/demo-brinco-argola-dourado.jpg',
+      photos: ['/loja/itens/demo-brinco-argola-dourado.jpg'],
       variations: [],
     },
   ],
