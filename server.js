@@ -8417,14 +8417,16 @@ async function handleCatalogApi(req, res, url) {
       if (!domainRow) {
         const base = slugifySubdomain(sessionProfile.businessName || sessionProfile.name || check.domain.split('.')[0]);
         let subdomain = base;
-        for (let attempt = 0; attempt < 5 && !domainRow; attempt += 1) {
+        for (let attempt = 0; attempt < 8 && !domainRow; attempt += 1) {
           const inserted = await client.query(
             `INSERT INTO public.client_domains (user_id, subdomain, domain_status, ssl_status)
              VALUES ($1,$2,'subdominio_ativo','automatico') ON CONFLICT (subdomain) DO NOTHING RETURNING *`,
             [sessionProfile.id, subdomain],
           ).catch(() => ({ rows: [] }));
           domainRow = inserted.rows[0] || null;
-          subdomain = `${base}-${attempt + 2}`;
+          // Nome de negócio repetido não pode travar o pedido: depois das
+          // variações numeradas, sufixo único garante a reserva.
+          subdomain = attempt < 4 ? `${base}-${attempt + 2}` : `${base}-${Date.now().toString(36)}${attempt}`;
         }
         if (!domainRow) return json(res, 500, { error: 'Não foi possível reservar seu subdomínio agora.' });
       }
