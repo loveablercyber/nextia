@@ -259,6 +259,11 @@ check('config salva sem devolver segredo', saved.status === 200
 rows = await q("SELECT app_secret_enc, access_token_enc FROM public.social_channel_config WHERE channel='messenger'");
 check('segredo gravado criptografado no banco',
   !rows[0].app_secret_enc.includes('segredo-messenger') && api.decryptSecret(rows[0].access_token_enc) === 'token-pagina');
+const cleared = await callAdmin('PUT', '/api/admin/instagram/config/messenger', {
+  clearSecrets: true, appId: '', externalAccountId: '', username: '', testMode: true,
+});
+check('apagar segredos desconecta o canal', cleared.status === 200
+  && cleared.data.config.hasAccessToken === false && cleared.data.config.connected === false);
 const simulated = await callAdmin('POST', '/api/admin/instagram/simulate', {
   channel: 'messenger', kind: 'postback', username: 'cliente.teste', payload: 'NEXTIA_PLANOS', text: 'Ver planos',
 });

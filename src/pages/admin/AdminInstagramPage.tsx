@@ -1272,6 +1272,26 @@ export default function AdminInstagramPage() {
                   >
                     <Save className="h-6 w-6" /> Salvar configuração do {CHANNEL_LABEL[channel]}
                   </button>
+                  <button
+                    type="button"
+                    className="mt-3 inline-flex min-h-12 items-center gap-2 rounded-xl border-2 border-red-700 bg-white px-5 text-base font-extrabold text-red-800"
+                    disabled={busy === `clear-secrets-${channel}`}
+                    onClick={() =>
+                      void runAction(`clear-secrets-${channel}`, async () => {
+                        await api(`/config/${channel}`, {
+                          method: 'PUT',
+                          body: JSON.stringify({
+                            clearSecrets: true, appId: '', externalAccountId: '', username: '',
+                            testMode: true,
+                          }),
+                        });
+                        setForm({ appSecret: '', accessToken: '', verifyToken: '' });
+                        return `Segredos do ${CHANNEL_LABEL[channel]} apagados. Canal desconectado e em modo teste.`;
+                      })
+                    }
+                  >
+                    <Trash2 className="h-6 w-6" /> Apagar segredos salvos do {CHANNEL_LABEL[channel]}
+                  </button>
                 </div>
 
                 {/* Enviar teste */}
