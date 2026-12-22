@@ -8,6 +8,10 @@ import {
   LvApiError,
   createOrder,
   fetchMyAddresses,
+  fetchServerCart,
+  quoteCart,
+  syncServerCart,
+  type LvCartQuote,
   formatMoney,
   loginRedirectUrl,
   lvErrorMessage,
@@ -33,12 +37,14 @@ export default function CartCheckoutPage() {
   const { storeSlug = '' } = useParams();
   const navigate = useNavigate();
   const { user, loading: authLoading } = useAuth();
-  const { data, source, notFound, error, loading, reload } = useStorefront(storeSlug);
+  const { data, notFound, error, loading, reload } = useStorefront(storeSlug);
   const cart = useCart(storeSlug);
 
   const [couponInput, setCouponInput] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState('');
   const [couponNotice, setCouponNotice] = useState('');
+  const [quote, setQuote] = useState<LvCartQuote | null>(null);
+  const [quoting, setQuoting] = useState(false);
   const [mode, setMode] = useState<'entrega' | 'retirada'>('entrega');
   const [addresses, setAddresses] = useState<LvAddress[]>([]);
   const [selectedAddressId, setSelectedAddressId] = useState<string>('novo');
@@ -63,6 +69,30 @@ export default function CartCheckoutPage() {
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
+    if (cart.items.length === 0) {
+      fetchServerCart(storeSlug)
+        .then((items) => {
+          if (!cancelled && items && items.length > 0) cart.update(items);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, storeSlug]);
+
+  useEffect(() => {
+    if (!user) return;
+    const timer = window.setTimeout(() => {
+      syncServerCart(storeSlug, cart.items).catch(() => undefined);
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [user, storeSlug, cart.items]);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
     fetchMyAddresses()
       .then((list) => {
         if (cancelled) return;
@@ -76,6 +106,55 @@ export default function CartCheckoutPage() {
       cancelled = true;
     };
   }, [user]);
+
+  const runQuote = async (couponCode: string) => {
+    if (cart.items.length === 0) {
+      setQuote(null);
+      return null;
+    }
+    setQuoting(true);
+    try {
+      const result = await quoteCart({
+        storeSlug,
+        items: cart.items.map((item) => ({
+          productId: item.productId,
+          variationLabel: item.variationLabel,
+          variationSelections: item.variationSelections,
+          qty: item.qty,
+        })),
+        couponCode: couponCode || undefined,
+        deliveryMode: mode,
+      });
+      setQuote(result);
+      return result;
+    } catch (err) {
+      setQuote(null);
+      throw err;
+    } finally {
+      setQuoting(false);
+    }
+  };
+
+  const cartSignature = cart.items
+    .map((item) => `${item.productId}:${item.variationLabel || ''}:${item.qty}`)
+    .join('|');
+  useEffect(() => {
+    if (cart.items.length === 0) {
+      setQuote(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      runQuote(appliedCoupon).catch((err: unknown) => {
+        if (appliedCoupon) {
+          setAppliedCoupon('');
+          setCouponNotice(lvErrorMessage(err, 'O cupom não vale mais para este carrinho.'));
+          void runQuote('').catch(() => undefined);
+        }
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartSignature, mode]);
 
   if (loading) {
     return (
@@ -101,12 +180,15 @@ export default function CartCheckoutPage() {
   }
 
   const delivery = store.deliveryConfig;
-  const subtotal = cart.subtotalCents;
-  const freeAbove = delivery.freeAboveCents || 0;
-  const freeShipping = mode === 'entrega' && freeAbove > 0 && subtotal >= freeAbove;
-  const shippingCents = mode === 'retirada' ? 0 : freeShipping ? 0 : delivery.deliveryFeeCents;
-  const totalEstimate = subtotal + shippingCents;
-  const missingForFree = mode === 'entrega' && freeAbove > 0 && subtotal < freeAbove ? freeAbove - subtotal : 0;
+  const subtotal = quote?.subtotalCents ?? cart.subtotalCents;
+  const discountCents = quote?.discountCents ?? 0;
+  const freeAbove = quote?.freeAboveCents ?? delivery.freeAboveCents ?? 0;
+  const freeShipping = mode === 'entrega' && freeAbove > 0 && subtotal - discountCents >= freeAbove;
+  const shippingCents = quote?.deliveryFeeCents
+    ?? (mode === 'retirada' ? 0 : freeShipping ? 0 : delivery.deliveryFeeCents);
+  const totalEstimate = quote?.totalCents ?? subtotal - discountCents + shippingCents;
+  const missingForFree = mode === 'entrega' && freeAbove > 0 && subtotal - discountCents < freeAbove
+    ? freeAbove - (subtotal - discountCents) : 0;
 
   const selectedAddress: LvAddress | null =
     mode === 'retirada'
@@ -115,14 +197,26 @@ export default function CartCheckoutPage() {
         ? newAddress
         : addresses.find((entry) => entry.id === selectedAddressId) || null;
 
-  const applyCoupon = () => {
+  const applyCoupon = async () => {
     const code = couponInput.trim().toUpperCase();
     if (!code) {
       setCouponNotice('Digite o código do cupom para aplicar.');
       return;
     }
-    setAppliedCoupon(code);
-    setCouponNotice(`Cupom ${code} aplicado. O desconto é confirmado pelo servidor ao finalizar — se o cupom for inválido ou estiver expirado, avisamos antes de qualquer pagamento.`);
+    try {
+      const result = await runQuote(code);
+      if (result && result.discountCents > 0) {
+        setAppliedCoupon(code);
+        setCouponNotice(`Cupom ${code} aplicado: ${formatMoney(result.discountCents)} de desconto já no total abaixo.`);
+      } else {
+        setAppliedCoupon('');
+        setCouponNotice('Este cupom não gerou desconto neste carrinho.');
+      }
+    } catch (err) {
+      setAppliedCoupon('');
+      setCouponNotice(lvErrorMessage(err, 'Cupom inválido para esta loja.'));
+      void runQuote('').catch(() => undefined);
+    }
   };
 
   const validateAddress = (): string => {
@@ -158,7 +252,12 @@ export default function CartCheckoutPage() {
     try {
       const result = await createOrder({
         storeSlug,
-        items: cart.items.map((item) => ({ productId: item.productId, variationLabel: item.variationLabel, qty: item.qty })),
+        items: cart.items.map((item) => ({
+          productId: item.productId,
+          variationLabel: item.variationLabel,
+          variationSelections: item.variationSelections,
+          qty: item.qty,
+        })),
         couponCode: appliedCoupon || undefined,
         delivery: { mode, address: selectedAddress },
       });
@@ -219,7 +318,7 @@ export default function CartCheckoutPage() {
         <Link to={`/loja-virtual/${storeSlug}`} className="inline-flex min-h-11 items-center gap-2 text-base font-black hover:underline" style={{ color: palette.primary }}>
           <ArrowLeft className="h-5 w-5" aria-hidden="true" /> Continuar comprando em {store.name}
         </Link>
-        {source === 'fallback' && (
+        {store.isDemo && (
           <span className="ml-3 align-middle">
             <ExampleDataChip />
           </span>
@@ -229,9 +328,9 @@ export default function CartCheckoutPage() {
       <main className="w-full px-4 py-6 sm:px-6 lg:px-10">
         <h1 className="text-3xl font-black sm:text-4xl">Seu carrinho</h1>
 
-        {source === 'fallback' && (
+        {store.isDemo && (
           <p className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-base font-bold text-amber-900" role="status">
-            Você está na loja de exemplo (dados de exemplo). O fechamento do pedido só funciona com o servidor da loja no ar — nenhum pagamento é simulado aqui.
+            Você está na loja de exemplo da Nextia: dá para montar o carrinho e ver os valores, mas a compra fica desativada aqui. Crie a sua loja para vender de verdade.
           </p>
         )}
 
@@ -427,6 +526,7 @@ export default function CartCheckoutPage() {
                       setAppliedCoupon('');
                       setCouponInput('');
                       setCouponNotice('');
+                      void runQuote('').catch(() => undefined);
                     }}
                     className="mt-1 min-h-11 text-base font-black text-red-600 hover:underline"
                   >
@@ -442,7 +542,9 @@ export default function CartCheckoutPage() {
                 </div>
                 <div className="flex items-center justify-between">
                   <dt className="font-semibold opacity-70">Desconto{appliedCoupon ? ` (${appliedCoupon})` : ''}</dt>
-                  <dd className="font-black">{appliedCoupon ? 'confirmado no fechamento' : formatMoney(0)}</dd>
+                  <dd className="font-black text-emerald-700">
+                    {discountCents > 0 ? `- ${formatMoney(discountCents)}` : formatMoney(0)}
+                  </dd>
                 </div>
                 <div className="flex items-center justify-between">
                   <dt className="font-semibold opacity-70">{mode === 'retirada' ? 'Retirada' : 'Frete'}</dt>
@@ -467,7 +569,16 @@ export default function CartCheckoutPage() {
                 <ErrorBanner message={submitError} />
               </div>
 
-              {!user && !authLoading ? (
+              {store.isDemo ? (
+                <div className="mt-5 rounded-2xl bg-amber-50 px-4 py-4">
+                  <p className="text-base font-bold text-amber-900">
+                    Loja de exemplo: a compra fica desativada aqui. Quer uma loja assim para o seu negócio?
+                  </p>
+                  <Link to="/loja-virtual" className={`${btnPrimary} mt-3 w-full`}>
+                    Criar minha loja
+                  </Link>
+                </div>
+              ) : !user && !authLoading ? (
                 <div className="mt-5 rounded-2xl bg-violet-50 px-4 py-4">
                   <p className="text-base font-bold text-[#2A1454]">Entre na sua conta para finalizar a compra e acompanhar a entrega. Seu carrinho fica guardado.</p>
                   <Link to={loginRedirectUrl(`/loja-virtual/${storeSlug}/carrinho`)} className={`${btnPrimary} mt-3 w-full`}>
@@ -477,7 +588,7 @@ export default function CartCheckoutPage() {
               ) : (
                 <button type="button" onClick={() => void submit()} disabled={submitting} className="mt-5 inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-full px-6 text-lg font-black text-white shadow-lg transition hover:brightness-110 disabled:opacity-60" style={{ backgroundColor: palette.primary }}>
                   <Lock className="h-5 w-5" aria-hidden="true" />
-                  {submitting ? 'Finalizando…' : 'Finalizar e pagar'}
+                  {submitting ? 'Finalizando…' : quoting ? 'Conferindo valores…' : 'Finalizar e pagar'}
                 </button>
               )}
               <p className="mt-3 text-center text-sm font-semibold text-slate-500">Você será levado ao pagamento seguro (Pix ou cartão). Nenhum valor é cobrado nesta tela.</p>

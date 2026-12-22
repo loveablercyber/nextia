@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard, FolderOpen, MessageSquare, CreditCard,
   Upload, Settings, LogOut, Zap, Menu, ChevronRight,
-  Bell, ExternalLink, HelpCircle, ClipboardList, Users, HeartHandshake, Globe2, Sparkles
+  Bell, ExternalLink, HelpCircle, ClipboardList, Users, HeartHandshake, Globe2, Sparkles, Store, ShoppingBag
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useAuth } from '../../context/AuthContext';
@@ -21,6 +21,8 @@ const globalNavItems = [
   { to: '/painel/mensagens', icon: MessageSquare, label: 'Mensagens do site' },
   { to: '/painel/servicos', icon: FolderOpen, label: 'Serviços contratados' },
   { to: '/painel/pedidos', icon: ClipboardList, label: 'Meus pedidos' },
+  { to: '/painel/minha-loja', icon: Store, label: 'Minha loja' },
+  { to: '/loja-virtual/pedidos', icon: ShoppingBag, label: 'Minhas compras' },
   { to: '/painel/pagamentos', icon: CreditCard, label: 'Pagamentos' },
   { to: '/painel/assinaturas', icon: HeartHandshake, label: 'Assinaturas e pós-venda' },
   { to: '/painel/suporte', icon: HelpCircle, label: 'Suporte / Tickets' },

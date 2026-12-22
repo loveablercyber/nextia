@@ -35,7 +35,14 @@ import {
 import {
   FALLBACK_TEMPLATES,
   FALLBACK_TYPES,
+  adminReconcile,
+  adminRefundOrder,
   adminWithdrawalAction,
+  fetchAdminOrders,
+  fetchAdminStores,
+  orderStatusLabel,
+  paymentStatusLabel,
+  updateAdminStore,
   centsToInput,
   deleteAdminTemplate,
   deleteAdminType,
@@ -57,6 +64,8 @@ import {
   updateAdminSettings,
   withdrawalStatusLabel,
   type LvAdminReport,
+  type LvAdminStore,
+  type LvOrder,
   type LvBusinessType,
   type LvFeeRule,
   type LvPalette,
@@ -191,21 +200,19 @@ function SettingsTab() {
     if (ruleForm.minFee.trim() && minFeeCents === null) errors.push('A taxa mínima da regra deve ser em reais.');
     const days = ruleForm.releaseDays.trim() ? Number(ruleForm.releaseDays) : null;
     if (days !== null && (!Number.isInteger(days) || days < 0 || days > 180)) errors.push('O prazo da regra deve ser de 0 a 180 dias.');
-    const priority = Number(ruleForm.priority || 0);
-    if (!Number.isInteger(priority) || priority < 0) errors.push('A prioridade deve ser um número inteiro (maior = vale primeiro).');
     setRuleErrors(errors);
     if (errors.length > 0) return;
     setSavingRule(true);
     try {
       await saveFeeRule({
         id: ruleForm.id,
+        planId: ruleForm.plan || undefined,
         plan: ruleForm.plan || undefined,
         businessType: ruleForm.businessType || undefined,
         feePercent: percent || 0,
         minFeeCents: minFeeCents ?? undefined,
         releaseDays: days,
         active: ruleForm.active,
-        priority,
       });
       setRuleForm(null);
       setSuccess('Regra de taxa salva.');
@@ -276,7 +283,7 @@ function SettingsTab() {
             <Plus className="h-5 w-5" aria-hidden="true" /> Nova regra
           </button>
         </div>
-        <p className="mt-1 text-base font-semibold text-slate-600">Regras mais específicas (plano + tipo, maior prioridade) valem antes da taxa padrão.</p>
+        <p className="mt-1 text-base font-semibold text-slate-600">Padrão da Nextia: 8% + D+7 para todos. Regras mais específicas (plano + tipo) valem antes da taxa padrão; sem regra ativa, vale o padrão acima.</p>
 
         {ruleForm && (
           <div className="mt-4 rounded-2xl border-2 border-violet-100 p-4">
@@ -318,9 +325,6 @@ function SettingsTab() {
               <Field label="Prazo de liberação (dias)">
                 <input value={ruleForm.releaseDays} onChange={(event) => setRuleForm({ ...ruleForm, releaseDays: event.target.value })} inputMode="numeric" placeholder="Usa o padrão se vazio" className={inputCls} />
               </Field>
-              <Field label="Prioridade">
-                <input value={ruleForm.priority} onChange={(event) => setRuleForm({ ...ruleForm, priority: event.target.value })} inputMode="numeric" className={inputCls} />
-              </Field>
               <div className="flex items-center gap-3">
                 <Toggle checked={ruleForm.active} onChange={(next) => setRuleForm({ ...ruleForm, active: next })} label="Regra ativa" />
                 <span className="text-base font-black text-[#2A1454]">{ruleForm.active ? 'Regra ativa' : 'Regra pausada'}</span>
@@ -349,7 +353,6 @@ function SettingsTab() {
                   <th className="p-3">Taxa</th>
                   <th className="p-3">Piso</th>
                   <th className="p-3">Prazo</th>
-                  <th className="p-3">Prioridade</th>
                   <th className="p-3">Status</th>
                   <th className="p-3">Ações</th>
                 </tr>
@@ -357,12 +360,11 @@ function SettingsTab() {
               <tbody className="divide-y">
                 {rules.map((rule) => (
                   <tr key={rule.id}>
-                    <td className="p-3 font-bold">{planLabel(rule.plan || rule.planCode)}</td>
+                    <td className="p-3 font-bold">{planLabel(rule.planId || rule.plan || rule.planCode)}</td>
                     <td className="p-3">{typeLabel(rule.businessType)}</td>
                     <td className="p-3 font-black text-[#7b2ff7]">{String(rule.feePercent).replace('.', ',')}%</td>
                     <td className="p-3">{typeof rule.minFeeCents === 'number' ? formatMoney(rule.minFeeCents) : 'Padrão'}</td>
                     <td className="p-3">{typeof rule.releaseDays === 'number' ? `${rule.releaseDays} dias` : 'Padrão'}</td>
-                    <td className="p-3">{rule.priority ?? 0}</td>
                     <td className="p-3">
                       <span className={`rounded-full px-3 py-1 text-sm font-black ${rule.active === false ? 'bg-slate-200 text-slate-600' : 'bg-emerald-100 text-emerald-800'}`}>{rule.active === false ? 'Pausada' : 'Ativa'}</span>
                     </td>
@@ -395,7 +397,7 @@ function SettingsTab() {
                             onClick={() =>
                               setRuleForm({
                                 id: rule.id,
-                                plan: rule.plan || rule.planCode || '',
+                                plan: rule.planId || rule.plan || rule.planCode || '',
                                 businessType: rule.businessType || '',
                                 feePercent: String(rule.feePercent).replace('.', ','),
                                 minFee: typeof rule.minFeeCents === 'number' ? centsToInput(rule.minFeeCents) : '',
@@ -431,10 +433,10 @@ function SettingsTab() {
 
 const WITHDRAWAL_FILTERS = [
   { key: '', label: 'Todos' },
-  { key: 'pending', label: 'Em análise' },
-  { key: 'approved', label: 'Aprovados' },
-  { key: 'paid', label: 'Pagos' },
-  { key: 'refused', label: 'Recusados' },
+  { key: 'solicitado', label: 'Em análise' },
+  { key: 'aprovado', label: 'Aprovados' },
+  { key: 'pago', label: 'Pagos' },
+  { key: 'recusado', label: 'Recusados' },
 ];
 
 function WithdrawalsTab() {
@@ -618,7 +620,7 @@ function WithdrawalsTab() {
                             <Wallet className="h-5 w-5" aria-hidden="true" /> Marcar como pago
                           </button>
                         )}
-                        {isPending && (
+                        {(isPending || isApproved) && (
                           <button type="button" onClick={() => setConfirmAction({ id: withdrawal.id, action: 'refuse' })} className="inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-red-200 bg-white px-6 text-base font-black text-red-700 hover:bg-red-50">
                             <X className="h-5 w-5" aria-hidden="true" /> Recusar
                           </button>
@@ -647,6 +649,28 @@ function ReportsTab() {
   const [report, setReport] = useState<LvAdminReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileResult, setReconcileResult] = useState('');
+
+  const runReconcile = async () => {
+    setReconciling(true);
+    setError('');
+    setReconcileResult('');
+    try {
+      const result = await adminReconcile();
+      setReconcileResult(
+        `Reconciliação: ${result.checked} pedido(s) conferido(s), ${result.confirmed} confirmado(s)` +
+        `${typeof result.mirrored === 'number' ? `, ${result.mirrored} espelhado(s) na carteira` : ''}` +
+        `${typeof result.pending === 'number' ? `, ${result.pending} ainda pendente(s)` : ''}.` +
+        `${result.note ? ` ${result.note}` : ''}`,
+      );
+      await load();
+    } catch (err) {
+      setError(lvErrorMessage(err, 'Não foi possível reconciliar agora.'));
+    } finally {
+      setReconciling(false);
+    }
+  };
 
   useEffect(() => {
     fetchAdminTypes()
@@ -697,6 +721,13 @@ function ReportsTab() {
           </select>
         </div>
       </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" onClick={() => void runReconcile()} disabled={reconciling} className={btnPrimary}>
+          <RefreshCw className="h-5 w-5" aria-hidden="true" />
+          {reconciling ? 'Reconciliando…' : 'Reconciliar pagamentos (Mercado Pago)'}
+        </button>
+        {reconcileResult && <p className="text-base font-bold text-emerald-800" role="status">{reconcileResult}</p>}
+      </div>
       <ErrorBanner message={error} />
       {loading ? (
         <LoadingBlock label="Calculando GMV e taxas…" />
@@ -715,6 +746,34 @@ function ReportsTab() {
               </div>
             ))}
           </div>
+
+          {report.metrics && (
+            <section className="rounded-3xl border border-violet-100 bg-white p-5 sm:p-6" aria-label="Custódia e operação">
+              <h4 className="text-xl font-black text-[#1D0B3D]">Custódia e operação</h4>
+              <div className="mt-4 grid w-full gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                {[
+                  { label: 'Custódia total (passivo com lojistas)', value: formatMoney(report.metrics.custodyCents) },
+                  { label: 'A liberar (D+7)', value: formatMoney(report.metrics.custodyPendingCents) },
+                  { label: 'Disponível p/ saque', value: formatMoney(report.metrics.custodyAvailableCents) },
+                  { label: 'Saques pendentes', value: `${report.metrics.pendingWithdrawalsCount} · ${formatMoney(report.metrics.pendingWithdrawalsCents)}` },
+                  { label: 'Lojas (ativas/pausadas/exemplo)', value: `${report.metrics.storesActive}/${report.metrics.storesPaused}/${report.metrics.storesDemo}` },
+                  { label: 'Conversão carrinho → pedido', value: report.metrics.cartConversionPercent === null ? 'sem carrinhos no período' : `${String(report.metrics.cartConversionPercent).replace('.', ',')}% (${report.metrics.cartsConverted}/${report.metrics.cartsCount})` },
+                  { label: 'Estornos / chargebacks no período', value: `${report.metrics.refundsCount} / ${report.metrics.chargebacksCount}` },
+                  { label: 'Estornos manuais aguardando', value: String(report.metrics.refundManualPending) },
+                ].map((card) => (
+                  <div key={card.label} className="rounded-2xl bg-violet-50 p-4">
+                    <p className="text-base font-black text-slate-500">{card.label}</p>
+                    <p className="mt-1 text-2xl font-black text-[#1D0B3D]">{card.value}</p>
+                  </div>
+                ))}
+              </div>
+              {Object.keys(report.metrics.activeStoreAddons).length > 0 && (
+                <p className="mt-3 text-base font-bold text-slate-600">
+                  Add-ons de loja ativos: {Object.entries(report.metrics.activeStoreAddons).map(([code, total]) => `${code} (${total})`).join(' · ')}
+                </p>
+              )}
+            </section>
+          )}
 
           <section className="rounded-3xl border border-violet-100 bg-white p-5 sm:p-6" aria-label="GMV por loja">
             <h4 className="text-xl font-black text-[#1D0B3D]">Por loja</h4>
@@ -1280,6 +1339,295 @@ function CatalogTab() {
 }
 
 // ---------------------------------------------------------------------------
+// Lojistas (gate, freeze/hold, saldos)
+// ---------------------------------------------------------------------------
+
+function StoresTab() {
+  const [search, setSearch] = useState('');
+  const [stores, setStores] = useState<LvAdminStore[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [holdDraft, setHoldDraft] = useState<Record<string, string>>({});
+  const [reasonDraft, setReasonDraft] = useState<Record<string, string>>({});
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      setStores(await fetchAdminStores(search.trim() || undefined));
+    } catch (err) {
+      setError(lvErrorMessage(err, 'Não foi possível carregar os lojistas.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [search]);
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const act = async (store: LvAdminStore, payload: Parameters<typeof updateAdminStore>[1], done: string) => {
+    setBusyId(store.id);
+    setError('');
+    setSuccess('');
+    try {
+      await updateAdminStore(store.id, payload);
+      setSuccess(done);
+      await load();
+    } catch (err) {
+      setError(lvErrorMessage(err, 'Não foi possível atualizar a loja.'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="flex items-center gap-2 text-2xl font-black text-[#1D0B3D]">
+          <Store className="h-6 w-6 text-[#7b2ff7]" aria-hidden="true" /> Lojistas
+        </h3>
+        <div className="flex flex-wrap gap-2">
+          <input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Buscar loja, dono ou e-mail…"
+            className={`${inputCls} w-72`}
+            aria-label="Buscar lojista"
+          />
+          <button type="button" onClick={() => void load()} className={btnSecondary}>
+            <RefreshCw className="h-5 w-5" aria-hidden="true" /> Buscar
+          </button>
+        </div>
+      </div>
+      <ErrorBanner message={error} />
+      <SuccessBanner message={success} />
+      {loading ? (
+        <LoadingBlock label="Carregando lojistas…" />
+      ) : stores.length === 0 ? (
+        <EmptyState title="Nenhuma loja encontrada" text="Quando um cliente criar a loja virtual, ela aparece aqui com saldos e controles." />
+      ) : (
+        <div className="space-y-4">
+          {stores.map((store) => (
+            <article key={store.id} className="rounded-3xl border border-violet-100 bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-xl font-black text-[#1D0B3D]">
+                    {store.name}
+                    {store.isDemo && <span className="ml-2 rounded-full bg-amber-100 px-3 py-1 text-sm font-black text-amber-900">exemplo</span>}
+                    {store.suspended && <span className="ml-2 rounded-full bg-red-100 px-3 py-1 text-sm font-black text-red-800">suspensa (sem add-on/plano)</span>}
+                    {store.withdrawalsFrozen && <span className="ml-2 rounded-full bg-red-100 px-3 py-1 text-sm font-black text-red-800">saque congelado</span>}
+                  </h4>
+                  <p className="mt-1 text-base font-semibold text-slate-500">
+                    /loja-virtual/{store.slug} · {store.ownerName || '—'} · {store.ownerEmail || '—'} · situação: {store.status || 'active'}
+                    {store.entitlement ? ` · acesso: ${store.entitlement.entitled ? `ativo (${store.entitlement.via || 'add-on'})` : `inativo${store.entitlement.addonStatus ? ` (${store.entitlement.addonStatus})` : ''}`}` : ''}
+                  </p>
+                  <p className="mt-1 text-base font-bold text-slate-600">
+                    {store.productsCount ?? 0} produto(s) · {store.paidOrdersCount ?? 0} pedido(s) pago(s) · GMV {formatMoney(store.gmvCents || 0)}
+                    {store.balances ? ` · carteira: disponível ${formatMoney(store.balances.availableCents)}, a liberar ${formatMoney(store.balances.pendingCents)}` : ''}
+                    {typeof store.payoutHoldDays === 'number' ? ` · hold D+${store.payoutHoldDays}` : ''}
+                  </p>
+                  {store.frozenReason && <p className="mt-1 text-base font-bold text-red-700">Motivo do congelamento: {store.frozenReason}</p>}
+                </div>
+                <Link to={`/loja-virtual/${store.slug}`} className={btnSecondary}>Ver vitrine</Link>
+              </div>
+              <div className="mt-4 flex flex-wrap items-end gap-3">
+                <div className="min-w-56 flex-1">
+                  <Field label="Motivo (congelar saque)">
+                    <input
+                      value={reasonDraft[store.id] || ''}
+                      onChange={(event) => setReasonDraft({ ...reasonDraft, [store.id]: event.target.value })}
+                      placeholder="Ex.: chargeback em análise"
+                      className={inputCls}
+                    />
+                  </Field>
+                </div>
+                {store.withdrawalsFrozen ? (
+                  <button type="button" disabled={busyId === store.id} className={btnPrimary}
+                    onClick={() => void act(store, { withdrawalsFrozen: false }, `Saque de ${store.name} descongelado.`)}>
+                    Descongelar saque
+                  </button>
+                ) : (
+                  <button type="button" disabled={busyId === store.id} className={btnSecondary}
+                    onClick={() => void act(store, { withdrawalsFrozen: true, frozenReason: reasonDraft[store.id] || 'Congelado pelo Admin' }, `Saque de ${store.name} congelado.`)}>
+                    Congelar saque
+                  </button>
+                )}
+                <div className="w-36">
+                  <Field label="Hold (dias)">
+                    <input
+                      value={holdDraft[store.id] ?? (typeof store.payoutHoldDays === 'number' ? String(store.payoutHoldDays) : '')}
+                      onChange={(event) => setHoldDraft({ ...holdDraft, [store.id]: event.target.value })}
+                      inputMode="numeric"
+                      placeholder="Padrão"
+                      className={inputCls}
+                    />
+                  </Field>
+                </div>
+                <button type="button" disabled={busyId === store.id} className={btnSecondary}
+                  onClick={() => {
+                    const raw = (holdDraft[store.id] ?? '').trim();
+                    const days = raw ? Number(raw) : null;
+                    if (days !== null && (!Number.isInteger(days) || days < 0 || days > 90)) {
+                      setError('O hold deve ser de 0 a 90 dias (vazio = padrão).');
+                      return;
+                    }
+                    void act(store, { payoutHoldDays: days }, `Hold de ${store.name} atualizado.`);
+                  }}>
+                  Salvar hold
+                </button>
+                {store.status === 'paused' ? (
+                  <button type="button" disabled={busyId === store.id} className={btnSecondary}
+                    onClick={() => void act(store, { status: 'active' }, `${store.name} reaberta.`)}>
+                    Reabrir loja
+                  </button>
+                ) : (
+                  <button type="button" disabled={busyId === store.id} className={btnSecondary}
+                    onClick={() => void act(store, { status: 'paused' }, `${store.name} pausada.`)}>
+                    Pausar loja
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Pedidos LV (refund manual, estornos aguardando)
+// ---------------------------------------------------------------------------
+
+function OrdersAdminTab() {
+  const [search, setSearch] = useState('');
+  const [onlyRefundManual, setOnlyRefundManual] = useState(false);
+  const [orders, setOrders] = useState<LvOrder[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmRefund, setConfirmRefund] = useState<{ id: string; mode: 'mp' | 'manual' } | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      setOrders(await fetchAdminOrders({ search: search.trim() || undefined, refundManual: onlyRefundManual }));
+    } catch (err) {
+      setError(lvErrorMessage(err, 'Não foi possível carregar os pedidos.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [search, onlyRefundManual]);
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlyRefundManual]);
+
+  const refund = async (order: LvOrder, mode: 'mp' | 'manual') => {
+    setBusyId(order.id);
+    setError('');
+    setSuccess('');
+    try {
+      const result = await adminRefundOrder(order.id, { mode });
+      setSuccess(`Pedido ${order.publicCode} estornado${result.mpRefunded ? ' no Mercado Pago' : ' (manual)'} e carteira revertida.`);
+      setConfirmRefund(null);
+      await load();
+    } catch (err) {
+      setError(lvErrorMessage(err, 'Não foi possível estornar o pedido.'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="flex items-center gap-2 text-2xl font-black text-[#1D0B3D]">
+          <Wallet className="h-6 w-6 text-[#7b2ff7]" aria-hidden="true" /> Pedidos da Loja Virtual
+        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Código, loja, comprador…"
+            className={`${inputCls} w-64`}
+            aria-label="Buscar pedido"
+          />
+          <button type="button" onClick={() => void load()} className={btnSecondary}>
+            <RefreshCw className="h-5 w-5" aria-hidden="true" /> Buscar
+          </button>
+          <Toggle checked={onlyRefundManual} onChange={setOnlyRefundManual} label="Só estornos aguardando" />
+          <span className="text-base font-black text-[#2A1454]">Só estornos aguardando</span>
+        </div>
+      </div>
+      <ErrorBanner message={error} />
+      <SuccessBanner message={success} />
+      {loading ? (
+        <LoadingBlock label="Carregando pedidos…" />
+      ) : orders.length === 0 ? (
+        <EmptyState title="Nenhum pedido aqui" text="Pedidos das lojas virtuais aparecem nesta lista, com estorno manual quando precisar." />
+      ) : (
+        <div className="space-y-4">
+          {orders.map((order) => (
+            <article key={order.id} className="rounded-3xl border border-violet-100 bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-xl font-black text-[#1D0B3D]">
+                    Pedido {order.publicCode}
+                    {order.storeName && <span className="ml-2 text-base font-bold text-slate-500">· {order.storeName}</span>}
+                    {order.refundManual && <span className="ml-2 rounded-full bg-red-100 px-3 py-1 text-sm font-black text-red-800">estorno aguardando</span>}
+                  </h4>
+                  <p className="mt-1 text-base font-semibold text-slate-500">
+                    {formatDateTime(order.createdAt)} · {orderStatusLabel(order.status)} · Pagamento: {paymentStatusLabel(order.paymentStatus)}
+                    {(order.buyerName || order.customerName) ? ` · comprador: ${order.buyerName || order.customerName}` : ''}
+                  </p>
+                  <p className="mt-1 text-base font-semibold text-slate-600">
+                    {(order.items || []).map((item) => `${item.qty}× ${item.name || 'Produto'}${item.variationLabel ? ` (${item.variationLabel})` : ''}`).join(' · ')}
+                  </p>
+                </div>
+                <p className="text-2xl font-black text-[#7b2ff7]">{formatMoney(order.totalCents)}</p>
+              </div>
+              {order.paymentStatus === 'pago' && order.status !== 'cancelado' && (
+                confirmRefund?.id === order.id ? (
+                  <div className="mt-4">
+                    <ConfirmInline
+                      question={confirmRefund.mode === 'mp'
+                        ? `Estornar ${formatMoney(order.totalCents)} no Mercado Pago e reverter a carteira do lojista?`
+                        : `Registrar estorno manual de ${formatMoney(order.totalCents)} e reverter a carteira? (use quando já devolveu por fora)`}
+                      confirmLabel="Sim, estornar"
+                      danger
+                      busy={busyId === order.id}
+                      onConfirm={() => void refund(order, confirmRefund.mode)}
+                      onCancel={() => setConfirmRefund(null)}
+                    />
+                  </div>
+                ) : (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    <button type="button" className={btnSecondary} onClick={() => setConfirmRefund({ id: order.id, mode: 'mp' })}>
+                      Estornar no Mercado Pago
+                    </button>
+                    <button type="button" className={btnSecondary} onClick={() => setConfirmRefund({ id: order.id, mode: 'manual' })}>
+                      Estorno manual (já devolvido)
+                    </button>
+                  </div>
+                )
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Página principal do Admin
 // ---------------------------------------------------------------------------
 
@@ -1310,6 +1658,8 @@ export default function AdminLojaVirtualPage() {
         <Tabs
           tabs={[
             { key: 'configuracoes', label: 'Taxas e regras' },
+            { key: 'lojistas', label: 'Lojistas' },
+            { key: 'pedidos', label: 'Pedidos LV' },
             { key: 'saques', label: 'Saques Pix' },
             { key: 'relatorios', label: 'Relatórios GMV' },
             { key: 'catalogo', label: 'Tipos e modelos' },
@@ -1322,6 +1672,8 @@ export default function AdminLojaVirtualPage() {
 
       <div className="mt-6">
         {tab === 'configuracoes' && <SettingsTab />}
+        {tab === 'lojistas' && <StoresTab />}
+        {tab === 'pedidos' && <OrdersAdminTab />}
         {tab === 'saques' && <WithdrawalsTab />}
         {tab === 'relatorios' && <ReportsTab />}
         {tab === 'catalogo' && <CatalogTab />}

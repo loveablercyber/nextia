@@ -22,7 +22,7 @@ import {
 export default function StorefrontPage() {
   const { storeSlug = '' } = useParams();
   const { user } = useAuth();
-  const { data, source, notFound, error, loading, reload } = useStorefront(storeSlug);
+  const { data, notFound, error, loading, reload } = useStorefront(storeSlug);
   const cart = useCart(storeSlug);
 
   const [search, setSearch] = useState('');
@@ -147,7 +147,7 @@ export default function StorefrontPage() {
             <ArrowLeft className="h-5 w-5" aria-hidden="true" /> Loja Virtual Nextia
           </Link>
           <div className="flex items-center gap-2">
-            {source === 'fallback' && <ExampleDataChip />}
+            {store.isDemo && <ExampleDataChip />}
             <Link to="/loja-virtual/pedidos" className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/30 px-4 text-base font-bold hover:bg-white/10">
               <ShoppingBag className="h-5 w-5" aria-hidden="true" /> Meus pedidos
             </Link>
@@ -193,6 +193,20 @@ export default function StorefrontPage() {
               </span>
             )}
           </div>
+          {store.isDemo && (
+            <p className="mt-4 rounded-2xl bg-amber-400/90 px-4 py-3 text-base font-black text-amber-950" role="status">
+              Loja de exemplo da Nextia: navegue e monte o carrinho como um cliente de verdade — a compra fica desativada aqui.
+            </p>
+          )}
+          {data.addons?.whatsappPhone && (
+            <a
+              href={`https://wa.me/${data.addons.whatsappPhone.replace(/\D/g, '')}?text=${encodeURIComponent(`Olá! Vim pela loja ${store.name} na Nextia e quero tirar uma dúvida.`)}`}
+              target="_blank" rel="noopener noreferrer"
+              className="mt-4 inline-flex min-h-12 items-center gap-2 rounded-full bg-emerald-500 px-5 text-base font-black text-white hover:bg-emerald-600"
+            >
+              Falar com a loja no WhatsApp
+            </a>
+          )}
           {storePaused && (
             <p className="mt-4 rounded-2xl bg-amber-400/90 px-4 py-3 text-base font-black text-amber-950" role="status">
               Esta loja está pausada no momento. Você pode navegar, mas os pedidos estão temporariamente indisponíveis.

@@ -32,7 +32,7 @@ interface StoreTemplatePreviewProps {
 
 export default function StoreTemplatePreview({ template, storeName, typeLabel, compact = false }: StoreTemplatePreviewProps) {
   const palette = template.palette;
-  const products = EXAMPLE_PRODUCTS_BY_TYPE[template.businessType] || EXAMPLE_PRODUCTS_BY_TYPE.moda;
+  const products = EXAMPLE_PRODUCTS_BY_TYPE[template.businessType] || EXAMPLE_PRODUCTS_BY_TYPE['moda-vestuario'];
   const hero = HERO_HEADLINES[template.businessType] || HERO_HEADLINES.moda;
   const categories = TYPE_CATEGORIES[template.businessType] || TYPE_CATEGORIES.moda;
   const name = storeName || `Minha Loja ${typeLabel ? `· ${typeLabel.split(' ')[0]}` : ''}`.trim();

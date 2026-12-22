@@ -304,7 +304,8 @@ check('lançamentos estornados não contam no saldo', () => {
 // ===== Transições de status =====
 
 check('transições válidas do fluxo do pedido', () => {
-  assert.equal(validateStoreOrderTransition('aguardando_pagamento', 'recebido'), true);
+  // Frente D: pedido não pago não avança ('recebido' nasce do pagamento)
+  assert.equal(validateStoreOrderTransition('aguardando_pagamento', 'recebido'), false);
   assert.equal(validateStoreOrderTransition('recebido', 'separando'), true);
   assert.equal(validateStoreOrderTransition('separando', 'enviado'), true);
   assert.equal(validateStoreOrderTransition('enviado', 'entregue'), true);

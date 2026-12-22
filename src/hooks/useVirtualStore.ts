@@ -70,6 +70,15 @@ export interface LvStore {
   deliveryConfig: LvDeliveryConfig;
   status?: string;
   pixKey?: string;
+  isDemo?: boolean;
+}
+
+export interface LvEntitlement {
+  entitled: boolean;
+  via?: string | null;
+  addonStatus?: string | null;
+  planId?: string | null;
+  commercialCode?: string;
 }
 
 export interface LvCategory {
@@ -101,19 +110,34 @@ export interface LvProduct {
   photoUrl?: string;
   photos?: string[];
   variations?: LvVariation[];
+  variationCombinations?: LvVariationCombination[];
   active?: boolean;
+}
+
+export interface LvVariationSelection {
+  group: string;
+  label: string;
+}
+
+export interface LvVariationCombination {
+  key?: string;
+  selections: LvVariationSelection[];
+  stock?: number | null;
+  priceDeltaCents?: number;
 }
 
 export interface LvStorefront {
   store: LvStore;
   categories: LvCategory[];
   products: LvProduct[];
+  addons?: { couponsEnabled?: boolean; freeAboveCents?: number | null; whatsappPhone?: string };
 }
 
 export interface LvOrderItem {
   productId?: string;
   name?: string;
   variationLabel?: string;
+  variationSelections?: LvVariationSelection[];
   qty: number;
   priceCents?: number;
   totalCents?: number;
@@ -121,8 +145,11 @@ export interface LvOrderItem {
 
 export interface LvStatusEntry {
   status: string;
+  at?: string;
   createdAt?: string;
+  by?: string;
   note?: string;
+  trackingCode?: string;
 }
 
 export interface LvOrder {
@@ -131,6 +158,9 @@ export interface LvOrder {
   storeName?: string;
   storeSlug?: string;
   customerName?: string;
+  buyerName?: string;
+  buyerEmail?: string;
+  refundManual?: boolean;
   items: LvOrderItem[];
   subtotalCents?: number;
   discountCents?: number;
@@ -175,10 +205,12 @@ export interface LvCoupon {
   code: string;
   discountType?: string; // 'percent' | 'fixed'
   type?: string;
+  value?: number | null;
   valuePercent?: number | null;
   valueCents?: number | null;
   discountPercent?: number | null;
   discountCents?: number | null;
+  minOrderCents?: number | null;
   minSubtotalCents?: number | null;
   maxUses?: number | null;
   usedCount?: number;
@@ -244,6 +276,10 @@ export interface LvAddonState {
   enabled: boolean;
   active?: boolean;
   config?: Record<string, unknown>;
+  commercialCode?: string | null;
+  commercial?: { code: string; name: string; amount_cents: number; billing_cycle: string } | null;
+  clientAddonStatus?: string | null;
+  free?: boolean;
 }
 
 export type LvDataSource = 'api' | 'fallback';
@@ -461,6 +497,7 @@ export function walletEntryLabel(type?: string | null): string {
 }
 
 export const WITHDRAWAL_STATUS_LABELS: Record<string, string> = {
+  solicitado: 'Em análise',
   pending: 'Em análise',
   pendente: 'Em análise',
   requested: 'Em análise',
@@ -484,13 +521,14 @@ export function withdrawalStatusLabel(status?: string | null): string {
 // Fallbacks locais — tipos, modelos e loja de exemplo (dados de exemplo)
 // ---------------------------------------------------------------------------
 
+// Slugs idênticos aos do banco (migração 0039): fallback nunca inventa slug.
 export const FALLBACK_TYPES: LvBusinessType[] = [
-  { slug: 'moda', label: 'Moda e vestuário', iconName: 'shirt', sortOrder: 1 },
-  { slug: 'beleza', label: 'Beleza e cosméticos', iconName: 'sparkles', sortOrder: 2 },
-  { slug: 'alimentacao', label: 'Alimentação e bebidas', iconName: 'coffee', sortOrder: 3 },
-  { slug: 'eletronicos', label: 'Eletrônicos e acessórios', iconName: 'smartphone', sortOrder: 4 },
-  { slug: 'casa', label: 'Casa e decoração', iconName: 'lamp', sortOrder: 5 },
-  { slug: 'artesanato', label: 'Artesanato e presentes', iconName: 'gift', sortOrder: 6 },
+  { slug: 'moda-vestuario', label: 'Moda & Vestuário', iconName: 'shirt', sortOrder: 10 },
+  { slug: 'beleza-cosmeticos', label: 'Beleza & Cosméticos', iconName: 'sparkles', sortOrder: 20 },
+  { slug: 'alimentos-delivery', label: 'Alimentos & Delivery', iconName: 'utensils', sortOrder: 30 },
+  { slug: 'artesanato-presentes', label: 'Artesanato & Presentes', iconName: 'gift', sortOrder: 40 },
+  { slug: 'acessorios-eletronicos', label: 'Acessórios & Eletrônicos', iconName: 'smartphone', sortOrder: 50 },
+  { slug: 'pet-shop', label: 'Pet Shop', iconName: 'paw-print', sortOrder: 60 },
 ];
 
 function tpl(
@@ -508,24 +546,24 @@ function tpl(
 }
 
 export const FALLBACK_TEMPLATES: LvTemplate[] = [
-  tpl('moda-boutique', 'moda', 'Boutique Elegante', 'Vitrine refinada com fotos grandes e grade espaçosa para coleções.', { primary: '#7C2D4E', secondary: '#C98A9B', accent: '#D4A853', background: '#FDF7F5', surface: '#FFFFFF', text: '#2B1A20' }, 'grade', 'banner', 'rounded', 1),
-  tpl('moda-street', 'moda', 'Street Urbano', 'Visual forte e direto, com cards em destaque para lançamentos.', { primary: '#111827', secondary: '#374151', accent: '#F59E0B', background: '#F9FAFB', surface: '#FFFFFF', text: '#111827' }, 'destaque', 'split', 'bold', 2),
-  tpl('moda-minimal', 'moda', 'Minimal Chic', 'Limpo e leve, lista elegante para catálogos enxutos.', { primary: '#57534E', secondary: '#A8A29E', accent: '#B45309', background: '#FAFAF9', surface: '#FFFFFF', text: '#1C1917' }, 'lista', 'minimal', 'outline', 3),
-  tpl('beleza-glam', 'beleza', 'Glam Rosé', 'Rosa dourado com hero em banner para kits e lançamentos.', { primary: '#BE185D', secondary: '#F9A8D4', accent: '#D4A853', background: '#FFF7FA', surface: '#FFFFFF', text: '#3B0A24' }, 'grade', 'banner', 'rounded', 1),
-  tpl('beleza-natural', 'beleza', 'Natural Verde', 'Tons botânicos e lista calma para cosméticos naturais.', { primary: '#166534', secondary: '#86EFAC', accent: '#CA8A04', background: '#F7FDF8', surface: '#FFFFFF', text: '#14261A' }, 'lista', 'minimal', 'outline', 2),
-  tpl('beleza-luxo', 'beleza', 'Luxo Dourado', 'Preto e dourado com destaque grande para linhas premium.', { primary: '#1C1917', secondary: '#44403C', accent: '#D4A853', background: '#FFFBEB', surface: '#FFFFFF', text: '#1C1917' }, 'destaque', 'split', 'bold', 3),
-  tpl('alimentacao-fresh', 'alimentacao', 'Fresh Saudável', 'Verde vivo e grade apetitosa para marmitas e produtos frescos.', { primary: '#15803D', secondary: '#4ADE80', accent: '#F97316', background: '#F7FEE7', surface: '#FFFFFF', text: '#1A2E05' }, 'grade', 'banner', 'rounded', 1),
-  tpl('alimentacao-gourmet', 'alimentacao', 'Gourmet Escuro', 'Fundo quente e destaque para pratos e combos especiais.', { primary: '#7C2D12', secondary: '#C2410C', accent: '#FACC15', background: '#FFF7ED', surface: '#FFFFFF', text: '#2B1608' }, 'destaque', 'split', 'bold', 2),
-  tpl('alimentacao-doce', 'alimentacao', 'Doce Confeitaria', 'Rosa suave em lista para bolos, doces e encomendas.', { primary: '#DB2777', secondary: '#FBCFE8', accent: '#7C3AED', background: '#FDF2F8', surface: '#FFFFFF', text: '#3B0A24' }, 'lista', 'minimal', 'rounded', 3),
-  tpl('eletronicos-tech', 'eletronicos', 'Tech Azul', 'Azul elétrico e grade técnica para gadgets e acessórios.', { primary: '#1D4ED8', secondary: '#60A5FA', accent: '#06B6D4', background: '#EFF6FF', surface: '#FFFFFF', text: '#0B1F4B' }, 'grade', 'split', 'outline', 1),
-  tpl('eletronicos-dark', 'eletronicos', 'Dark Gamer', 'Preto com neon e destaque para itens de alta performance.', { primary: '#0F172A', secondary: '#334155', accent: '#22D3EE', background: '#F1F5F9', surface: '#FFFFFF', text: '#0F172A' }, 'destaque', 'banner', 'bold', 2),
-  tpl('eletronicos-clean', 'eletronicos', 'Clean Store', 'Branco e violeta em lista direta para comparar acessórios.', { primary: '#6D28D9', secondary: '#A78BFA', accent: '#F59E0B', background: '#F5F3FF', surface: '#FFFFFF', text: '#2E1065' }, 'lista', 'minimal', 'rounded', 3),
-  tpl('casa-aconchego', 'casa', 'Aconchego', 'Terracota quente e grade acolhedora para o lar.', { primary: '#9A3412', secondary: '#FDBA74', accent: '#65A30D', background: '#FFF7ED', surface: '#FFFFFF', text: '#2B1608' }, 'grade', 'banner', 'rounded', 1),
-  tpl('casa-nordico', 'casa', 'Nórdico Claro', 'Bege e madeira em lista serena para decoração escandinava.', { primary: '#78716C', secondary: '#D6D3D1', accent: '#B45309', background: '#FAFAF9', surface: '#FFFFFF', text: '#1C1917' }, 'lista', 'minimal', 'outline', 2),
-  tpl('casa-moderno', 'casa', 'Moderno Grafite', 'Grafite e verde com destaque para peças de design.', { primary: '#27272A', secondary: '#52525B', accent: '#84CC16', background: '#F4F4F5', surface: '#FFFFFF', text: '#18181B' }, 'destaque', 'split', 'bold', 3),
-  tpl('artesanato-feitoamao', 'artesanato', 'Feito à Mão', 'Laranja artesanal e grade calorosa para peças únicas.', { primary: '#C2410C', secondary: '#FDBA74', accent: '#15803D', background: '#FFFBEB', surface: '#FFFFFF', text: '#2B1608' }, 'grade', 'banner', 'rounded', 1),
-  tpl('artesanato-boho', 'artesanato', 'Boho Natural', 'Areia e oliva em lista para o estilo boho e rústico.', { primary: '#854D0E', secondary: '#FDE68A', accent: '#9A3412', background: '#FEFCE8', surface: '#FFFFFF', text: '#2B1D05' }, 'lista', 'minimal', 'outline', 2),
-  tpl('artesanato-presentes', 'artesanato', 'Presentes Criativos', 'Violeta festivo com destaque para kits presenteáveis.', { primary: '#7B2FF7', secondary: '#C4B5FD', accent: '#EC4899', background: '#F5F3FF', surface: '#FFFFFF', text: '#2E1065' }, 'destaque', 'split', 'bold', 3),
+  tpl('moda-boutique', 'moda-vestuario', 'Boutique Elegante', 'Vitrine refinada com fotos grandes e grade espaçosa para coleções.', { primary: '#7C2D4E', secondary: '#C98A9B', accent: '#D4A853', background: '#FDF7F5', surface: '#FFFFFF', text: '#2B1A20' }, 'grade', 'banner', 'rounded', 1),
+  tpl('moda-street', 'moda-vestuario', 'Street Urbano', 'Visual forte e direto, com cards em destaque para lançamentos.', { primary: '#111827', secondary: '#374151', accent: '#F59E0B', background: '#F9FAFB', surface: '#FFFFFF', text: '#111827' }, 'destaque', 'split', 'bold', 2),
+  tpl('moda-minimal', 'moda-vestuario', 'Minimal Chic', 'Limpo e leve, lista elegante para catálogos enxutos.', { primary: '#57534E', secondary: '#A8A29E', accent: '#B45309', background: '#FAFAF9', surface: '#FFFFFF', text: '#1C1917' }, 'lista', 'minimal', 'outline', 3),
+  tpl('beleza-glam', 'beleza-cosmeticos', 'Glam Rosé', 'Rosa dourado com hero em banner para kits e lançamentos.', { primary: '#BE185D', secondary: '#F9A8D4', accent: '#D4A853', background: '#FFF7FA', surface: '#FFFFFF', text: '#3B0A24' }, 'grade', 'banner', 'rounded', 1),
+  tpl('beleza-natural', 'beleza-cosmeticos', 'Natural Verde', 'Tons botânicos e lista calma para cosméticos naturais.', { primary: '#166534', secondary: '#86EFAC', accent: '#CA8A04', background: '#F7FDF8', surface: '#FFFFFF', text: '#14261A' }, 'lista', 'minimal', 'outline', 2),
+  tpl('beleza-luxo', 'beleza-cosmeticos', 'Luxo Dourado', 'Preto e dourado com destaque grande para linhas premium.', { primary: '#1C1917', secondary: '#44403C', accent: '#D4A853', background: '#FFFBEB', surface: '#FFFFFF', text: '#1C1917' }, 'destaque', 'split', 'bold', 3),
+  tpl('alimentacao-fresh', 'alimentos-delivery', 'Fresh Saudável', 'Verde vivo e grade apetitosa para marmitas e produtos frescos.', { primary: '#15803D', secondary: '#4ADE80', accent: '#F97316', background: '#F7FEE7', surface: '#FFFFFF', text: '#1A2E05' }, 'grade', 'banner', 'rounded', 1),
+  tpl('alimentacao-gourmet', 'alimentos-delivery', 'Gourmet Escuro', 'Fundo quente e destaque para pratos e combos especiais.', { primary: '#7C2D12', secondary: '#C2410C', accent: '#FACC15', background: '#FFF7ED', surface: '#FFFFFF', text: '#2B1608' }, 'destaque', 'split', 'bold', 2),
+  tpl('alimentacao-doce', 'alimentos-delivery', 'Doce Confeitaria', 'Rosa suave em lista para bolos, doces e encomendas.', { primary: '#DB2777', secondary: '#FBCFE8', accent: '#7C3AED', background: '#FDF2F8', surface: '#FFFFFF', text: '#3B0A24' }, 'lista', 'minimal', 'rounded', 3),
+  tpl('eletronicos-tech', 'acessorios-eletronicos', 'Tech Azul', 'Azul elétrico e grade técnica para gadgets e acessórios.', { primary: '#1D4ED8', secondary: '#60A5FA', accent: '#06B6D4', background: '#EFF6FF', surface: '#FFFFFF', text: '#0B1F4B' }, 'grade', 'split', 'outline', 1),
+  tpl('eletronicos-dark', 'acessorios-eletronicos', 'Dark Gamer', 'Preto com neon e destaque para itens de alta performance.', { primary: '#0F172A', secondary: '#334155', accent: '#22D3EE', background: '#F1F5F9', surface: '#FFFFFF', text: '#0F172A' }, 'destaque', 'banner', 'bold', 2),
+  tpl('eletronicos-clean', 'acessorios-eletronicos', 'Clean Store', 'Branco e violeta em lista direta para comparar acessórios.', { primary: '#6D28D9', secondary: '#A78BFA', accent: '#F59E0B', background: '#F5F3FF', surface: '#FFFFFF', text: '#2E1065' }, 'lista', 'minimal', 'rounded', 3),
+  tpl('casa-aconchego', 'artesanato-presentes', 'Aconchego', 'Terracota quente e grade acolhedora para o lar.', { primary: '#9A3412', secondary: '#FDBA74', accent: '#65A30D', background: '#FFF7ED', surface: '#FFFFFF', text: '#2B1608' }, 'grade', 'banner', 'rounded', 1),
+  tpl('casa-nordico', 'artesanato-presentes', 'Nórdico Claro', 'Bege e madeira em lista serena para decoração escandinava.', { primary: '#78716C', secondary: '#D6D3D1', accent: '#B45309', background: '#FAFAF9', surface: '#FFFFFF', text: '#1C1917' }, 'lista', 'minimal', 'outline', 2),
+  tpl('casa-moderno', 'artesanato-presentes', 'Moderno Grafite', 'Grafite e verde com destaque para peças de design.', { primary: '#27272A', secondary: '#52525B', accent: '#84CC16', background: '#F4F4F5', surface: '#FFFFFF', text: '#18181B' }, 'destaque', 'split', 'bold', 3),
+  tpl('artesanato-feitoamao', 'artesanato-presentes', 'Feito à Mão', 'Laranja artesanal e grade calorosa para peças únicas.', { primary: '#C2410C', secondary: '#FDBA74', accent: '#15803D', background: '#FFFBEB', surface: '#FFFFFF', text: '#2B1608' }, 'grade', 'banner', 'rounded', 1),
+  tpl('artesanato-boho', 'artesanato-presentes', 'Boho Natural', 'Areia e oliva em lista para o estilo boho e rústico.', { primary: '#854D0E', secondary: '#FDE68A', accent: '#9A3412', background: '#FEFCE8', surface: '#FFFFFF', text: '#2B1D05' }, 'lista', 'minimal', 'outline', 2),
+  tpl('artesanato-presentes', 'artesanato-presentes', 'Presentes Criativos', 'Violeta festivo com destaque para kits presenteáveis.', { primary: '#7B2FF7', secondary: '#C4B5FD', accent: '#EC4899', background: '#F5F3FF', surface: '#FFFFFF', text: '#2E1065' }, 'destaque', 'split', 'bold', 3),
 ];
 
 export function fallbackTemplatesForType(typeSlug: string): LvTemplate[] {
@@ -555,37 +593,37 @@ export function resolvePalette(store?: LvStore | null, template?: LvTemplate | n
 
 /** Produtos de exemplo por tipo, usados na prévia real dos modelos. */
 export const EXAMPLE_PRODUCTS_BY_TYPE: Record<string, { name: string; priceCents: number; tag?: string }[]> = {
-  moda: [
+  'moda-vestuario': [
     { name: 'Vestido Midi Floral', priceCents: 18990, tag: 'Novo' },
     { name: 'Camiseta Básica Premium', priceCents: 5990 },
     { name: 'Calça Jeans Skinny', priceCents: 15990, tag: '-20%' },
     { name: 'Bolsa Transversal Couro', priceCents: 22990 },
   ],
-  beleza: [
+  'beleza-cosmeticos': [
     { name: 'Sérum Vitamina C 30ml', priceCents: 8990, tag: 'Mais vendido' },
     { name: 'Kit Skincare Completo', priceCents: 19990 },
     { name: 'Batom Matte Longa Duração', priceCents: 3490 },
     { name: 'Máscara Capilar Reconstrução', priceCents: 5490, tag: 'Novo' },
   ],
-  alimentacao: [
+  'alimentos-delivery': [
     { name: 'Marmita Fit Frango 400g', priceCents: 2490, tag: 'Hoje' },
     { name: 'Bolo de Cenoura com Chocolate', priceCents: 4590 },
     { name: 'Suco Natural Laranja 1L', priceCents: 1490 },
     { name: 'Combo Família 4 pessoas', priceCents: 8990, tag: 'Combo' },
   ],
-  eletronicos: [
+  'acessorios-eletronicos': [
     { name: 'Fone Bluetooth Pro', priceCents: 24990, tag: 'Top' },
     { name: 'Carregador Turbo 65W', priceCents: 8990 },
     { name: 'Capa Antichoque Premium', priceCents: 4990 },
     { name: 'Smartwatch Série 8', priceCents: 59990, tag: 'Novo' },
   ],
-  casa: [
+  'pet-shop': [
     { name: 'Luminária de Mesa Madeira', priceCents: 12990, tag: 'Novo' },
     { name: 'Jogo de Cama Queen 4 peças', priceCents: 19990 },
     { name: 'Vaso Decorativo Cerâmica', priceCents: 5990 },
     { name: 'Poltrona Confort Veludo', priceCents: 89990, tag: '-15%' },
   ],
-  artesanato: [
+  'artesanato-presentes': [
     { name: 'Vela Artesanal Lavanda', priceCents: 3990, tag: 'Feito à mão' },
     { name: 'Bolsa de Crochê Colorida', priceCents: 11990 },
     { name: 'Quadro Bordado Floral', priceCents: 8990 },
@@ -599,7 +637,7 @@ export const FALLBACK_EXAMPLE_STORE: LvStorefront = {
   store: {
     slug: EXAMPLE_STORE_SLUG,
     name: 'Ateliê Aurora Moda',
-    businessType: 'moda',
+    businessType: 'moda-vestuario',
     templateSlug: 'moda-boutique',
     logoUrl: '',
     colors: { primary: '#7C2D4E', secondary: '#C98A9B', accent: '#D4A853', background: '#FDF7F5', surface: '#FFFFFF', text: '#2B1A20' },
@@ -782,16 +820,46 @@ export function buildVariationLabel(product: LvProduct, selections: Record<strin
     .join(' · ');
 }
 
+export function selectionsList(
+  product: LvProduct,
+  selections: Record<string, string>,
+): LvVariationSelection[] {
+  return (product.variations || [])
+    .filter((variation) => selections[variation.name])
+    .map((variation) => ({ group: variation.name, label: selections[variation.name] }));
+}
+
+export function findCombination(
+  product: LvProduct,
+  selections: Record<string, string>,
+): LvVariationCombination | undefined {
+  const combos = product.variationCombinations || [];
+  if (!combos.length) return undefined;
+  const wanted = selectionsList(product, selections);
+  if (wanted.length !== (product.variations || []).length) return undefined;
+  return combos.find((combo) =>
+    combo.selections.length === wanted.length
+    && wanted.every((entry) =>
+      combo.selections.some((c) => c.group === entry.group && c.label === entry.label)));
+}
+
 export function priceWithSelections(product: LvProduct, selections: Record<string, string>): number {
   let total = product.priceCents;
   for (const variation of product.variations || []) {
     const option = variation.options.find((entry) => entry.label === selections[variation.name]);
     if (option) total += option.priceDeltaCents || 0;
   }
+  const combo = findCombination(product, selections);
+  if (combo) total += combo.priceDeltaCents || 0;
   return total;
 }
 
 export function stockWithSelections(product: LvProduct, selections: Record<string, string>): number {
+  const combo = findCombination(product, selections);
+  if (combo && typeof combo.stock === 'number') return Math.max(0, Math.min(product.stock, combo.stock));
+  if ((product.variationCombinations || []).length > 0
+    && selectionsList(product, selections).length === (product.variations || []).length
+    && !combo) return 0;
   let stock = product.stock;
   let constrained = false;
   for (const variation of product.variations || []) {
@@ -815,6 +883,7 @@ export interface LvCartItem {
   photoUrl?: string;
   priceCents: number; // preço unitário já com delta da variação
   variationLabel?: string;
+  variationSelections?: LvVariationSelection[];
   qty: number;
   stock?: number;
 }
@@ -962,6 +1031,7 @@ export async function fetchStorefront(storeSlug: string, signal?: AbortSignal): 
           store: data.store,
           categories: Array.isArray(data.categories) ? data.categories : [],
           products: Array.isArray(data.products) ? data.products : [],
+          addons: data.addons,
         },
         source: 'api',
         notFound: false,
@@ -970,9 +1040,8 @@ export async function fetchStorefront(storeSlug: string, signal?: AbortSignal): 
     }
     throw new LvApiError('Loja não encontrada', 404);
   } catch (err) {
-    if (storeSlug === EXAMPLE_STORE_SLUG) {
-      return { data: FALLBACK_EXAMPLE_STORE, source: 'fallback', notFound: false, error: '' };
-    }
+    // Sem vitrine inventada: loja de exemplo é real no servidor (isDemo,
+    // compra bloqueada). 404 é 404, inclusive para ela.
     if (err instanceof LvApiError && err.status === 404) {
       return { data: null, source: 'api', notFound: true, error: '' };
     }
@@ -1047,13 +1116,51 @@ export interface CreateOrderResult {
   totalCents?: number;
 }
 
+export interface LvCartQuote {
+  subtotalCents: number;
+  discountCents: number;
+  deliveryFeeCents: number;
+  totalCents: number;
+  couponCode?: string | null;
+  freeAboveCents?: number | null;
+  isDemo?: boolean;
+}
+
+export async function quoteCart(payload: {
+  storeSlug: string;
+  items: { productId: string; variationLabel?: string; variationSelections?: LvVariationSelection[]; qty: number }[];
+  couponCode?: string;
+  deliveryMode: string;
+}): Promise<LvCartQuote> {
+  const { storeSlug, ...body } = payload;
+  return lvFetch<LvCartQuote>(`/api/loja-virtual/stores/${encodeURIComponent(storeSlug)}/quote`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
 export async function createOrder(payload: {
   storeSlug: string;
-  items: { productId: string; variationLabel?: string; qty: number }[];
+  items: { productId: string; variationLabel?: string; variationSelections?: LvVariationSelection[]; qty: number }[];
   couponCode?: string;
   delivery: { mode: string; address?: LvAddress | null };
 }): Promise<CreateOrderResult> {
   return lvFetch<CreateOrderResult>('/api/loja-virtual/orders', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+/** Carrinho persistido no servidor (recuperação): sincroniza logado. */
+export async function syncServerCart(storeSlug: string, items: LvCartItem[]): Promise<void> {
+  await lvFetch('/api/loja-virtual/my-cart', {
+    method: 'POST',
+    body: JSON.stringify({ storeSlug, items }),
+  });
+}
+
+export async function fetchServerCart(storeSlug: string): Promise<LvCartItem[] | null> {
+  const data = await lvFetch<{ cart?: { items?: LvCartItem[] } | null }>(
+    `/api/loja-virtual/my-cart?storeSlug=${encodeURIComponent(storeSlug)}`,
+  );
+  return data.cart?.items?.length ? data.cart.items : null;
 }
 
 export async function fetchMyOrders(): Promise<LvOrder[]> {
@@ -1066,8 +1173,13 @@ export async function cancelMyOrder(orderId: string): Promise<void> {
 }
 
 export async function fetchMyAddresses(): Promise<LvAddress[]> {
-  const data = await lvFetch<{ addresses?: LvAddress[] }>('/api/loja-virtual/my-addresses');
-  return Array.isArray(data.addresses) ? data.addresses : [];
+  const data = await lvFetch<{ addresses?: (LvAddress & { address?: LvAddress })[] }>('/api/loja-virtual/my-addresses');
+  if (!Array.isArray(data.addresses)) return [];
+  return data.addresses.map((entry) => ({
+    ...(entry.address || {}),
+    ...entry,
+    cep: entry.cep || (entry as { zip?: string }).zip || entry.address?.cep || '',
+  }));
 }
 
 export async function saveMyAddress(address: LvAddress): Promise<LvAddress> {
@@ -1125,12 +1237,12 @@ export async function removeFavorite(productId: string): Promise<void> {
 // API do dono da loja
 // ---------------------------------------------------------------------------
 
-export async function fetchMyStore(): Promise<LvStore | null> {
+export async function fetchMyStore(): Promise<{ store: LvStore | null; entitlement: LvEntitlement | null }> {
   try {
-    const data = await lvFetch<{ store?: LvStore }>('/api/loja-virtual/my-store');
-    return data.store || null;
+    const data = await lvFetch<{ store?: LvStore | null; entitlement?: LvEntitlement }>('/api/loja-virtual/my-store');
+    return { store: data.store || null, entitlement: data.entitlement || null };
   } catch (err) {
-    if (err instanceof LvApiError && err.status === 404) return null;
+    if (err instanceof LvApiError && err.status === 404) return { store: null, entitlement: null };
     throw err;
   }
 }
@@ -1267,9 +1379,56 @@ export async function requestWithdrawal(amountCents: number): Promise<void> {
   await lvFetch('/api/loja-virtual/my-store/withdrawals', { method: 'POST', body: JSON.stringify({ amountCents }) });
 }
 
-export async function fetchMyAddons(): Promise<LvAddonState[]> {
-  const data = await lvFetch<{ addons?: LvAddonState[] }>('/api/loja-virtual/my-store/addons');
-  return Array.isArray(data.addons) ? data.addons : [];
+export interface LvAddonsResult {
+  addons: LvAddonState[];
+  abandonedCartsCount: number;
+  whatsappPendingCount: number;
+}
+
+export async function fetchMyAddons(): Promise<LvAddonsResult> {
+  const data = await lvFetch<Partial<LvAddonsResult>>('/api/loja-virtual/my-store/addons');
+  return {
+    addons: Array.isArray(data.addons) ? data.addons : [],
+    abandonedCartsCount: Number(data.abandonedCartsCount) || 0,
+    whatsappPendingCount: Number(data.whatsappPendingCount) || 0,
+  };
+}
+
+export interface LvAbandonedCart {
+  id: string;
+  items: LvCartItem[];
+  subtotalCents: number;
+  status: string;
+  buyerName?: string;
+  buyerEmail?: string;
+  updatedAt?: string;
+}
+
+export async function fetchAbandonedCarts(): Promise<LvAbandonedCart[]> {
+  const data = await lvFetch<{ carts?: LvAbandonedCart[] }>('/api/loja-virtual/my-store/abandoned-carts');
+  return Array.isArray(data.carts) ? data.carts : [];
+}
+
+export interface LvWhatsappMessage {
+  id: string;
+  phone: string;
+  message: string;
+  kind: string;
+  status: string;
+  createdAt?: string;
+  waLink: string;
+}
+
+export async function fetchWhatsappOutbox(): Promise<LvWhatsappMessage[]> {
+  const data = await lvFetch<{ messages?: LvWhatsappMessage[] }>('/api/loja-virtual/my-store/whatsapp-outbox');
+  return Array.isArray(data.messages) ? data.messages : [];
+}
+
+export async function markWhatsappSent(messageId: string): Promise<void> {
+  await lvFetch(`/api/loja-virtual/my-store/whatsapp-outbox/${encodeURIComponent(messageId)}/sent`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }
 
 export async function updateMyAddon(payload: { addonCode: string; enabled: boolean; config?: Record<string, unknown> }): Promise<LvAddonState> {
@@ -1304,6 +1463,7 @@ export interface LvAdminSettings {
 export interface LvFeeRule {
   id: string;
   plan?: string;
+  planId?: string | null;
   planCode?: string;
   businessType?: string;
   feePercent: number;
@@ -1313,11 +1473,103 @@ export interface LvFeeRule {
   priority?: number;
 }
 
+export interface LvAdminStore extends LvStore {
+  id: string;
+  ownerName?: string;
+  ownerEmail?: string;
+  productsCount?: number;
+  paidOrdersCount?: number;
+  gmvCents?: number;
+  entitlement?: LvEntitlement;
+  suspended?: boolean;
+  withdrawalsFrozen?: boolean;
+  frozenReason?: string | null;
+  payoutHoldDays?: number | null;
+  balances?: LvWallet['balances'];
+}
+
+export async function fetchAdminStores(search?: string): Promise<LvAdminStore[]> {
+  const query = search ? `?search=${encodeURIComponent(search)}` : '';
+  const data = await lvFetch<{ stores?: LvAdminStore[] }>(`/api/admin/loja-virtual/stores${query}`);
+  return Array.isArray(data.stores) ? data.stores : [];
+}
+
+export async function updateAdminStore(
+  storeId: string,
+  payload: { status?: string; withdrawalsFrozen?: boolean; frozenReason?: string; payoutHoldDays?: number | null },
+): Promise<void> {
+  await lvFetch(`/api/admin/loja-virtual/stores/${encodeURIComponent(storeId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchAdminOrders(params?: {
+  status?: string; paymentStatus?: string; search?: string; refundManual?: boolean;
+}): Promise<LvOrder[]> {
+  const query = new URLSearchParams();
+  if (params?.status) query.set('status', params.status);
+  if (params?.paymentStatus) query.set('paymentStatus', params.paymentStatus);
+  if (params?.search) query.set('search', params.search);
+  if (params?.refundManual) query.set('refundManual', '1');
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  const data = await lvFetch<{ orders?: LvOrder[] }>(`/api/admin/loja-virtual/orders${suffix}`);
+  return Array.isArray(data.orders) ? data.orders : [];
+}
+
+export async function adminRefundOrder(
+  orderId: string,
+  payload: { mode: 'mp' | 'manual'; note?: string; force?: boolean },
+): Promise<{ refunded: boolean; mpRefunded?: boolean }> {
+  return lvFetch(`/api/admin/loja-virtual/orders/${encodeURIComponent(orderId)}/refund`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface LvReconcileResult {
+  checked: number;
+  confirmed: number;
+  mirrored?: number;
+  pending?: number;
+  note?: string;
+  orders?: { id: string; publicCode: string; result?: string }[];
+}
+
+export async function adminReconcile(): Promise<LvReconcileResult> {
+  return lvFetch<LvReconcileResult>('/api/admin/loja-virtual/reconcile', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export interface LvAdminMetrics {
+  custodyCents: number;
+  custodyPendingCents: number;
+  custodyAvailableCents: number;
+  pendingWithdrawalsCount: number;
+  pendingWithdrawalsCents: number;
+  pendingWithdrawalsOldestAt?: string | null;
+  storesTotal: number;
+  storesActive: number;
+  storesPaused: number;
+  storesDemo: number;
+  cartsCount: number;
+  cartsConverted: number;
+  cartConversionPercent: number | null;
+  ordersCreated: number;
+  refundManualPending: number;
+  chargebacksCount: number;
+  refundsCount: number;
+  activeStoreAddons: Record<string, number>;
+}
+
 export interface LvAdminReport {
   gmvCents: number;
   feesCents: number;
   ordersCount: number;
   storesCount?: number;
+  metrics?: LvAdminMetrics;
   byStore: { storeName: string; storeSlug?: string; businessType?: string; gmvCents: number; feesCents: number; orders: number }[];
   byType: { businessType: string; label?: string; gmvCents: number; feesCents: number; orders: number }[];
   series?: { date: string; salesCents: number; orders: number }[];
@@ -1397,6 +1649,7 @@ export async function fetchAdminReport(days: number, type?: string): Promise<LvA
     feesCents: Number(data.feesCents ?? data.feeCents) || 0,
     ordersCount: Number(data.ordersCount ?? data.orders) || 0,
     storesCount: typeof data.storesCount === 'number' ? data.storesCount : undefined,
+    metrics: (data.metrics as LvAdminMetrics | undefined) || undefined,
     byStore: byStoreRaw.map((entry) => ({
       storeName: String(entry.storeName || entry.name || entry.storeSlug || 'Loja'),
       storeSlug: typeof entry.storeSlug === 'string' ? entry.storeSlug : undefined,

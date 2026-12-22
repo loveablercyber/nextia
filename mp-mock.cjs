@@ -62,6 +62,21 @@ const server = http.createServer(async (req, res) => {
     pre.status = 'authorized'; pre.next_payment_date = new Date(Date.now() + 30 * 864e5).toISOString();
     return send(res, 200, pre);
   }
+  if (p === '/mock/chargeback' && req.method === 'POST') {
+    const b = await body(req); const pay = payments.get(b.payment_id);
+    if (!pay) return send(res, 404, { message: 'payment not found' });
+    pay.status = 'charged_back'; return send(res, 200, pay);
+  }
+  if (p === '/mock/reapprove' && req.method === 'POST') {
+    const b = await body(req); const pay = payments.get(b.payment_id);
+    if (!pay) return send(res, 404, { message: 'payment not found' });
+    pay.status = 'approved'; return send(res, 200, pay);
+  }
+  if (p === '/mock/refund-external' && req.method === 'POST') {
+    const b = await body(req); const pay = payments.get(b.payment_id);
+    if (!pay) return send(res, 404, { message: 'payment not found' });
+    pay.status = 'refunded'; return send(res, 200, pay);
+  }
   const preMatch = p.match(/^\/preapproval\/([^/]+)$/);
   if (preMatch && req.method === 'GET') { const pre = preapprovals.get(preMatch[1]); return pre ? send(res, 200, pre) : send(res, 404, { message: 'preapproval not found' }); }
   if (preMatch && req.method === 'PUT') { const b = await body(req); const pre = preapprovals.get(preMatch[1]); if (!pre) return send(res, 404, { message: 'preapproval not found' }); if (b.status) pre.status = b.status; if (b.auto_recurring) pre.auto_recurring = { ...pre.auto_recurring, ...b.auto_recurring }; return send(res, 200, pre); }

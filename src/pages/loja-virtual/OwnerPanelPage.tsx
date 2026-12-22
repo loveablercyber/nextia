@@ -53,7 +53,10 @@ import {
   deleteMyCoupon,
   deleteMyProduct,
   fetchBusinessTypes,
+  fetchAbandonedCarts,
   fetchMyAddons,
+  fetchWhatsappOutbox,
+  markWhatsappSent,
   fetchMyCategories,
   fetchMyCoupons,
   fetchMyProducts,
@@ -83,7 +86,10 @@ import {
   type LvAddonState,
   type LvBusinessType,
   type LvCategory,
+  type LvAbandonedCart,
   type LvCoupon,
+  type LvEntitlement,
+  type LvWhatsappMessage,
   type LvOrder,
   type LvPalette,
   type LvProduct,
@@ -104,13 +110,39 @@ function readPhotoFile(file: File): Promise<string> {
       reject(new Error('Escolha um arquivo de imagem (JPG, PNG ou WebP).'));
       return;
     }
-    if (file.size > MAX_PHOTO_BYTES) {
-      reject(new Error('A foto passa de 2 MB. Escolha uma imagem menor.'));
-      return;
-    }
     const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
     reader.onerror = () => reject(new Error('Não foi possível ler a foto. Tente outra imagem.'));
+    reader.onload = () => {
+      const original = String(reader.result || '');
+      // Comprime no aparelho (máx. 1400px, JPEG) para caber inteira no
+      // servidor — a foto nunca é cortada/truncada no meio.
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, 1400 / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('canvas');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.82);
+          if (compressed.length <= MAX_PHOTO_BYTES * 1.4) {
+            resolve(compressed);
+            return;
+          }
+          throw new Error('grande');
+        } catch {
+          if (file.size <= MAX_PHOTO_BYTES) resolve(original);
+          else reject(new Error('A foto continua grande demais (limite 2 MB). Escolha uma imagem menor.'));
+        }
+      };
+      img.onerror = () => {
+        if (file.size <= MAX_PHOTO_BYTES) resolve(original);
+        else reject(new Error('A foto passa de 2 MB. Escolha uma imagem menor.'));
+      };
+      img.src = original;
+    };
     reader.readAsDataURL(file);
   });
 }
@@ -169,7 +201,7 @@ function PhotoField({ value, onChange, label }: { value: string; onChange: (next
 // Criação da loja (quando o usuário ainda não tem loja)
 // ---------------------------------------------------------------------------
 
-function CreateStoreFlow({ onCreated }: { onCreated: (store: LvStore) => void }) {
+function CreateStoreFlow({ entitlement, onCreated }: { entitlement: LvEntitlement | null; onCreated: (store: LvStore) => void }) {
   const [types, setTypes] = useState<LvBusinessType[]>([]);
   const [selectedType, setSelectedType] = useState('');
   const [templates, setTemplates] = useState<LvTemplate[]>([]);
@@ -178,6 +210,26 @@ function CreateStoreFlow({ onCreated }: { onCreated: (store: LvStore) => void })
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [gateBlocked, setGateBlocked] = useState(entitlement ? !entitlement.entitled : false);
+  const [activating, setActivating] = useState(false);
+
+  const activateStoreAddon = async () => {
+    setActivating(true);
+    setError('');
+    try {
+      const result = await activateCommercialAddon('addon-loja-virtual');
+      if (result.checkoutUrl) {
+        window.location.assign(result.checkoutUrl);
+        return;
+      }
+      setGateBlocked(false);
+      setError('');
+    } catch (err) {
+      setError(lvErrorMessage(err, 'Não foi possível contratar a Loja Virtual agora.'));
+    } finally {
+      setActivating(false);
+    }
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -215,6 +267,7 @@ function CreateStoreFlow({ onCreated }: { onCreated: (store: LvStore) => void })
       const store = await createMyStore({ name: name.trim(), businessType: selectedType, templateSlug: selectedTemplate.slug });
       onCreated(store);
     } catch (err) {
+      if (err instanceof LvApiError && err.status === 402) setGateBlocked(true);
       setError(lvErrorMessage(err, 'Não foi possível criar sua loja agora.'));
     } finally {
       setCreating(false);
@@ -228,7 +281,26 @@ function CreateStoreFlow({ onCreated }: { onCreated: (store: LvStore) => void })
       <div className="rounded-3xl bg-gradient-to-br from-[#3b0a8f] via-[#6d28d9] to-[#b5179e] p-6 text-white sm:p-8">
         <h2 className="text-3xl font-black sm:text-4xl">Crie sua loja virtual</h2>
         <p className="mt-2 max-w-2xl text-lg text-white/90">Em três passos sua loja está no ar: escolha o tipo, o modelo e o nome. Depois é só cadastrar produtos e vender.</p>
+        <p className="mt-2 max-w-2xl text-base font-bold text-white/85">
+          A Loja Virtual custa R$ 79,00/mês (add-on) ou já vem incluída no plano Business. A taxa por venda é de 8% e o valor cai na sua carteira em D+7.
+        </p>
       </div>
+
+      {gateBlocked && (
+        <div className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-6" role="alert">
+          <h3 className="text-2xl font-black text-amber-950">Falta ativar a Loja Virtual</h3>
+          <p className="mt-2 max-w-2xl text-lg font-semibold text-amber-900">
+            {entitlement?.addonStatus
+              ? 'Sua assinatura da Loja Virtual não está ativa (pausada, cancelada ou aguardando pagamento). Ative para criar e abrir sua loja — seus dados ficam guardados.'
+              : 'Para criar sua loja, ative o add-on Loja Virtual (R$ 79,00/mês) ou assine o plano Business, que já inclui a loja.'}
+          </p>
+          <button type="button" onClick={() => void activateStoreAddon()} disabled={activating} className={`${btnPrimary} mt-4`}>
+            <Rocket className="h-5 w-5" aria-hidden="true" />
+            {activating ? 'Contratando…' : 'Ativar Loja Virtual — R$ 79,00/mês'}
+          </button>
+          <ErrorBanner message={error} />
+        </div>
+      )}
 
       <section aria-label="Tipo de negócio">
         <h3 className="text-2xl font-black text-[#1D0B3D]">1. O que você vende?</h3>
@@ -296,6 +368,13 @@ interface VariationDraft {
   options: { label: string; priceDelta: string; stock: string }[];
 }
 
+interface CombinationDraft {
+  label: string;
+  selections: { group: string; label: string }[];
+  stock: string;
+  priceDelta: string;
+}
+
 interface ProductFormState {
   id?: string;
   name: string;
@@ -309,6 +388,7 @@ interface ProductFormState {
   extraPhotos: string;
   active: boolean;
   variations: VariationDraft[];
+  combinations: CombinationDraft[];
 }
 
 const EMPTY_PRODUCT_FORM: ProductFormState = {
@@ -323,6 +403,7 @@ const EMPTY_PRODUCT_FORM: ProductFormState = {
   extraPhotos: '',
   active: true,
   variations: [],
+  combinations: [],
 };
 
 function productToForm(product: LvProduct): ProductFormState {
@@ -346,7 +427,34 @@ function productToForm(product: LvProduct): ProductFormState {
         stock: typeof option.stock === 'number' ? String(option.stock) : '',
       })),
     })),
+    combinations: (product.variationCombinations || []).map((combo) => ({
+      label: combo.selections.map((entry) => `${entry.group}: ${entry.label}`).join(' · '),
+      selections: combo.selections,
+      stock: typeof combo.stock === 'number' ? String(combo.stock) : '',
+      priceDelta: signedCentsToInput(combo.priceDeltaCents || 0),
+    })),
   };
+}
+
+function generateCombinations(variations: VariationDraft[]): CombinationDraft[] {
+  const groups = variations
+    .map((variation) => ({
+      name: variation.name.trim(),
+      options: variation.options.map((option) => option.label.trim()).filter(Boolean),
+    }))
+    .filter((group) => group.name && group.options.length > 0);
+  if (groups.length < 2) return [];
+  let combos: { group: string; label: string }[][] = [[]];
+  for (const group of groups) {
+    combos = combos.flatMap((partial) =>
+      group.options.map((label) => [...partial, { group: group.name, label }]));
+  }
+  return combos.slice(0, 200).map((selections) => ({
+    label: selections.map((entry) => `${entry.group}: ${entry.label}`).join(' · '),
+    selections,
+    stock: '',
+    priceDelta: '0,00',
+  }));
 }
 
 function ProductsTab() {
@@ -429,6 +537,20 @@ function ProductsTab() {
       if (options.length === 0) errors.push(`A variação "${variation.name}" precisa de pelo menos uma opção.`);
       else variations.push({ name: variation.name.trim(), options });
     }
+    const variationCombinations = [];
+    for (const combo of form.combinations) {
+      const comboStock = combo.stock.trim() ? Number(combo.stock) : null;
+      if (comboStock !== null && (!Number.isInteger(comboStock) || comboStock < 0)) {
+        errors.push(`A combinação "${combo.label}" tem estoque inválido.`);
+        continue;
+      }
+      const comboDelta = combo.priceDelta.trim() ? parseSignedBRLToCents(combo.priceDelta) : 0;
+      if (comboDelta === null) {
+        errors.push(`A combinação "${combo.label}" tem preço adicional inválido.`);
+        continue;
+      }
+      variationCombinations.push({ selections: combo.selections, stock: comboStock, priceDeltaCents: comboDelta });
+    }
     setFormErrors(errors);
     if (errors.length > 0) return;
 
@@ -447,6 +569,7 @@ function ProductsTab() {
         photoUrl: photos[0] || '',
         photos,
         variations,
+        variationCombinations,
         active: form.active,
       });
       setSuccess(form.id ? `Produto "${saved.name}" atualizado.` : `Produto "${saved.name}" criado e já está na sua vitrine.`);
@@ -833,6 +956,64 @@ function ProductsTab() {
                   </div>
                 ))}
               </div>
+
+              {form.variations.length >= 2 && (
+                <div className="mt-5 rounded-2xl border-2 border-violet-100 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h4 className="text-xl font-black text-[#1D0B3D]">Estoque por combinação</h4>
+                    <button
+                      type="button"
+                      className={btnSecondary}
+                      onClick={() => {
+                        const generated = generateCombinations(form.variations);
+                        const merged = generated.map((combo) => {
+                          const existing = form.combinations.find((entry) => entry.label === combo.label);
+                          return existing ? { ...combo, stock: existing.stock, priceDelta: existing.priceDelta } : combo;
+                        });
+                        setForm({ ...form, combinations: merged });
+                      }}
+                    >
+                      Gerar combinações (tamanho × cor…)
+                    </button>
+                  </div>
+                  <p className="mt-1 text-base font-semibold text-slate-600">
+                    Com 2 ou mais variações, defina o estoque de cada combinação (ex.: M + Azul = 3). Vazio = usa o estoque das opções.
+                  </p>
+                  {form.combinations.length > 0 && (
+                    <div className="mt-3 space-y-2">
+                      {form.combinations.map((combo, comboIndex) => (
+                        <div key={combo.label} className="grid items-center gap-2 sm:grid-cols-[1fr_150px_130px]">
+                          <span className="text-base font-bold text-[#2A1454]">{combo.label}</span>
+                          <input
+                            value={combo.priceDelta}
+                            onChange={(event) => {
+                              const next = [...form.combinations];
+                              next[comboIndex] = { ...combo, priceDelta: event.target.value };
+                              setForm({ ...form, combinations: next });
+                            }}
+                            placeholder="+ R$ 0,00"
+                            inputMode="decimal"
+                            className={inputCls}
+                            aria-label={`Preço adicional de ${combo.label}`}
+                          />
+                          <input
+                            value={combo.stock}
+                            onChange={(event) => {
+                              const next = [...form.combinations];
+                              next[comboIndex] = { ...combo, stock: event.target.value };
+                              setForm({ ...form, combinations: next });
+                            }}
+                            placeholder="Estoque"
+                            inputMode="numeric"
+                            className={inputCls}
+                            aria-label={`Estoque de ${combo.label}`}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="mt-6 flex flex-wrap gap-3">
@@ -865,7 +1046,7 @@ const ORDER_FILTERS = [
 ];
 
 const NEXT_STATUS: Record<string, { status: string; label: string } | undefined> = {
-  aguardando_pagamento: { status: 'recebido', label: 'Confirmar recebimento' },
+  // aguardando_pagamento não avança: só pedido pago separa/envia/entrega.
   recebido: { status: 'separando', label: 'Começar a separar' },
   separando: { status: 'enviado', label: 'Marcar como enviado' },
   enviado: { status: 'entregue', label: 'Marcar como entregue' },
@@ -963,7 +1144,7 @@ function OrdersTab() {
                   <div>
                     <h4 className="text-xl font-black text-[#1D0B3D]">
                       Pedido {order.publicCode}
-                      {order.customerName && <span className="ml-2 text-base font-bold text-slate-500">· {order.customerName}</span>}
+                      {(order.buyerName || order.customerName) && <span className="ml-2 text-base font-bold text-slate-500">· {order.buyerName || order.customerName}</span>}
                     </h4>
                     <p className="mt-1 text-base font-semibold text-slate-500">
                       {formatDateTime(order.createdAt)} · Pagamento: {paymentStatusLabel(order.paymentStatus)}
@@ -992,6 +1173,16 @@ function OrdersTab() {
                   </p>
                 )}
                 {order.trackingCode && <p className="mt-2 text-base font-bold text-[#2A1454]">Rastreio: {order.trackingCode}</p>}
+                {normalized === 'aguardando_pagamento' && (
+                  <p className="mt-3 rounded-2xl bg-amber-50 px-4 py-3 text-base font-bold text-amber-900" role="status">
+                    Aguardando o pagamento do cliente — não separe nem envie ainda. Assim que pagar, o pedido avança sozinho.
+                  </p>
+                )}
+                {order.refundManual && (
+                  <p className="mt-3 rounded-2xl bg-red-50 px-4 py-3 text-base font-bold text-red-900" role="status">
+                    Estorno em análise pela Nextia (cancelamento ou estorno parcial). Acompanhe pela sua carteira.
+                  </p>
+                )}
 
                 {normalized !== 'cancelado' && normalized !== 'entregue' && (
                   <div className="mt-4 flex flex-wrap items-end gap-3">
@@ -1181,8 +1372,8 @@ interface AddonDef {
 const ADDON_DEFS: AddonDef[] = [
   { code: 'coupons', match: ['coupon', 'cupon'], title: 'Cupons de desconto', description: 'Crie cupons como BEMVINDO10 para atrair clientes e aumentar o ticket médio.', icon: Ticket },
   { code: 'free_shipping', match: ['free_shipping', 'frete'], title: 'Frete grátis acima de um valor', description: 'Ofereça frete grátis em pedidos acima do valor que você definir.', icon: Truck },
-  { code: 'cart_recovery', match: ['cart', 'carrinho', 'recovery', 'recuperacao'], title: 'Recuperação de carrinho', description: 'Lembre automaticamente quem montou o carrinho e não finalizou a compra.', icon: ShoppingBag },
-  { code: 'whatsapp_bot', match: ['whatsapp', 'bot'], title: 'Bot de WhatsApp', description: 'Atendimento automático no WhatsApp da loja: dúvidas, status do pedido e avisos.', icon: Bot },
+  { code: 'cart_recovery', match: ['cart', 'carrinho', 'recovery', 'recuperacao'], title: 'Recuperação de carrinho', description: 'O carrinho do cliente logado fica salvo no servidor: quem não finalizou recebe um lembrete na Nextia e você vê os carrinhos abandonados aqui.', icon: ShoppingBag },
+  { code: 'whatsapp_bot', match: ['whatsapp', 'bot'], title: 'Avisos no WhatsApp da loja', description: 'Botão de contato na vitrine e avisos de pedido preparados numa fila para você enviar com um toque. O envio automático entra quando o número da loja for conectado.', icon: Bot },
 ];
 
 function findAddonState(addons: LvAddonState[], def: AddonDef): LvAddonState | undefined {
@@ -1198,13 +1389,17 @@ function AddonsTab() {
   const [activationOffer, setActivationOffer] = useState<{ def: AddonDef; commercialCode: string } | null>(null);
   const [activating, setActivating] = useState(false);
 
+  const [abandonedCount, setAbandonedCount] = useState(0);
+  const [whatsappPendingCount, setWhatsappPendingCount] = useState(0);
+  const [abandonedCarts, setAbandonedCarts] = useState<LvAbandonedCart[] | null>(null);
+  const [whatsappQueue, setWhatsappQueue] = useState<LvWhatsappMessage[] | null>(null);
   const [freeAboveInput, setFreeAboveInput] = useState('');
   const [recoveryHours, setRecoveryHours] = useState('2');
   const [whatsappPhone, setWhatsappPhone] = useState('');
 
   const [coupons, setCoupons] = useState<LvCoupon[]>([]);
   const [couponsLoading, setCouponsLoading] = useState(false);
-  const [couponForm, setCouponForm] = useState<{ id?: string; code: string; discountType: string; value: string; minSubtotal: string; maxUses: string; active: boolean } | null>(null);
+  const [couponForm, setCouponForm] = useState<{ id?: string; code: string; discountType: string; value: string; minSubtotal: string; maxUses: string; expiresAt: string; active: boolean } | null>(null);
   const [couponErrors, setCouponErrors] = useState<string[]>([]);
   const [savingCoupon, setSavingCoupon] = useState(false);
   const [deleteCouponId, setDeleteCouponId] = useState<string | null>(null);
@@ -1213,8 +1408,11 @@ function AddonsTab() {
     setLoading(true);
     setError('');
     try {
-      const list = await fetchMyAddons();
+      const result = await fetchMyAddons();
+      const list = result.addons;
       setAddons(list);
+      setAbandonedCount(result.abandonedCartsCount);
+      setWhatsappPendingCount(result.whatsappPendingCount);
       const freeShipping = findAddonState(list, ADDON_DEFS[1]);
       const freeAbove = Number(freeShipping?.config?.freeAboveCents);
       if (Number.isFinite(freeAbove) && freeAbove > 0) setFreeAboveInput(centsToInput(freeAbove));
@@ -1321,11 +1519,15 @@ function AddonsTab() {
       await saveMyCoupon({
         id: couponForm.id,
         code,
+        type: couponForm.discountType,
         discountType: couponForm.discountType,
+        value: couponForm.discountType === 'percent' ? valuePercent : valueCents,
         valuePercent,
         valueCents,
+        minOrderCents: minSubtotalCents,
         minSubtotalCents,
         maxUses,
+        expiresAt: couponForm.expiresAt ? `${couponForm.expiresAt}T23:59:59` : null,
         active: couponForm.active,
       });
       setSuccess(`Cupom ${code} salvo. Compartilhe com seus clientes!`);
@@ -1401,7 +1603,12 @@ function AddonsTab() {
                 </div>
                 <Toggle checked={enabled} disabled={busyCode === def.code} onChange={(next) => void applyAddon(def, next)} label={`${enabled ? 'Desativar' : 'Ativar'} ${def.title}`} />
               </div>
-              <p className={`mt-3 text-base font-black ${enabled ? 'text-emerald-700' : 'text-slate-500'}`}>{enabled ? 'Ativo na sua loja' : 'Desativado'}</p>
+              <p className={`mt-3 text-base font-black ${enabled ? 'text-emerald-700' : 'text-slate-500'}`}>
+                {enabled ? 'Ativo na sua loja' : 'Desativado'}
+                {state?.commercial ? ` · ${formatMoney(state.commercial.amount_cents)}/mês` : state?.free ? ' · incluído' : ''}
+                {def.code === 'cart_recovery' && abandonedCount > 0 ? ` · ${abandonedCount} carrinho(s) abandonado(s)` : ''}
+                {def.code === 'whatsapp_bot' && whatsappPendingCount > 0 ? ` · ${whatsappPendingCount} aviso(s) na fila` : ''}
+              </p>
 
               {def.code === 'free_shipping' && enabled && (
                 <div className="mt-3 flex flex-wrap items-end gap-3">
@@ -1453,6 +1660,87 @@ function AddonsTab() {
                 </div>
               )}
 
+              {def.code === 'cart_recovery' && enabled && (
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    className={btnSecondary}
+                    onClick={() => {
+                      void fetchAbandonedCarts()
+                        .then(setAbandonedCarts)
+                        .catch((err) => setError(lvErrorMessage(err, 'Não foi possível listar os carrinhos.')));
+                    }}
+                  >
+                    Ver carrinhos abandonados{abandonedCount > 0 ? ` (${abandonedCount})` : ''}
+                  </button>
+                  {abandonedCarts && (
+                    abandonedCarts.length === 0 ? (
+                      <p className="mt-2 text-base font-semibold text-slate-500">Nenhum carrinho abandonado agora.</p>
+                    ) : (
+                      <ul className="mt-2 space-y-2">
+                        {abandonedCarts.map((cartEntry) => (
+                          <li key={cartEntry.id} className="rounded-2xl border border-violet-100 px-4 py-3 text-base font-semibold text-slate-700">
+                            <strong className="font-black text-[#2A1454]">{cartEntry.buyerName || cartEntry.buyerEmail || 'Cliente'}</strong>
+                            {' · '}{formatMoney(cartEntry.subtotalCents)}
+                            {' · '}{(cartEntry.items || []).map((item) => `${item.qty}× ${item.name}`).join(', ')}
+                            {cartEntry.status === 'lembrado' ? ' · lembrete enviado' : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  )}
+                </div>
+              )}
+
+              {def.code === 'whatsapp_bot' && enabled && (
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    className={btnSecondary}
+                    onClick={() => {
+                      void fetchWhatsappOutbox()
+                        .then(setWhatsappQueue)
+                        .catch((err) => setError(lvErrorMessage(err, 'Não foi possível listar os avisos.')));
+                    }}
+                  >
+                    Ver avisos preparados{whatsappPendingCount > 0 ? ` (${whatsappPendingCount})` : ''}
+                  </button>
+                  {whatsappQueue && (
+                    whatsappQueue.length === 0 ? (
+                      <p className="mt-2 text-base font-semibold text-slate-500">Nenhum aviso na fila. Quando entrar um pedido pago, o aviso aparece aqui.</p>
+                    ) : (
+                      <ul className="mt-2 space-y-2">
+                        {whatsappQueue.map((message) => (
+                          <li key={message.id} className="rounded-2xl border border-violet-100 px-4 py-3 text-base font-semibold text-slate-700">
+                            <span className="block">{message.message}</span>
+                            <span className="mt-2 flex flex-wrap gap-2">
+                              <a href={message.waLink} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center gap-2 rounded-full bg-emerald-500 px-4 font-black text-white hover:bg-emerald-600">
+                                <MessageCircle className="h-5 w-5" aria-hidden="true" /> Enviar no WhatsApp
+                              </a>
+                              {message.status === 'pendente' && (
+                                <button
+                                  type="button"
+                                  className={btnSecondary}
+                                  onClick={() => {
+                                    void markWhatsappSent(message.id)
+                                      .then(() => fetchWhatsappOutbox())
+                                      .then(setWhatsappQueue)
+                                      .catch((err) => setError(lvErrorMessage(err, 'Não foi possível marcar como enviado.')));
+                                  }}
+                                >
+                                  Marcar enviado
+                                </button>
+                              )}
+                              {message.status !== 'pendente' && <span className="font-black text-emerald-700">Enviado</span>}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  )}
+                </div>
+              )}
+
               {def.code === 'whatsapp_bot' && enabled && (
                 <div className="mt-3 flex flex-wrap items-end gap-3">
                   <div className="min-w-56 flex-1">
@@ -1488,7 +1776,7 @@ function AddonsTab() {
             <Ticket className="h-6 w-6 text-[#7b2ff7]" aria-hidden="true" /> Meus cupons
           </h4>
           {couponsEnabled && (
-            <button type="button" onClick={() => { setCouponForm({ code: '', discountType: 'percent', value: '', minSubtotal: '', maxUses: '', active: true }); setCouponErrors([]); }} className={btnPrimary}>
+            <button type="button" onClick={() => { setCouponForm({ code: '', discountType: 'percent', value: '', minSubtotal: '', maxUses: '', expiresAt: '', active: true }); setCouponErrors([]); }} className={btnPrimary}>
               <Plus className="h-5 w-5" aria-hidden="true" /> Novo cupom
             </button>
           )}
@@ -1528,6 +1816,9 @@ function AddonsTab() {
                   </Field>
                   <Field label="Limite de usos (vazio = sem limite)">
                     <input value={couponForm.maxUses} onChange={(event) => setCouponForm({ ...couponForm, maxUses: event.target.value })} inputMode="numeric" placeholder="Ex.: 50" className={inputCls} />
+                  </Field>
+                  <Field label="Validade (vazio = sem validade)">
+                    <input type="date" value={couponForm.expiresAt} onChange={(event) => setCouponForm({ ...couponForm, expiresAt: event.target.value })} className={inputCls} />
                   </Field>
                   <div className="flex items-center gap-3">
                     <Toggle checked={couponForm.active} onChange={(next) => setCouponForm({ ...couponForm, active: next })} label="Cupom ativo" />
@@ -1571,6 +1862,7 @@ function AddonsTab() {
                                 : centsToInput(coupon.valueCents ?? coupon.discountCents ?? 0),
                             minSubtotal: coupon.minSubtotalCents ? centsToInput(coupon.minSubtotalCents) : '',
                             maxUses: coupon.maxUses ? String(coupon.maxUses) : '',
+                            expiresAt: coupon.expiresAt ? String(coupon.expiresAt).slice(0, 10) : '',
                             active: coupon.active !== false,
                           })
                         }
@@ -1623,7 +1915,6 @@ function SettingsTab({ store, onSaved }: { store: LvStore; onSaved: (store: LvSt
   const [logoUrl, setLogoUrl] = useState(store.logoUrl || '');
   const [colors, setColors] = useState<LvPalette>(() => resolvePalette(store));
   const [deliveryFee, setDeliveryFee] = useState(centsToInput(store.deliveryConfig.deliveryFeeCents));
-  const [freeAbove, setFreeAbove] = useState(store.deliveryConfig.freeAboveCents ? centsToInput(store.deliveryConfig.freeAboveCents) : '');
   const [pickupEnabled, setPickupEnabled] = useState(Boolean(store.deliveryConfig.pickupEnabled));
   const [hours, setHours] = useState(store.deliveryConfig.hours || '');
   const [pixKey, setPixKey] = useState(store.pixKey || '');
@@ -1659,11 +1950,6 @@ function SettingsTab({ store, onSaved }: { store: LvStore; onSaved: (store: LvSt
       setError('Informe a taxa de entrega em reais (use 0,00 para entrega grátis).');
       return;
     }
-    const freeAboveCents = freeAbove.trim() ? parseBRLToCents(freeAbove) : null;
-    if (freeAbove.trim() && freeAboveCents === null) {
-      setError('O valor de frete grátis deve ser em reais (ex.: 199,00) ou vazio.');
-      return;
-    }
     setSaving(true);
     try {
       const updated = await updateMyStore({
@@ -1674,7 +1960,7 @@ function SettingsTab({ store, onSaved }: { store: LvStore; onSaved: (store: LvSt
         templateSlug: templateSlug || store.templateSlug,
         status,
         pixKey: pixKey.trim(),
-        deliveryConfig: { deliveryFeeCents, freeAboveCents, pickupEnabled, hours: hours.trim() },
+        deliveryConfig: { deliveryFeeCents, pickupEnabled, hours: hours.trim() },
       });
       onSaved(updated);
       setSuccess('Configurações salvas! Sua vitrine já está com o visual novo.');
@@ -1767,9 +2053,12 @@ function SettingsTab({ store, onSaved }: { store: LvStore; onSaved: (store: LvSt
           <Field label="Taxa de entrega (R$)" hint="Use 0,00 para entrega grátis sempre.">
             <input value={deliveryFee} onChange={(event) => setDeliveryFee(event.target.value)} inputMode="decimal" className={inputCls} />
           </Field>
-          <Field label="Frete grátis acima de (R$)" hint="Vazio = sem frete grátis por valor.">
-            <input value={freeAbove} onChange={(event) => setFreeAbove(event.target.value)} inputMode="decimal" placeholder="Ex.: 199,00" className={inputCls} />
-          </Field>
+          <div className="rounded-2xl bg-violet-50 px-4 py-3">
+            <p className="text-base font-black text-[#2A1454]">Frete grátis acima de um valor</p>
+            <p className="mt-1 text-base font-semibold text-slate-600">
+              Fica na aba <strong>Add-ons</strong> (fonte única: o valor que você define lá é o que a vitrine promete e o carrinho cobra).
+            </p>
+          </div>
           <Field label="Horário de funcionamento">
             <input value={hours} onChange={(event) => setHours(event.target.value)} placeholder="Ex.: Seg a Sáb, 9h às 18h" className={inputCls} />
           </Field>
@@ -1812,6 +2101,7 @@ export default function OwnerPanelPage() {
   const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const [store, setStore] = useState<LvStore | null>(null);
+  const [entitlement, setEntitlement] = useState<LvEntitlement | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [tab, setTab] = useState('produtos');
@@ -1824,7 +2114,9 @@ export default function OwnerPanelPage() {
     setLoading(true);
     setError('');
     try {
-      setStore(await fetchMyStore());
+      const result = await fetchMyStore();
+      setStore(result.store);
+      setEntitlement(result.entitlement);
     } catch (err) {
       if (err instanceof LvApiError && err.status === 401) {
         navigate(loginRedirectUrl('/painel/minha-loja'));
@@ -1859,7 +2151,7 @@ export default function OwnerPanelPage() {
           </button>
         </div>
       ) : !store ? (
-        <CreateStoreFlow onCreated={(created) => setStore(created)} />
+        <CreateStoreFlow entitlement={entitlement} onCreated={(created) => setStore(created)} />
       ) : (
         <div className="space-y-5">
           <header className="flex flex-wrap items-center justify-between gap-4 rounded-3xl bg-gradient-to-r from-[#3b0a8f] via-[#6d28d9] to-[#9333ea] p-5 text-white sm:p-6">
@@ -1888,6 +2180,30 @@ export default function OwnerPanelPage() {
               </button>
             </div>
           </header>
+
+          {entitlement && !entitlement.entitled && (
+            <div className="rounded-3xl border-2 border-red-300 bg-red-50 p-5" role="alert">
+              <h2 className="text-2xl font-black text-red-950">Loja suspensa — vitrine fora do ar</h2>
+              <p className="mt-1 max-w-3xl text-lg font-semibold text-red-900">
+                A assinatura da Loja Virtual não está ativa{entitlement.addonStatus ? ` (situação: ${entitlement.addonStatus})` : ''}.
+                Seus produtos, pedidos e carteira estão preservados; ao pagar/reativar, a vitrine volta sozinha.
+              </p>
+              <button
+                type="button"
+                className={`${btnPrimary} mt-3`}
+                onClick={() => {
+                  void activateCommercialAddon('addon-loja-virtual')
+                    .then((result) => {
+                      if (result.checkoutUrl) window.location.assign(result.checkoutUrl);
+                      else void loadStore();
+                    })
+                    .catch((err) => setError(lvErrorMessage(err, 'Não foi possível reativar agora.')));
+                }}
+              >
+                <Rocket className="h-5 w-5" aria-hidden="true" /> Reativar Loja Virtual
+              </button>
+            </div>
+          )}
 
           <Tabs tabs={OWNER_TABS} active={tab} onChange={setTab} ariaLabel="Painel da loja" />
 

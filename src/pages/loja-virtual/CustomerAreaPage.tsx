@@ -298,7 +298,7 @@ export default function CustomerAreaPage() {
                             {order.statusHistory.map((entry, index) => (
                               <li key={`${order.id}-history-${index}`} className="flex flex-wrap gap-2 text-base font-semibold text-slate-700">
                                 <span className="font-black text-[#2A1454]">{orderStatusLabel(entry.status)}</span>
-                                <span className="text-slate-400">{formatDateTime(entry.createdAt)}</span>
+                                <span className="text-slate-400">{formatDateTime(entry.at || entry.createdAt)}</span>
                                 {entry.note && <span>· {entry.note}</span>}
                               </li>
                             ))}

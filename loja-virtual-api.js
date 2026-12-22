@@ -73,7 +73,9 @@ export const STORE_ADDON_COMMERCIAL_CODES = {
 export const MIN_WITHDRAWAL_CENTS = 1000; // R$ 10,00
 
 export const STORE_ORDER_TRANSITIONS = {
-  aguardando_pagamento: ['recebido', 'cancelado'],
+  // Pedido não pago NUNCA avança: só cancela/expira. 'recebido' nasce
+  // exclusivamente da confirmação de pagamento (webhook/reconciliação).
+  aguardando_pagamento: ['cancelado'],
   recebido: ['separando', 'cancelado'],
   separando: ['enviado', 'cancelado'],
   enviado: ['entregue'],
@@ -93,6 +95,10 @@ export async function ensureLojaVirtualSchema(client) {
       // 0048 (Carteira Segura PSP) é idempotente e roda sempre, no mesmo
       // padrão das migrações da loja de parceiros.
       await client.query(await readFile(join(__dirname, 'database/migrations/0048_carteira_segura_psp.sql'), 'utf8'));
+      // 0067 (Frente D) é idempotente (marcador protege mudanças únicas).
+      await client.query(await readFile(join(__dirname, 'database/migrations/0067_frente_d_loja_virtual.sql'), 'utf8')).catch((err) => {
+        console.error('[LojaVirtual 0067]', err.message || err);
+      });
     });
   }
   try { await schemaPromise; } catch (error) { schemaPromise = undefined; throw error; }
@@ -349,7 +355,10 @@ export function computeStoreOrderTotals({ items, deliveryFeeCents, coupon, freeA
     const minOrder = intCents(coupon.min_order_cents ?? coupon.minOrderCents ?? 0) || 0;
     const expiresAt = coupon.expires_at ?? coupon.expiresAt ?? null;
     const reference = now ? new Date(now).getTime() : Date.now();
+    const maxUses = coupon.max_uses ?? coupon.maxUses ?? null;
+    const usedCount = intCents(coupon.used_count ?? coupon.usedCount ?? 0) || 0;
     if (coupon.active === false) errors.push('Este cupom não está mais ativo.');
+    else if (maxUses !== null && maxUses !== undefined && usedCount >= Number(maxUses)) errors.push('Este cupom atingiu o limite de usos.');
     else if (expiresAt && new Date(expiresAt).getTime() <= reference) errors.push('Este cupom expirou.');
     else if (subtotalCents < minOrder) errors.push('O pedido não atingiu o valor mínimo deste cupom.');
     else if (type === 'percent') {
@@ -530,6 +539,7 @@ function serializeStore(row, { includePrivate = false } = {}) {
     description: row.description || '',
     deliveryConfig: row.delivery_config || {},
     status: row.status,
+    isDemo: row.is_demo === true,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -560,6 +570,7 @@ function serializeProduct(row, { includeCost = false } = {}) {
     photoUrl: row.photo_url || '',
     photos: Array.isArray(row.photos) ? row.photos : [],
     variations: Array.isArray(row.variations) ? row.variations : [],
+    variationCombinations: Array.isArray(row.variation_combinations) ? row.variation_combinations : [],
     active: row.active,
     sortOrder: row.sort_order,
     createdAt: row.created_at,
@@ -588,6 +599,7 @@ function serializeOrder(row) {
     status: row.status,
     paymentStatus: row.payment_status,
     trackingCode: row.tracking_code || null,
+    refundManual: row.refund_manual === true,
     statusHistory: Array.isArray(row.status_history) ? row.status_history : [],
     feePercent: row.fee_percent === null || row.fee_percent === undefined ? null : Number(row.fee_percent),
     feeCents: Number(row.fee_cents || 0),
@@ -606,11 +618,40 @@ function serializeOrder(row) {
 }
 
 function serializeCoupon(row) {
+  const value = Number(row.value);
   return {
     id: row.id, storeId: row.store_id, code: row.code,
-    discountType: row.discount_type, value: Number(row.value),
-    minOrderCents: Number(row.min_order_cents || 0), active: row.active,
+    discountType: row.discount_type, value,
+    valuePercent: row.discount_type === 'percent' ? value : null,
+    valueCents: row.discount_type === 'fixed' ? value : null,
+    minOrderCents: Number(row.min_order_cents || 0),
+    minSubtotalCents: Number(row.min_order_cents || 0),
+    maxUses: row.max_uses === null || row.max_uses === undefined ? null : Number(row.max_uses),
+    usedCount: Number(row.used_count || 0),
+    active: row.active,
     expiresAt: row.expires_at, createdAt: row.created_at,
+  };
+}
+
+function serializeAddress(row) {
+  const address = row.address || {};
+  return {
+    id: row.id, label: row.label, isDefault: row.is_default, createdAt: row.created_at,
+    // Flat (tela) + nested (compat) no mesmo payload.
+    street: address.street || '', number: address.number || '',
+    complement: address.complement || '', district: address.district || '',
+    city: address.city || '', state: address.state || '',
+    cep: address.zip || address.cep || '', zip: address.zip || address.cep || '',
+    address,
+  };
+}
+
+function serializeCart(row, storeSlug) {
+  return {
+    id: row.id, storeId: row.store_id, storeSlug: storeSlug || row.store_slug || null,
+    items: Array.isArray(row.items) ? row.items : [],
+    subtotalCents: Number(row.subtotal_cents || 0), status: row.status,
+    remindedAt: row.reminded_at, updatedAt: row.updated_at,
   };
 }
 
@@ -669,42 +710,191 @@ function normalizeVariations(value, priceCents) {
   });
 }
 
-// Encontra a opção escolhida num produto. Retorna {unitPriceCents,
-// variationLabel, variationStock} ou lança erro de validação.
-function resolveVariation(product, variationLabel) {
+// ===== Variações multi-grupo (tamanho+cor etc.) =====
+// Seleção estruturada: [{group, label}] (tela) — também aceita o label
+// composto legado "Tamanho: M · Cor: Azul" e o label simples "M".
+// Preço = base + soma dos deltas (+ delta da combinação, se houver).
+// Estoque: por combinação quando o produto tem variation_combinations;
+// senão, o menor estoque entre as opções escolhidas (cada opção baixa).
+export function parseVariationSelections(product, rawSelections, legacyLabel) {
   const variations = Array.isArray(product.variations) ? product.variations : [];
-  const basePrice = Number(product.price_cents);
-  if (!variations.length) {
-    return { unitPriceCents: basePrice, variationLabel: null, variationStock: null, groupName: null };
+  const selections = [];
+  if (Array.isArray(rawSelections)) {
+    for (const entry of rawSelections) {
+      const group = clean(entry?.group ?? entry?.name, 60);
+      const label = clean(entry?.label ?? entry?.option, 60);
+      if (group && label) selections.push({ group, label });
+    }
   }
-  const wanted = clean(variationLabel, 120).toLowerCase();
-  if (!wanted) throw error(400, `Escolha uma variação de "${product.name}".`, 'VARIATION_REQUIRED');
-  for (const group of variations) {
-    for (const option of group.options || []) {
-      if (String(option.label).toLowerCase() === wanted) {
-        return {
-          unitPriceCents: basePrice + Number(option.priceDeltaCents || 0),
-          variationLabel: option.label,
-          variationStock: option.stock === null || option.stock === undefined ? null : Number(option.stock),
-          groupName: group.name,
-        };
+  if (!selections.length && legacyLabel) {
+    const text = String(legacyLabel);
+    for (const part of text.split('·')) {
+      const match = part.match(/^\s*([^:]+):\s*(.+?)\s*$/);
+      if (match && variations.some((g) => g.name.toLowerCase() === match[1].trim().toLowerCase())) {
+        selections.push({ group: match[1].trim(), label: match[2].trim() });
+      }
+    }
+    if (!selections.length && variations.length === 1) {
+      selections.push({ group: variations[0].name, label: clean(text, 60) });
+    } else if (!selections.length && variations.length > 1) {
+      // Label simples antigo com vários grupos: casa a opção em cada grupo.
+      for (const group of variations) {
+        const option = (group.options || []).find(
+          (o) => String(o.label).toLowerCase() === clean(text, 60).toLowerCase(),
+        );
+        if (option) selections.push({ group: group.name, label: option.label });
       }
     }
   }
-  throw error(400, `Variação "${variationLabel}" não existe em "${product.name}".`, 'VARIATION_NOT_FOUND');
+  return selections;
 }
 
-// Ajusta o estoque de uma variação dentro do JSONB (delta negativo = baixa).
-function adjustVariationStock(variations, variationLabel, delta) {
-  if (!variationLabel || !Array.isArray(variations)) return variations;
-  return variations.map((group) => ({
-    ...group,
-    options: (group.options || []).map((option) => (
-      String(option.label).toLowerCase() === String(variationLabel).toLowerCase() && option.stock !== null && option.stock !== undefined
-        ? { ...option, stock: Math.max(0, Number(option.stock) + delta) }
-        : option
-    )),
-  }));
+export function combinationKey(selections) {
+  return [...selections]
+    .sort((a, b) => a.group.localeCompare(b.group))
+    .map((entry) => `${entry.group}=${entry.label}`)
+    .join('|');
+}
+
+export function normalizeVariationCombinations(value, variations) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw error(400, 'Combinações de variação inválidas.');
+  if (value.length > 200) throw error(400, 'Máximo de 200 combinações por produto.');
+  const groups = Array.isArray(variations) ? variations : [];
+  return value.map((combo) => {
+    const selections = parseVariationSelections({ variations: groups }, combo?.selections, null);
+    if (selections.length !== groups.length) {
+      throw error(400, 'Cada combinação precisa de uma opção de cada grupo de variação.');
+    }
+    for (const selection of selections) {
+      const group = groups.find((g) => g.name.toLowerCase() === selection.group.toLowerCase());
+      const option = group?.options?.find((o) => String(o.label).toLowerCase() === selection.label.toLowerCase());
+      if (!option) throw error(400, `Combinação inválida: "${selection.label}" não existe em "${selection.group}".`);
+      selection.group = group.name;
+      selection.label = option.label;
+    }
+    const stock = combo?.stock === null || combo?.stock === undefined ? null : intCents(combo.stock);
+    if (stock !== null && (!Number.isInteger(stock) || stock < 0)) throw error(400, 'Estoque de combinação inválido.');
+    const delta = intCents(combo?.priceDeltaCents ?? 0);
+    if (!Number.isInteger(delta)) throw error(400, 'Ajuste de preço de combinação inválido.');
+    return { key: combinationKey(selections), selections, stock, priceDeltaCents: delta };
+  });
+}
+
+// Resolve a seleção completa. Retorna preço unitário, label composto,
+// seleções normalizadas e estoque disponível da combinação/opções.
+export function resolveVariations(product, rawSelections, legacyLabel) {
+  const variations = Array.isArray(product.variations) ? product.variations : [];
+  const basePrice = Number(product.price_cents ?? product.priceCents);
+  if (!variations.length) {
+    return {
+      unitPriceCents: basePrice, variationLabel: null, variationSelections: [],
+      variationStock: null, combinationKey: null,
+    };
+  }
+  const selections = parseVariationSelections(product, rawSelections, legacyLabel);
+  const normalized = [];
+  let unitPriceCents = basePrice;
+  let variationStock = null;
+  for (const group of variations) {
+    const chosen = selections.find((entry) => entry.group.toLowerCase() === group.name.toLowerCase());
+    if (!chosen) {
+      throw error(400, `Escolha uma opção de "${group.name}" em "${product.name}".`, 'VARIATION_REQUIRED');
+    }
+    const option = (group.options || []).find(
+      (entry) => String(entry.label).toLowerCase() === chosen.label.toLowerCase(),
+    );
+    if (!option) {
+      throw error(400, `Variação "${chosen.label}" não existe em "${group.name}" de "${product.name}".`, 'VARIATION_NOT_FOUND');
+    }
+    normalized.push({ group: group.name, label: option.label });
+    unitPriceCents += Number(option.priceDeltaCents || 0);
+    if (option.stock !== null && option.stock !== undefined) {
+      const optionStock = Number(option.stock);
+      variationStock = variationStock === null ? optionStock : Math.min(variationStock, optionStock);
+    }
+  }
+  const key = combinationKey(normalized);
+  const combinations = Array.isArray(product.variation_combinations)
+    ? product.variation_combinations
+    : (Array.isArray(product.variationCombinations) ? product.variationCombinations : []);
+  let combo = null;
+  if (combinations.length) {
+    combo = combinations.find((entry) => entry.key === key
+      || combinationKey(entry.selections || []) === key) || null;
+    if (!combo) {
+      throw error(400, `A combinação escolhida não está disponível em "${product.name}".`, 'VARIATION_NOT_FOUND');
+    }
+    unitPriceCents += Number(combo.priceDeltaCents || 0);
+    if (combo.stock !== null && combo.stock !== undefined) variationStock = Number(combo.stock);
+  }
+  return {
+    unitPriceCents,
+    variationLabel: normalized.map((entry) => `${entry.group}: ${entry.label}`).join(' · '),
+    variationSelections: normalized,
+    variationStock,
+    combinationKey: combo ? key : null,
+  };
+}
+
+// Compat: label simples (testes/fluxos antigos).
+function resolveVariation(product, variationLabel) {
+  const resolved = resolveVariations(product, null, variationLabel);
+  return {
+    unitPriceCents: resolved.unitPriceCents,
+    variationLabel: resolved.variationLabel,
+    variationStock: resolved.variationStock,
+    groupName: resolved.variationSelections[0]?.group || null,
+  };
+}
+
+// Ajusta estoque das opções escolhidas (delta negativo = baixa).
+function adjustVariationStock(variations, selectionsOrLabel, delta) {
+  if (!Array.isArray(variations)) return variations;
+  const selections = Array.isArray(selectionsOrLabel)
+    ? selectionsOrLabel
+    : parseVariationSelections({ variations }, null, selectionsOrLabel);
+  if (!selections.length) return variations;
+  return variations.map((group) => {
+    const chosen = selections.find((entry) => entry.group.toLowerCase() === group.name.toLowerCase());
+    if (!chosen) return group;
+    return {
+      ...group,
+      options: (group.options || []).map((option) => (
+        String(option.label).toLowerCase() === chosen.label.toLowerCase()
+          && option.stock !== null && option.stock !== undefined
+          ? { ...option, stock: Math.max(0, Number(option.stock) + delta) }
+          : option
+      )),
+    };
+  });
+}
+
+function adjustCombinationStock(combinations, key, delta) {
+  if (!key || !Array.isArray(combinations)) return combinations;
+  return combinations.map((combo) => (
+    (combo.key === key || combinationKey(combo.selections || []) === key)
+      && combo.stock !== null && combo.stock !== undefined
+      ? { ...combo, stock: Math.max(0, Number(combo.stock) + delta) }
+      : combo
+  ));
+}
+
+// Foto: URL http(s) curta OU data URL de imagem completa (upload da tela,
+// até ~2 MB). Nunca trunca: inválida/grande demais = erro claro.
+export const MAX_PHOTO_DATA_URL_CHARS = 2_900_000;
+export function cleanPhotoUrl(value, fieldLabel = 'Foto') {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[a-z0-9+/=\s]+$/i.test(text)) {
+    if (text.length > MAX_PHOTO_DATA_URL_CHARS) {
+      throw error(400, `${fieldLabel} passa de 2 MB. Escolha uma imagem menor.`, 'PHOTO_TOO_LARGE');
+    }
+    return text.replace(/\s+/g, '');
+  }
+  if (/^https?:\/\/[^\s<>"]+$/.test(text) && text.length <= 500) return text;
+  if (/^\/[a-z0-9/_.-]+$/i.test(text) && text.length <= 500) return text;
+  throw error(400, `${fieldLabel} inválida: envie uma imagem (JPG, PNG ou WebP até 2 MB) ou uma URL válida.`, 'PHOTO_INVALID');
 }
 
 async function loadStoreAddons(client, storeId) {
@@ -739,11 +929,138 @@ async function clientAddonStatus(client, userId, commercialCode) {
   if (!exists.rows[0]?.reg) return null;
   const result = await client.query(
     `SELECT status FROM public.client_addons
-     WHERE user_id = $1 AND addon_code = $2 AND status IN ('pendente', 'active', 'paused')
+     WHERE user_id = $1 AND addon_code = $2
+       AND status IN ('pendente', 'active', 'paused', 'aguardando_autorizacao', 'suspenso', 'past_due')
      ORDER BY created_at DESC LIMIT 1`,
     [userId, commercialCode],
   ).catch(() => ({ rows: [] }));
   return result.rows[0]?.status || null;
+}
+
+// ===== Gate da loja: add-on Loja Virtual ativo OU plano que inclui =====
+// Plano Business inclui catalog+orders (entitlements da Frente C); os
+// demais planos precisam do add-on 'addon-loja-virtual' (R$ 79/mês) ativo
+// e pago. Pausado/cancelado/inadimplente = vitrine fora, dados preservados.
+export const STORE_GATE_ADDON_CODE = 'addon-loja-virtual';
+export const STORE_GATE_PLAN_IDS = ['business'];
+
+export async function storeEntitlement(client, ownerUserId) {
+  const [addonStatus, planId] = await Promise.all([
+    clientAddonStatus(client, ownerUserId, STORE_GATE_ADDON_CODE),
+    ownerPlanId(client, ownerUserId),
+  ]);
+  const viaAddon = addonStatus === 'active';
+  const viaPlan = STORE_GATE_PLAN_IDS.includes(planId);
+  return {
+    entitled: viaAddon || viaPlan,
+    via: viaAddon ? 'addon' : viaPlan ? 'plano' : null,
+    addonStatus,
+    planId,
+    commercialCode: STORE_GATE_ADDON_CODE,
+  };
+}
+
+function storeGateError(entitlement) {
+  const err = error(
+    402,
+    'A loja virtual é um add-on pago (R$ 79/mês) ou vem incluída no plano Business. Contrate para criar/abrir sua loja — seus dados ficam preservados.',
+    'STORE_ADDON_REQUIRED',
+  );
+  err.commercialCode = STORE_GATE_ADDON_CODE;
+  err.clientAddonStatus = entitlement?.addonStatus || null;
+  return err;
+}
+
+// Frete grátis: fonte única = add-on 'frete-gratis' ligado + config.
+// delivery_config.freeAboveCents é legado (migrado na 0067) e não manda.
+export function effectiveFreeAboveCents(addons) {
+  const addon = addons?.['frete-gratis'];
+  if (!addon?.enabled) return null;
+  const value = addon.config?.freeAboveCents;
+  return value === null || value === undefined ? null : Number(value);
+}
+
+// Aviso WhatsApp da loja: grava na fila (bot ligado + número) e devolve
+// se entrou. O envio automático depende do número conectado; a fila é
+// visível no painel do lojista e no Admin.
+async function queueStoreWhatsapp(client, store, { orderId = null, kind, message }) {
+  try {
+    const addons = await loadStoreAddons(client, store.id);
+    const bot = addons['bot-whatsapp'];
+    const phone = String(bot?.config?.phone || '').replace(/\D/g, '');
+    if (!bot?.enabled || phone.length < 10) return false;
+    await safeQuery(
+      client,
+      `INSERT INTO public.store_whatsapp_outbox(store_id, order_id, phone, message, kind)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [store.id, orderId, phone, message, kind],
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Descongela saques quando a dívida zera (chargeback resolvido/pago).
+async function maybeUnfreezeWithdrawals(client, storeId) {
+  const store = (await client.query(
+    'SELECT withdrawals_frozen, frozen_reason FROM public.virtual_stores WHERE id = $1',
+    [storeId],
+  )).rows[0];
+  if (!store?.withdrawals_frozen) return false;
+  if (!String(store.frozen_reason || '').includes('Contestação')) return false;
+  const snapshot = await storeWalletSnapshot(client, storeId);
+  if (snapshot.balances.debtCents > 0) return false;
+  await client.query(
+    'UPDATE public.virtual_stores SET withdrawals_frozen = FALSE, frozen_reason = NULL, updated_at = NOW() WHERE id = $1',
+    [storeId],
+  );
+  return true;
+}
+
+// Recuperação de carrinho: carrinhos abertos há mais que o delay do
+// add-on geram lembrete real (notificação in-app do comprador) uma vez.
+export async function runStoreCartRecoverySweep(client, { limit = 100 } = {}) {
+  const carts = (await client.query(
+    `SELECT c.*, s.name AS store_name, s.slug AS store_slug,
+            a.config AS addon_config, a.enabled AS addon_enabled
+     FROM public.store_carts c
+     JOIN public.virtual_stores s ON s.id = c.store_id
+     JOIN public.virtual_store_addons a
+       ON a.store_id = c.store_id AND a.addon_code = 'recuperacao-carrinho'
+     WHERE c.status = 'aberto' AND a.enabled = TRUE
+       AND jsonb_array_length(c.items) > 0
+     ORDER BY c.updated_at ASC LIMIT $1`,
+    [limit],
+  ).catch(() => ({ rows: [] }))).rows;
+  let reminded = 0;
+  for (const cart of carts) {
+    const delayHours = Math.min(72, Math.max(1, Number(cart.addon_config?.delayHours) || 2));
+    const ageMs = Date.now() - new Date(cart.updated_at).getTime();
+    if (ageMs < delayHours * 60 * 60 * 1000) continue;
+    // Add-on comercial precisa estar ativo/pago para o lembrete sair.
+    const owner = (await client.query(
+      'SELECT owner_user_id FROM public.virtual_stores WHERE id = $1', [cart.store_id],
+    )).rows[0];
+    const status = owner
+      ? await clientAddonStatus(client, owner.owner_user_id, STORE_ADDON_COMMERCIAL_CODES['recuperacao-carrinho'])
+      : null;
+    if (status !== 'active') continue;
+    await safeQuery(
+      client,
+      `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'info')`,
+      [
+        cart.user_id, 'Seu carrinho está esperando',
+        `Você deixou itens no carrinho da loja ${cart.store_name} (${formatBrl(cart.subtotal_cents)}). Finalize quando quiser: /loja-virtual/${cart.store_slug}/carrinho`,
+      ],
+    );
+    await client.query(
+      "UPDATE public.store_carts SET status = 'lembrado', reminded_at = NOW(), updated_at = NOW() WHERE id = $1",
+      [cart.id],
+    );
+    reminded += 1;
+  }
+  return { checked: carts.length, reminded };
 }
 
 // Query auxiliar que nunca derruba a transação principal: usa SAVEPOINT,
@@ -802,21 +1119,47 @@ async function restoreOrderStock(client, order) {
   const byProduct = new Map();
   for (const item of items) {
     if (!item.productId) continue;
-    const current = byProduct.get(item.productId) || { qty: 0, variations: [] };
+    const current = byProduct.get(item.productId) || { qty: 0, variations: [], combinations: [] };
     current.qty += Number(item.qty || 0);
-    if (item.variationLabel) current.variations.push({ label: item.variationLabel, qty: Number(item.qty || 0) });
+    const selections = Array.isArray(item.variationSelections) && item.variationSelections.length
+      ? item.variationSelections
+      : (item.variationLabel ? item.variationLabel : null);
+    if (selections) current.variations.push({ selections, qty: Number(item.qty || 0) });
+    if (item.combinationKey) current.combinations.push({ key: item.combinationKey, qty: Number(item.qty || 0) });
     byProduct.set(item.productId, current);
   }
   for (const [productId, aggregate] of byProduct) {
-    const product = (await client.query('SELECT variations FROM public.store_products WHERE id = $1 FOR UPDATE', [productId])).rows[0];
+    const product = (await client.query(
+      'SELECT variations, variation_combinations FROM public.store_products WHERE id = $1 FOR UPDATE',
+      [productId],
+    )).rows[0];
     if (!product) continue;
     let variations = Array.isArray(product.variations) ? product.variations : [];
-    for (const variation of aggregate.variations) variations = adjustVariationStock(variations, variation.label, variation.qty);
+    for (const variation of aggregate.variations) {
+      variations = adjustVariationStock(variations, variation.selections, variation.qty);
+    }
+    let combinations = Array.isArray(product.variation_combinations) ? product.variation_combinations : [];
+    for (const combo of aggregate.combinations) {
+      combinations = adjustCombinationStock(combinations, combo.key, combo.qty);
+    }
     await client.query(
-      'UPDATE public.store_products SET stock = stock + $2, variations = $3, updated_at = NOW() WHERE id = $1',
-      [productId, aggregate.qty, JSON.stringify(variations)],
+      'UPDATE public.store_products SET stock = stock + $2, variations = $3, variation_combinations = $4, updated_at = NOW() WHERE id = $1',
+      [productId, aggregate.qty, JSON.stringify(variations), JSON.stringify(combinations)],
     );
   }
+}
+
+// Cupom: uso conta na confirmação do pagamento; estorno/cancelamento
+// de pedido pago devolve o uso.
+async function adjustCouponUsage(client, order, delta) {
+  if (!order.coupon_code) return;
+  await safeQuery(
+    client,
+    `UPDATE public.store_coupons
+     SET used_count = GREATEST(0, used_count + $3), updated_at = NOW()
+     WHERE store_id = $1 AND code = $2`,
+    [order.store_id, order.coupon_code, delta],
+  );
 }
 
 // Estorna o ledger de um pedido pago: antecipa a liberação dos lançamentos
@@ -888,6 +1231,7 @@ async function applyChargebackMirror(client, order, { provider, externalRef } = 
     [order.store_id],
   );
   await restoreOrderStock(client, order);
+  await adjustCouponUsage(client, order, -1);
   await safeQuery(
     client,
     `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1, $2, $3, 'payment')`,
@@ -923,13 +1267,13 @@ async function applyChargebackReversalMirror(client, order, { provider, external
      WHERE id = $1`,
     [order.id, JSON.stringify([historyEntry('chargeback_revertido', 'psp', {})])],
   );
-  const snapshot = await storeWalletSnapshot(client, order.store_id);
-  if (snapshot.balances.debtCents <= 0) {
-    await client.query(
-      'UPDATE public.virtual_stores SET withdrawals_frozen = FALSE, frozen_reason = NULL, updated_at = NOW() WHERE id = $1',
-      [order.store_id],
-    );
-  }
+  await maybeUnfreezeWithdrawals(client, order.store_id).catch(() => false);
+  await safeQuery(
+    client,
+    `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'payment')`,
+    [order.owner_user_id, 'Contestação vencida',
+      `A contestação do pedido ${order.public_code} foi revertida e o valor voltou para a sua carteira.`],
+  );
   return true;
 }
 
@@ -971,6 +1315,7 @@ async function applyOrderCancellation(client, order, { by, refundInfo }) {
   if (wasPaid) {
     await reverseOrderLedger(client, order);
     await restoreOrderStock(client, order);
+    await adjustCouponUsage(client, order, -1);
   }
   const history = historyEntry('cancelado', by, {
     paymentStatus: wasPaid ? 'estornado' : 'falhou',
@@ -979,9 +1324,11 @@ async function applyOrderCancellation(client, order, { by, refundInfo }) {
   await client.query(
     `UPDATE public.virtual_store_orders
      SET status = 'cancelado', payment_status = $2,
+         refund_manual = CASE WHEN $4 THEN TRUE ELSE refund_manual END,
          status_history = COALESCE(status_history, '[]'::jsonb) || $3::jsonb, updated_at = NOW()
      WHERE id = $1`,
-    [order.id, wasPaid ? 'estornado' : 'falhou', JSON.stringify([history])],
+    [order.id, wasPaid ? 'estornado' : 'falhou', JSON.stringify([history]),
+      wasPaid && refundInfo?.refundManual === true],
   );
   if (order.commercial_order_id) {
     await client.query(
@@ -1023,7 +1370,13 @@ export async function confirmVirtualStoreOrderPayment(client, { commercialOrderI
   for (const item of items) {
     const aggregate = byProduct.get(item.productId) || { qty: 0, variations: [] };
     aggregate.qty += Number(item.qty || 0);
-    if (item.variationLabel) aggregate.variations.push({ label: item.variationLabel, qty: Number(item.qty || 0) });
+    if (item.variationLabel || item.variationSelections?.length) {
+      aggregate.variations.push({
+        selections: item.variationSelections?.length ? item.variationSelections : null,
+        label: item.variationLabel || null,
+        qty: Number(item.qty || 0),
+      });
+    }
     byProduct.set(item.productId, aggregate);
   }
   const products = new Map();
@@ -1033,7 +1386,7 @@ export async function confirmVirtualStoreOrderPayment(client, { commercialOrderI
     if (product && !shortage) {
       for (const variation of aggregate.variations) {
         const resolved = (() => {
-          try { return resolveVariation(product, variation.label); } catch { return null; }
+          try { return resolveVariations(product, variation.selections, variation.label); } catch { return null; }
         })();
         if (!resolved || (resolved.variationStock !== null && resolved.variationStock < variation.qty)) shortage = true;
       }
@@ -1041,7 +1394,7 @@ export async function confirmVirtualStoreOrderPayment(client, { commercialOrderI
     if (shortage) {
       await client.query(
         `UPDATE public.virtual_store_orders
-         SET status = 'cancelado', payment_status = 'falhou',
+         SET status = 'cancelado', payment_status = 'falhou', refund_manual = TRUE,
              status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
          WHERE id = $1`,
         [order.id, JSON.stringify([historyEntry('cancelado', 'sistema', { reason: 'estoque_insuficiente', refundManual: true, paymentId: paymentId || null })])],
@@ -1055,10 +1408,19 @@ export async function confirmVirtualStoreOrderPayment(client, { commercialOrderI
   for (const [productId, aggregate] of byProduct) {
     const product = products.get(productId);
     let variations = Array.isArray(product.variations) ? product.variations : [];
-    for (const variation of aggregate.variations) variations = adjustVariationStock(variations, variation.label, -variation.qty);
+    let combinations = Array.isArray(product.variation_combinations) ? product.variation_combinations : [];
+    for (const variation of aggregate.variations) {
+      variations = adjustVariationStock(variations, variation.selections || variation.label, -variation.qty);
+      const resolved = (() => {
+        try { return resolveVariations(product, variation.selections, variation.label); } catch { return null; }
+      })();
+      if (resolved?.combinationKey) {
+        combinations = adjustCombinationStock(combinations, resolved.combinationKey, -variation.qty);
+      }
+    }
     await client.query(
-      'UPDATE public.store_products SET stock = stock - $2, variations = $3, updated_at = NOW() WHERE id = $1',
-      [productId, aggregate.qty, JSON.stringify(variations)],
+      'UPDATE public.store_products SET stock = stock - $2, variations = $3, variation_combinations = $4, updated_at = NOW() WHERE id = $1',
+      [productId, aggregate.qty, JSON.stringify(variations), JSON.stringify(combinations)],
     );
   }
 
@@ -1151,6 +1513,18 @@ export async function confirmVirtualStoreOrderPayment(client, { commercialOrderI
     [commercialOrderId],
   );
 
+  await adjustCouponUsage(client, order, 1);
+  await safeQuery(
+    client,
+    `UPDATE public.store_carts SET status = 'convertido', updated_at = NOW()
+     WHERE user_id = $1 AND store_id = $2 AND status IN ('aberto', 'lembrado')`,
+    [order.buyer_user_id, order.store_id],
+  );
+  await queueStoreWhatsapp(client, { id: order.store_id }, {
+    orderId: order.id, kind: 'novo_pedido',
+    message: `Novo pedido pago na sua loja: ${order.public_code} (${formatBrl(order.total_cents)}). Prepare a separação no painel Minha loja.`,
+  });
+  await maybeUnfreezeWithdrawals(client, order.store_id).catch(() => false);
   await safeQuery(
     client,
     `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1, $2, $3, 'payment'), ($4, $5, $6, 'payment')`,
@@ -1191,6 +1565,14 @@ export async function handleVirtualStoreMpPaymentUpdate(client, { commercialOrde
   const status = parsed.status;
 
   if (status === 'approved') {
+    // Disputa vencida: o MP reaprova o pagamento após o chargeback.
+    if (order.psp_status === 'chargeback') {
+      const reversed = await applyChargebackReversalMirror(client, order, {
+        provider: 'mercadopago', externalRef: String(paymentId || ''),
+      });
+      if (reversed) await adjustCouponUsage(client, order, 1);
+      return { ok: true, orderId: order.id, chargebackReversed: reversed };
+    }
     if (order.payment_status === 'pago') return { ok: true, already_processed: true, orderId: order.id };
     return confirmVirtualStoreOrderPayment(client, {
       commercialOrderId,
@@ -1206,14 +1588,38 @@ export async function handleVirtualStoreMpPaymentUpdate(client, { commercialOrde
     if (order.payment_status !== 'pago') return { ok: true, already_processed: true, orderId: order.id };
     await reverseOrderLedger(client, order, { provider: 'mercadopago', externalRef: String(paymentId || '') });
     await restoreOrderStock(client, order);
+    await adjustCouponUsage(client, order, -1);
     await client.query(
       `UPDATE public.virtual_store_orders
        SET status = 'cancelado', payment_status = 'estornado', psp_status = 'estornado',
+           refund_manual = FALSE,
            status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
        WHERE id = $1`,
       [order.id, JSON.stringify([historyEntry('cancelado', 'psp', { reason: 'estorno_mp' })])],
     );
+    await safeQuery(
+      client,
+      `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'payment'), ($4,$5,$6,'payment')`,
+      [
+        order.owner_user_id, 'Venda estornada',
+        `O pedido ${order.public_code} foi estornado pelo Mercado Pago e o valor saiu da sua carteira.`,
+        order.buyer_user_id, 'Pedido estornado',
+        `O pagamento do pedido ${order.public_code} foi estornado. O valor volta para a forma de pagamento original.`,
+      ],
+    );
     return { ok: true, orderId: order.id, refunded: true };
+  }
+  if (status === 'partially_refunded') {
+    // Estorno parcial não reverte o ledger sozinho (valor parcial exige
+    // conferência): marca para o Admin resolver na fila de estornos.
+    await client.query(
+      `UPDATE public.virtual_store_orders
+       SET psp_status = 'estorno_parcial', refund_manual = TRUE,
+           status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
+       WHERE id = $1`,
+      [order.id, JSON.stringify([historyEntry('estorno_parcial', 'psp', { paymentId: paymentId || null })])],
+    );
+    return { ok: true, orderId: order.id, partiallyRefunded: true };
   }
   if (status === 'charged_back') {
     const applied = await applyChargebackMirror(client, order, { provider: 'mercadopago', externalRef: String(paymentId || '') });
@@ -1225,6 +1631,91 @@ export async function handleVirtualStoreMpPaymentUpdate(client, { commercialOrde
     [order.id, status || null],
   );
   return { ok: true, orderId: order.id, pspStatus: status };
+}
+
+// Resolve itens do carrinho/pedido: produto, variações multi-grupo,
+// estoque por combinação e totais com cupom/frete da fonte única.
+// Usado pelo quote (carrinho mostra desconto antes de fechar) e pelo
+// pedido — o que a tela promete é o que o servidor cobra.
+async function resolveCartTotals(client, store, { rawItems, couponCode, deliveryMode }) {
+  const deliveryConfig = normalizeDeliveryConfig(store.delivery_config || {});
+  const productIds = [...new Set(rawItems.map((item) => String(item.productId || '')).filter(isUuid))];
+  if (productIds.length !== new Set(rawItems.map((item) => String(item.productId || ''))).size) {
+    throw error(400, 'Um dos itens do pedido é inválido.');
+  }
+  const productRows = (await client.query(
+    'SELECT * FROM public.store_products WHERE store_id = $1 AND id = ANY($2::uuid[]) AND active = TRUE',
+    [store.id, productIds],
+  )).rows;
+  const productById = new Map(productRows.map((row) => [row.id, row]));
+  const orderItems = [];
+  const stockDemand = new Map();
+  for (const raw of rawItems) {
+    const product = productById.get(String(raw.productId));
+    if (!product) {
+      const err = error(404, 'Um dos produtos não está mais disponível nesta loja.', 'PRODUCT_UNAVAILABLE');
+      throw err;
+    }
+    const qty = intCents(raw.qty ?? raw.quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99) {
+      throw error(400, `Quantidade inválida para "${product.name}".`);
+    }
+    const resolved = resolveVariations(product, raw.variationSelections, raw.variationLabel);
+    const demand = stockDemand.get(product.id) || { total: 0, variations: new Map() };
+    demand.total += qty;
+    if (resolved.variationLabel) {
+      demand.variations.set(resolved.variationLabel, (demand.variations.get(resolved.variationLabel) || 0) + qty);
+      if (resolved.variationStock !== null
+        && demand.variations.get(resolved.variationLabel) > resolved.variationStock) {
+        const err = error(
+          409,
+          `Estoque insuficiente de "${product.name}" (${resolved.variationLabel}).`,
+          'INSUFFICIENT_STOCK',
+        );
+        err.productId = product.id;
+        err.variationLabel = resolved.variationLabel;
+        throw err;
+      }
+    }
+    if (demand.total > Number(product.stock)) {
+      const err = error(409, `Estoque insuficiente de "${product.name}".`, 'INSUFFICIENT_STOCK');
+      err.productId = product.id;
+      throw err;
+    }
+    stockDemand.set(product.id, demand);
+    orderItems.push({
+      productId: product.id,
+      slug: product.slug,
+      name: product.name,
+      variationLabel: resolved.variationLabel,
+      variationSelections: resolved.variationSelections,
+      combinationKey: resolved.combinationKey,
+      unitPriceCents: resolved.unitPriceCents,
+      qty,
+      photoUrl: product.photo_url || '',
+      lineTotalCents: resolved.unitPriceCents * qty,
+    });
+  }
+  const addons = await loadStoreAddons(client, store.id);
+  let coupon = null;
+  if (couponCode) {
+    if (!addons.cupons?.enabled) {
+      throw error(400, 'Esta loja não aceita cupons no momento.', 'COUPONS_DISABLED');
+    }
+    coupon = (await client.query(
+      'SELECT * FROM public.store_coupons WHERE store_id = $1 AND code = $2',
+      [store.id, couponCode],
+    )).rows[0] || null;
+    if (!coupon) throw error(400, 'Cupom não encontrado nesta loja.', 'COUPON_NOT_FOUND');
+  }
+  const totals = computeStoreOrderTotals({
+    items: orderItems,
+    deliveryFeeCents: deliveryConfig.deliveryFeeCents,
+    coupon,
+    freeAboveCents: effectiveFreeAboveCents(addons),
+    deliveryMode,
+  });
+  return { orderItems, totals, coupon, addons, deliveryConfig };
 }
 
 // ===== Handler HTTP =====
@@ -1299,7 +1790,7 @@ function validateDeliveryAddress(address) {
   if (!city) missing.push('cidade');
   if (!state) missing.push('UF');
   if (missing.length) throw error(400, `Endereço de entrega incompleto: informe ${missing.join(', ')}.`);
-  return { street, number, district, city, state, zip, complement };
+  return { street, number, district, city, state, zip, cep: zip, complement };
 }
 
 export async function handleLojaVirtualApi(req, res, url, deps) {
@@ -1343,12 +1834,17 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
     const publicProductMatch = pathname.match(/^\/api\/loja-virtual\/stores\/([a-z0-9-]+)\/products\/([a-z0-9-]+)$/);
     if (publicProductMatch && req.method === 'GET') {
       const result = await client.query(
-        `SELECT p.* FROM public.store_products p
+        `SELECT p.*, s.owner_user_id AS store_owner_user_id, s.is_demo AS store_is_demo
+         FROM public.store_products p
          JOIN public.virtual_stores s ON s.id = p.store_id
          WHERE s.slug = $1 AND p.slug = $2 AND p.active = TRUE AND s.status = 'active'`,
         [publicProductMatch[1], publicProductMatch[2]],
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Produto não encontrado.' });
+      if (!result.rows[0].store_is_demo) {
+        const entitlement = await storeEntitlement(client, result.rows[0].store_owner_user_id);
+        if (!entitlement.entitled) return json(res, 404, { error: 'Produto não encontrado.' });
+      }
       return json(res, 200, { product: serializeProduct(result.rows[0]) });
     }
 
@@ -1359,6 +1855,13 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         [publicStoreMatch[1]],
       )).rows[0];
       if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      if (!store.is_demo) {
+        const entitlement = await storeEntitlement(client, store.owner_user_id);
+        if (!entitlement.entitled) {
+          return json(res, 404, { error: 'Loja não encontrada.', code: 'STORE_SUSPENDED' });
+        }
+      }
+      const storeAddons = await loadStoreAddons(client, store.id);
       const [categories, products, template] = await Promise.all([
         client.query('SELECT * FROM public.store_categories WHERE store_id = $1 AND active = TRUE ORDER BY sort_order, name', [store.id]),
         client.query('SELECT * FROM public.store_products WHERE store_id = $1 AND active = TRUE ORDER BY sort_order, name', [store.id]),
@@ -1366,8 +1869,21 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
           ? client.query('SELECT slug, name, palette, card_layout, icon_set, hero_style, cover_photo_url FROM public.virtual_store_templates WHERE slug = $1', [store.template_slug])
           : Promise.resolve({ rows: [] }),
       ]);
+      const publicStore = serializeStore(store);
+      // Fonte única do frete grátis: o que a tela promete é o que o
+      // servidor cobra (add-on ligado + valor; senão, sem promessa).
+      publicStore.deliveryConfig = {
+        ...normalizeDeliveryConfig(store.delivery_config || {}),
+        freeAboveCents: effectiveFreeAboveCents(storeAddons),
+      };
       return json(res, 200, {
-        store: serializeStore(store),
+        store: publicStore,
+        addons: {
+          couponsEnabled: storeAddons.cupons?.enabled === true,
+          freeAboveCents: effectiveFreeAboveCents(storeAddons),
+          whatsappPhone: storeAddons['bot-whatsapp']?.enabled
+            ? String(storeAddons['bot-whatsapp'].config?.phone || '') : '',
+        },
         template: template.rows[0] ? {
           slug: template.rows[0].slug, name: template.rows[0].name, palette: template.rows[0].palette || {},
           cardLayout: template.rows[0].card_layout, iconSet: template.rows[0].icon_set,
@@ -1375,6 +1891,45 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         } : null,
         categories: categories.rows.map(serializeCategory),
         products: products.rows.map((row) => serializeProduct(row)),
+      });
+    }
+
+    // Quote do carrinho: valida cupom/estoque/variações e devolve os
+    // totais reais (desconto visível ANTES de fechar). Sem login.
+    const quoteMatch = pathname.match(/^\/api\/loja-virtual\/stores\/([a-z0-9-]+)\/quote$/);
+    if (quoteMatch && req.method === 'POST') {
+      const body = await readJson(req);
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      if (!rawItems.length || rawItems.length > 50) {
+        return json(res, 400, { error: 'O carrinho precisa de 1 a 50 itens.' });
+      }
+      const store = (await client.query(
+        "SELECT * FROM public.virtual_stores WHERE slug = $1 AND status = 'active'",
+        [quoteMatch[1]],
+      )).rows[0];
+      if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      if (!store.is_demo) {
+        const entitlement = await storeEntitlement(client, store.owner_user_id);
+        if (!entitlement.entitled) return json(res, 404, { error: 'Loja não encontrada.', code: 'STORE_SUSPENDED' });
+      }
+      const deliveryMode = body.delivery?.mode === 'retirada' || body.deliveryMode === 'retirada'
+        ? 'retirada' : 'entrega';
+      const couponCode = clean(body.couponCode, 40).toUpperCase() || null;
+      const { orderItems, totals, addons } = await resolveCartTotals(client, store, {
+        rawItems, couponCode, deliveryMode,
+      });
+      if (totals.errors.length) {
+        return json(res, 400, { error: totals.errors[0], errors: totals.errors, code: 'COUPON_INVALID' });
+      }
+      return json(res, 200, {
+        items: orderItems,
+        subtotalCents: totals.subtotalCents,
+        discountCents: totals.discountCents,
+        deliveryFeeCents: totals.deliveryFeeCents,
+        totalCents: totals.totalCents,
+        couponCode: totals.discountCents > 0 ? couponCode : null,
+        freeAboveCents: effectiveFreeAboveCents(addons),
+        isDemo: store.is_demo === true,
       });
     }
 
@@ -1395,7 +1950,17 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
 
       const store = (await client.query('SELECT * FROM public.virtual_stores WHERE slug = $1', [storeSlug])).rows[0];
       if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      if (store.is_demo) {
+        return json(res, 409, {
+          error: 'Esta é a loja de exemplo da Nextia: dá para navegar e montar o carrinho, mas a compra fica desativada.',
+          code: 'STORE_DEMO',
+        });
+      }
       if (store.status !== 'active') return json(res, 409, { error: 'Esta loja está pausada no momento.', code: 'STORE_PAUSED' });
+      const entitlement = await storeEntitlement(client, store.owner_user_id);
+      if (!entitlement.entitled) {
+        return json(res, 409, { error: 'Esta loja está temporariamente fora do ar.', code: 'STORE_SUSPENDED' });
+      }
 
       const { settings: orderSettings, rules: orderRules } = await loadFeeContext(client);
 
@@ -1405,71 +1970,8 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       }
       const address = deliveryMode === 'entrega' ? validateDeliveryAddress(body.delivery?.address) : null;
 
-      // Produtos, variações e estoque (validação; a baixa é na confirmação).
-      const productIds = [...new Set(rawItems.map((item) => String(item.productId || '')).filter(isUuid))];
-      if (productIds.length !== new Set(rawItems.map((item) => String(item.productId || ''))).size) {
-        return json(res, 400, { error: 'Um dos itens do pedido é inválido.' });
-      }
-      const productRows = (await client.query(
-        'SELECT * FROM public.store_products WHERE store_id = $1 AND id = ANY($2::uuid[]) AND active = TRUE',
-        [store.id, productIds],
-      )).rows;
-      const productById = new Map(productRows.map((row) => [row.id, row]));
-
-      const orderItems = [];
-      const stockDemand = new Map();
-      for (const raw of rawItems) {
-        const product = productById.get(String(raw.productId));
-        if (!product) return json(res, 404, { error: 'Um dos produtos não está mais disponível nesta loja.', code: 'PRODUCT_UNAVAILABLE' });
-        const qty = intCents(raw.qty ?? raw.quantity);
-        if (!Number.isInteger(qty) || qty < 1 || qty > 99) return json(res, 400, { error: `Quantidade inválida para "${product.name}".` });
-        const resolved = resolveVariation(product, raw.variationLabel);
-        const demand = stockDemand.get(product.id) || { total: 0, variations: new Map() };
-        demand.total += qty;
-        if (resolved.variationLabel) {
-          demand.variations.set(resolved.variationLabel, (demand.variations.get(resolved.variationLabel) || 0) + qty);
-          if (resolved.variationStock !== null && demand.variations.get(resolved.variationLabel) > resolved.variationStock) {
-            return json(res, 409, { error: `Estoque insuficiente de "${product.name}" (${resolved.variationLabel}).`, code: 'INSUFFICIENT_STOCK', productId: product.id, variationLabel: resolved.variationLabel });
-          }
-        }
-        if (demand.total > Number(product.stock)) {
-          return json(res, 409, { error: `Estoque insuficiente de "${product.name}".`, code: 'INSUFFICIENT_STOCK', productId: product.id });
-        }
-        stockDemand.set(product.id, demand);
-        orderItems.push({
-          productId: product.id,
-          slug: product.slug,
-          name: product.name,
-          variationLabel: resolved.variationLabel,
-          variationGroup: resolved.groupName,
-          unitPriceCents: resolved.unitPriceCents,
-          qty,
-          photoUrl: product.photo_url || '',
-          lineTotalCents: resolved.unitPriceCents * qty,
-        });
-      }
-
-      // Add-ons da loja: cupom e frete grátis só com o add-on ativo.
-      const addons = await loadStoreAddons(client, store.id);
-      let coupon = null;
-      if (couponCode) {
-        if (!addons.cupons?.enabled) return json(res, 400, { error: 'Esta loja não aceita cupons no momento.', code: 'COUPONS_DISABLED' });
-        coupon = (await client.query(
-          'SELECT * FROM public.store_coupons WHERE store_id = $1 AND code = $2',
-          [store.id, couponCode],
-        )).rows[0] || null;
-        if (!coupon) return json(res, 400, { error: 'Cupom não encontrado nesta loja.', code: 'COUPON_NOT_FOUND' });
-      }
-      const freeAboveCents = addons['frete-gratis']?.enabled
-        ? (addons['frete-gratis'].config?.freeAboveCents ?? deliveryConfig.freeAboveCents ?? null)
-        : null;
-
-      const totals = computeStoreOrderTotals({
-        items: orderItems,
-        deliveryFeeCents: deliveryConfig.deliveryFeeCents,
-        coupon,
-        freeAboveCents,
-        deliveryMode,
+      const { orderItems, totals } = await resolveCartTotals(client, store, {
+        rawItems, couponCode, deliveryMode,
       });
       if (totals.errors.length) return json(res, 400, { error: totals.errors[0], errors: totals.errors });
       if (totals.totalCents <= 0) return json(res, 400, { error: 'O total do pedido precisa ser maior que zero.' });
@@ -1699,7 +2201,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         [profile.id],
       );
       return json(res, 200, {
-        addresses: result.rows.map((row) => ({ id: row.id, label: row.label, address: row.address || {}, isDefault: row.is_default, createdAt: row.created_at })),
+        addresses: result.rows.map((row) => serializeAddress(row)),
       });
     }
 
@@ -1707,7 +2209,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       const profile = await requireProfile(deps, req, client, res);
       if (!profile) return;
       const body = await readJson(req);
-      const address = validateDeliveryAddress(body.address);
+      const address = validateDeliveryAddress(body.address || body);
       const isDefault = body.isDefault === true;
       await client.query('BEGIN');
       try {
@@ -1719,7 +2221,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         );
         await client.query('COMMIT');
         const row = result.rows[0];
-        return json(res, 201, { address: { id: row.id, label: row.label, address: row.address, isDefault: row.is_default } });
+        return json(res, 201, { address: serializeAddress(row) });
       } catch (cause) {
         await client.query('ROLLBACK');
         throw cause;
@@ -1736,7 +2238,9 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         [addressMatch[1], profile.id],
       )).rows[0];
       if (!current) return json(res, 404, { error: 'Endereço não encontrado.' });
-      const address = body.address ? validateDeliveryAddress(body.address) : current.address;
+      const address = (body.address || body.street || body.city)
+        ? validateDeliveryAddress(body.address || body)
+        : current.address;
       const isDefault = body.isDefault === undefined ? current.is_default : body.isDefault === true;
       await client.query('BEGIN');
       try {
@@ -1748,7 +2252,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         );
         await client.query('COMMIT');
         const row = result.rows[0];
-        return json(res, 200, { address: { id: row.id, label: row.label, address: row.address, isDefault: row.is_default } });
+        return json(res, 200, { address: serializeAddress(row) });
       } catch (cause) {
         await client.query('ROLLBACK');
         throw cause;
@@ -1763,6 +2267,75 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         [addressMatch[1], profile.id],
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Endereço não encontrado.' });
+      return json(res, 200, { deleted: true });
+    }
+
+    // Carrinho persistido no servidor (recuperação de carrinho).
+    if (pathname === '/api/loja-virtual/my-cart' && req.method === 'POST') {
+      const profile = await requireProfile(deps, req, client, res);
+      if (!profile) return;
+      const body = await readJson(req);
+      const storeSlug = slugify(body.storeSlug);
+      const rawItems = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+      const store = (await client.query('SELECT id FROM public.virtual_stores WHERE slug = $1', [storeSlug])).rows[0];
+      if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      if (!rawItems.length) {
+        await client.query(
+          'DELETE FROM public.store_carts WHERE user_id = $1 AND store_id = $2',
+          [profile.id, store.id],
+        );
+        return json(res, 200, { saved: false, items: [] });
+      }
+      const items = rawItems.map((item) => ({
+        productId: String(item.productId || ''),
+        productSlug: clean(item.productSlug, 120),
+        name: clean(item.name, 160),
+        photoUrl: String(item.photoUrl || '').slice(0, 500),
+        priceCents: Math.max(0, intCents(item.priceCents) || 0),
+        variationLabel: clean(item.variationLabel, 200) || null,
+        variationSelections: Array.isArray(item.variationSelections) ? item.variationSelections : [],
+        qty: Math.min(99, Math.max(1, intCents(item.qty) || 1)),
+      })).filter((item) => isUuid(item.productId));
+      const subtotalCents = items.reduce((sum, item) => sum + item.priceCents * item.qty, 0);
+      const result = await client.query(
+        `INSERT INTO public.store_carts(user_id, store_id, items, subtotal_cents, status)
+         VALUES ($1,$2,$3,$4,'aberto')
+         ON CONFLICT (user_id, store_id) DO UPDATE
+           SET items = EXCLUDED.items, subtotal_cents = EXCLUDED.subtotal_cents,
+               status = 'aberto', reminded_at = NULL, updated_at = NOW()
+         RETURNING *`,
+        [profile.id, store.id, JSON.stringify(items), subtotalCents],
+      );
+      return json(res, 200, { saved: true, cart: serializeCart(result.rows[0], storeSlug) });
+    }
+
+    if (pathname === '/api/loja-virtual/my-cart' && req.method === 'GET') {
+      const profile = await requireProfile(deps, req, client, res);
+      if (!profile) return;
+      const storeSlug = slugify(url.searchParams.get('storeSlug'));
+      const result = await client.query(
+        `SELECT c.*, s.slug AS store_slug FROM public.store_carts c
+         JOIN public.virtual_stores s ON s.id = c.store_id
+         WHERE c.user_id = $1 ${storeSlug ? 'AND s.slug = $2' : ''}
+           AND c.status IN ('aberto', 'lembrado')
+         ORDER BY c.updated_at DESC`,
+        storeSlug ? [profile.id, storeSlug] : [profile.id],
+      );
+      return json(res, 200, {
+        carts: result.rows.map((row) => serializeCart(row, row.store_slug)),
+        cart: result.rows[0] ? serializeCart(result.rows[0], result.rows[0].store_slug) : null,
+      });
+    }
+
+    if (pathname === '/api/loja-virtual/my-cart' && req.method === 'DELETE') {
+      const profile = await requireProfile(deps, req, client, res);
+      if (!profile) return;
+      const storeSlug = slugify(url.searchParams.get('storeSlug'));
+      await client.query(
+        `DELETE FROM public.store_carts c USING public.virtual_stores s
+         WHERE c.store_id = s.id AND c.user_id = $1 ${storeSlug ? 'AND s.slug = $2' : ''}`,
+        storeSlug ? [profile.id, storeSlug] : [profile.id],
+      );
       return json(res, 200, { deleted: true });
     }
 
@@ -1817,6 +2390,11 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       if (!type) return json(res, 400, { error: 'Tipo de negócio inválido.' });
       const existing = await loadOwnStore(client, profile.id);
       if (existing) return json(res, 409, { error: 'Você já tem uma loja virtual. Edite a loja existente.', code: 'STORE_EXISTS', store: serializeStore(existing, { includePrivate: true }) });
+      // Gate: loja nasce só com add-on ativo/pago ou plano que inclui.
+      if (profile.role !== 'admin') {
+        const entitlement = await storeEntitlement(client, profile.id);
+        if (!entitlement.entitled) throw storeGateError(entitlement);
+      }
 
       let templateSlug = slugify(body.templateSlug);
       if (templateSlug) {
@@ -1860,9 +2438,12 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       const profile = await requireProfile(deps, req, client, res);
       if (!profile) return;
       const store = await loadOwnStore(client, profile.id);
-      if (!store) return json(res, 200, { store: null });
+      const entitlement = profile.role === 'admin'
+        ? { entitled: true, via: 'admin', addonStatus: null, planId: null, commercialCode: STORE_GATE_ADDON_CODE }
+        : await storeEntitlement(client, profile.id);
+      if (!store) return json(res, 200, { store: null, entitlement });
       const addons = await loadStoreAddons(client, store.id);
-      return json(res, 200, { store: serializeStore(store, { includePrivate: true }), addons });
+      return json(res, 200, { store: serializeStore(store, { includePrivate: true }), addons, entitlement });
     }
 
     if (pathname === '/api/loja-virtual/my-store' && req.method === 'PUT') {
@@ -1891,6 +2472,8 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       const deliveryConfig = body.deliveryConfig === undefined
         ? normalizeDeliveryConfig(store.delivery_config || {})
         : normalizeDeliveryConfig(body.deliveryConfig, store.delivery_config || {});
+      // Frete grátis mora no add-on (fonte única); aqui não se promete.
+      deliveryConfig.freeAboveCents = null;
 
       const result = await client.query(
         `UPDATE public.virtual_stores
@@ -1899,7 +2482,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
          WHERE id = $1 RETURNING *`,
         [
           store.id, name, templateSlug,
-          body.logoUrl === undefined ? store.logo_url : clean(body.logoUrl, 500),
+          body.logoUrl === undefined ? store.logo_url : cleanPhotoUrl(body.logoUrl, 'Logo'),
           JSON.stringify(colors),
           body.description === undefined ? store.description : clean(body.description, 500),
           JSON.stringify(deliveryConfig),
@@ -1945,15 +2528,18 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         if (!category) return json(res, 400, { error: 'Categoria não encontrada nesta loja.' });
         categoryId = category.id;
       }
-      const photos = Array.isArray(body.photos) ? body.photos.map((photo) => clean(photo, 500)).filter(Boolean).slice(0, 10) : [];
+      const photos = Array.isArray(body.photos)
+        ? body.photos.map((photo) => cleanPhotoUrl(photo)).filter(Boolean).slice(0, 10) : [];
+      const combinations = normalizeVariationCombinations(body.variationCombinations, variations);
       const slug = await uniqueSlug(client, 'store_products', 'slug', body.slug || name, 'AND store_id = $2', [store.id]);
       const result = await client.query(
         `INSERT INTO public.store_products
-           (store_id, category_id, name, slug, description, price_cents, cost_cents, stock, photo_url, photos, variations, active, sort_order)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+           (store_id, category_id, name, slug, description, price_cents, cost_cents, stock, photo_url, photos, variations, variation_combinations, active, sort_order)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
         [
           store.id, categoryId, name, slug, clean(body.description, 2000), priceCents, costCents, stock,
-          clean(body.photoUrl, 500), JSON.stringify(photos), JSON.stringify(variations),
+          cleanPhotoUrl(body.photoUrl), JSON.stringify(photos), JSON.stringify(variations),
+          JSON.stringify(combinations),
           body.active !== false, intCents(body.sortOrder) || 0,
         ],
       );
@@ -1993,18 +2579,22 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       }
       const photos = body.photos === undefined
         ? current.photos
-        : (Array.isArray(body.photos) ? body.photos.map((photo) => clean(photo, 500)).filter(Boolean).slice(0, 10) : []);
+        : (Array.isArray(body.photos) ? body.photos.map((photo) => cleanPhotoUrl(photo)).filter(Boolean).slice(0, 10) : []);
+      const combinations = body.variationCombinations === undefined
+        ? (current.variation_combinations || [])
+        : normalizeVariationCombinations(body.variationCombinations, variations);
       const result = await client.query(
         `UPDATE public.store_products
          SET category_id = $2, name = $3, description = $4, price_cents = $5, cost_cents = $6, stock = $7,
-             photo_url = $8, photos = $9, variations = $10, active = $11, sort_order = $12, updated_at = NOW()
+             photo_url = $8, photos = $9, variations = $10, variation_combinations = $11,
+             active = $12, sort_order = $13, updated_at = NOW()
          WHERE id = $1 RETURNING *`,
         [
           current.id, categoryId, name,
           body.description === undefined ? current.description : clean(body.description, 2000),
           priceCents, costCents, stock,
-          body.photoUrl === undefined ? current.photo_url : clean(body.photoUrl, 500),
-          JSON.stringify(photos), JSON.stringify(variations),
+          body.photoUrl === undefined ? current.photo_url : cleanPhotoUrl(body.photoUrl),
+          JSON.stringify(photos), JSON.stringify(variations), JSON.stringify(combinations),
           body.active === undefined ? current.active : body.active === true,
           body.sortOrder === undefined ? current.sort_order : (intCents(body.sortOrder) || 0),
         ],
@@ -2112,7 +2702,10 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         status ? [store.id, status] : [store.id],
       );
       return json(res, 200, {
-        orders: result.rows.map((row) => ({ ...serializeOrder(row), buyerName: row.buyer_name, buyerEmail: row.buyer_email })),
+        orders: result.rows.map((row) => ({
+          ...serializeOrder(row),
+          buyerName: row.buyer_name, customerName: row.buyer_name, buyerEmail: row.buyer_email,
+        })),
       });
     }
 
@@ -2129,8 +2722,19 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
         [ownerOrderStatusMatch[1], store.id],
       )).rows[0];
       if (!order) return json(res, 404, { error: 'Pedido não encontrado.' });
-      if (!validateStoreOrderTransition(order.status, nextStatus)) {
+      // Salvar rastreio sem mudar o status (separando/enviado).
+      const trackingOnly = nextStatus === order.status
+        && ['separando', 'enviado'].includes(order.status)
+        && body.trackingCode !== undefined;
+      if (!trackingOnly && !validateStoreOrderTransition(order.status, nextStatus)) {
         return json(res, 409, { error: `Não é possível mover o pedido de "${order.status}" para "${nextStatus}".`, code: 'INVALID_TRANSITION' });
+      }
+      // Pedido não pago não separa/envia/entrega — só cancela.
+      if (nextStatus !== 'cancelado' && order.payment_status !== 'pago') {
+        return json(res, 409, {
+          error: 'Este pedido ainda não foi pago: ele só avança depois da confirmação do pagamento.',
+          code: 'ORDER_NOT_PAID',
+        });
       }
       if (nextStatus === 'cancelado') {
         let refundInfo = null;
@@ -2151,19 +2755,44 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
           await client.query('ROLLBACK');
           throw cause;
         }
+        await safeQuery(
+          client,
+          `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'info')`,
+          [order.buyer_user_id, 'Pedido cancelado',
+            `A loja ${store.name} cancelou o pedido ${order.public_code}.${order.payment_status === 'pago' ? ' O valor será estornado para a forma de pagamento original.' : ''}`],
+        );
         return json(res, 200, { updated: true, orderId: order.id, status: 'cancelado', refundManual: refundInfo?.refundManual === true });
       }
+      const trackingCode = body.trackingCode === undefined ? null : (clean(body.trackingCode, 80) || null);
       const result = await client.query(
         `UPDATE public.virtual_store_orders
          SET status = $2, tracking_code = COALESCE($3, tracking_code),
              status_history = COALESCE(status_history, '[]'::jsonb) || $4::jsonb, updated_at = NOW()
          WHERE id = $1 RETURNING *`,
         [
-          order.id, nextStatus,
-          body.trackingCode === undefined ? null : (clean(body.trackingCode, 80) || null),
-          JSON.stringify([historyEntry(nextStatus, 'lojista', body.trackingCode ? { trackingCode: clean(body.trackingCode, 80) } : {})]),
+          order.id, nextStatus, trackingCode,
+          JSON.stringify([historyEntry(
+            trackingOnly ? 'rastreio' : nextStatus, 'lojista',
+            trackingCode ? { trackingCode } : {},
+          )]),
         ],
       );
+      const statusMessages = {
+        separando: `A loja ${store.name} começou a separar seu pedido ${order.public_code}.`,
+        enviado: `Seu pedido ${order.public_code} foi enviado${trackingCode || order.tracking_code ? ` (rastreio ${trackingCode || order.tracking_code})` : ''}.`,
+        entregue: `Seu pedido ${order.public_code} foi entregue. Obrigado pela compra!`,
+      };
+      if (statusMessages[nextStatus] && !trackingOnly) {
+        await safeQuery(
+          client,
+          `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'info')`,
+          [order.buyer_user_id, 'Atualização do pedido', statusMessages[nextStatus]],
+        );
+        await queueStoreWhatsapp(client, store, {
+          orderId: order.id, kind: `status_${nextStatus}`,
+          message: `Pedido ${order.public_code}: ${statusMessages[nextStatus]}`,
+        });
+      }
       return json(res, 200, { order: serializeOrder(result.rows[0]) });
     }
 
@@ -2277,6 +2906,19 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
     }
 
     // Cupons do dono
+    const requireCouponsAddon = async (store) => {
+      const addons = await loadStoreAddons(client, store.id);
+      if (!addons.cupons?.enabled) {
+        const err = error(
+          402,
+          'Cupons são um add-on pago da loja. Ative o add-on de cupons para criar e editar cupons.',
+          'ADDON_NOT_ACTIVE',
+        );
+        err.commercialCode = STORE_ADDON_COMMERCIAL_CODES.cupons;
+        throw err;
+      }
+    };
+
     if (pathname === '/api/loja-virtual/my-store/coupons' && req.method === 'GET') {
       const profile = await requireProfile(deps, req, client, res);
       if (!profile) return;
@@ -2295,10 +2937,11 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       const body = await readJson(req);
       const store = await loadOwnStore(client, profile.id);
       if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      await requireCouponsAddon(store);
       const code = clean(body.code, 40).toUpperCase().replace(/\s+/g, '');
       const discountType = body.discountType;
-      const value = intCents(body.value);
-      const minOrderCents = body.minOrderCents === undefined ? 0 : intCents(body.minOrderCents);
+      const value = intCents(body.value ?? body.valuePercent ?? body.valueCents);
+      const minOrderCents = intCents(body.minOrderCents ?? body.minSubtotalCents ?? 0);
       if (!code) return json(res, 400, { error: 'Informe o código do cupom.' });
       if (!['percent', 'fixed'].includes(discountType)) return json(res, 400, { error: 'Tipo de desconto inválido (percent ou fixed).' });
       if (!Number.isInteger(value) || value <= 0) return json(res, 400, { error: 'Valor do cupom inválido.' });
@@ -2306,13 +2949,20 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       if (!Number.isInteger(minOrderCents) || minOrderCents < 0) return json(res, 400, { error: 'Pedido mínimo inválido.' });
       const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
       if (expiresAt && Number.isNaN(expiresAt.getTime())) return json(res, 400, { error: 'Data de expiração inválida.' });
+      const maxUses = body.maxUses === null || body.maxUses === undefined || body.maxUses === ''
+        ? null : intCents(body.maxUses);
+      if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses <= 0)) {
+        return json(res, 400, { error: 'Limite de usos inválido.' });
+      }
       const result = await client.query(
-        `INSERT INTO public.store_coupons(store_id, code, discount_type, value, min_order_cents, active, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
+        `INSERT INTO public.store_coupons(store_id, code, discount_type, value, min_order_cents, active, expires_at, max_uses)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (store_id, code) DO UPDATE SET discount_type = EXCLUDED.discount_type, value = EXCLUDED.value,
-           min_order_cents = EXCLUDED.min_order_cents, active = EXCLUDED.active, expires_at = EXCLUDED.expires_at, updated_at = NOW()
+           min_order_cents = EXCLUDED.min_order_cents, active = EXCLUDED.active, expires_at = EXCLUDED.expires_at,
+           max_uses = EXCLUDED.max_uses, updated_at = NOW()
          RETURNING *`,
-        [store.id, code, discountType, value, minOrderCents, body.active !== false, expiresAt ? expiresAt.toISOString() : null],
+        [store.id, code, discountType, value, minOrderCents, body.active !== false,
+          expiresAt ? expiresAt.toISOString() : null, maxUses],
       );
       return json(res, 201, { coupon: serializeCoupon(result.rows[0]) });
     }
@@ -2324,27 +2974,39 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       const body = await readJson(req);
       const store = await loadOwnStore(client, profile.id);
       if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      await requireCouponsAddon(store);
       const current = (await client.query(
         'SELECT * FROM public.store_coupons WHERE id = $1 AND store_id = $2',
         [ownerCouponMatch[1], store.id],
       )).rows[0];
       if (!current) return json(res, 404, { error: 'Cupom não encontrado.' });
       const discountType = body.discountType === undefined ? current.discount_type : body.discountType;
-      const value = body.value === undefined ? Number(current.value) : intCents(body.value);
-      const minOrderCents = body.minOrderCents === undefined ? Number(current.min_order_cents) : intCents(body.minOrderCents);
+      const rawValue = body.value ?? body.valuePercent ?? body.valueCents;
+      const value = rawValue === undefined || rawValue === null ? Number(current.value) : intCents(rawValue);
+      const rawMin = body.minOrderCents ?? body.minSubtotalCents;
+      const minOrderCents = rawMin === undefined || rawMin === null
+        ? Number(current.min_order_cents) : intCents(rawMin);
       if (!['percent', 'fixed'].includes(discountType)) return json(res, 400, { error: 'Tipo de desconto inválido (percent ou fixed).' });
       if (!Number.isInteger(value) || value <= 0) return json(res, 400, { error: 'Valor do cupom inválido.' });
       if (discountType === 'percent' && value > 90) return json(res, 400, { error: 'Cupom percentual máximo de 90%.' });
       if (!Number.isInteger(minOrderCents) || minOrderCents < 0) return json(res, 400, { error: 'Pedido mínimo inválido.' });
       const expiresAt = body.expiresAt === undefined ? current.expires_at : (body.expiresAt ? new Date(body.expiresAt) : null);
       if (expiresAt && Number.isNaN(new Date(expiresAt).getTime())) return json(res, 400, { error: 'Data de expiração inválida.' });
+      const maxUses = body.maxUses === undefined
+        ? current.max_uses
+        : (body.maxUses === null || body.maxUses === '' ? null : intCents(body.maxUses));
+      if (maxUses !== null && maxUses !== undefined && (!Number.isInteger(Number(maxUses)) || Number(maxUses) <= 0)) {
+        return json(res, 400, { error: 'Limite de usos inválido.' });
+      }
       const result = await client.query(
-        `UPDATE public.store_coupons SET discount_type = $2, value = $3, min_order_cents = $4, active = $5, expires_at = $6, updated_at = NOW()
+        `UPDATE public.store_coupons SET discount_type = $2, value = $3, min_order_cents = $4, active = $5,
+           expires_at = $6, max_uses = $7, updated_at = NOW()
          WHERE id = $1 RETURNING *`,
         [
           current.id, discountType, value, minOrderCents,
           body.active === undefined ? current.active : body.active === true,
           expiresAt ? new Date(expiresAt).toISOString() : null,
+          maxUses === undefined ? null : maxUses,
         ],
       );
       return json(res, 200, { coupon: serializeCoupon(result.rows[0]) });
@@ -2388,7 +3050,79 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
           free: !commercialCode,
         });
       }
-      return json(res, 200, { addons: list });
+      const [cartsCount, outboxCount] = await Promise.all([
+        client.query(
+          `SELECT COUNT(*)::int AS total FROM public.store_carts
+           WHERE store_id = $1 AND status IN ('aberto', 'lembrado')`,
+          [store.id],
+        ).catch(() => ({ rows: [{ total: 0 }] })),
+        client.query(
+          `SELECT COUNT(*)::int AS total FROM public.store_whatsapp_outbox
+           WHERE store_id = $1 AND status = 'pendente'`,
+          [store.id],
+        ).catch(() => ({ rows: [{ total: 0 }] })),
+      ]);
+      return json(res, 200, {
+        addons: list,
+        abandonedCartsCount: Number(cartsCount.rows[0]?.total || 0),
+        whatsappPendingCount: Number(outboxCount.rows[0]?.total || 0),
+      });
+    }
+
+    // Carrinhos abandonados da loja (recuperação) + fila WhatsApp.
+    if (pathname === '/api/loja-virtual/my-store/abandoned-carts' && req.method === 'GET') {
+      const profile = await requireProfile(deps, req, client, res);
+      if (!profile) return;
+      const store = await loadOwnStore(client, profile.id);
+      if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      await runStoreCartRecoverySweep(client).catch(() => null);
+      const result = await client.query(
+        `SELECT c.*, p.name AS buyer_name, p.email AS buyer_email
+         FROM public.store_carts c JOIN public.profiles p ON p.id = c.user_id
+         WHERE c.store_id = $1 AND c.status IN ('aberto', 'lembrado')
+         ORDER BY c.updated_at DESC LIMIT 100`,
+        [store.id],
+      );
+      return json(res, 200, {
+        carts: result.rows.map((row) => ({
+          ...serializeCart(row, store.slug),
+          buyerName: row.buyer_name, buyerEmail: row.buyer_email,
+        })),
+      });
+    }
+
+    if (pathname === '/api/loja-virtual/my-store/whatsapp-outbox' && req.method === 'GET') {
+      const profile = await requireProfile(deps, req, client, res);
+      if (!profile) return;
+      const store = await loadOwnStore(client, profile.id);
+      if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      const result = await client.query(
+        `SELECT * FROM public.store_whatsapp_outbox
+         WHERE store_id = $1 ORDER BY created_at DESC LIMIT 100`,
+        [store.id],
+      );
+      return json(res, 200, {
+        messages: result.rows.map((row) => ({
+          id: row.id, orderId: row.order_id, phone: row.phone, message: row.message,
+          kind: row.kind, status: row.status, createdAt: row.created_at, sentAt: row.sent_at,
+          waLink: `https://wa.me/${String(row.phone).replace(/\D/g, '')}?text=${encodeURIComponent(row.message)}`,
+        })),
+      });
+    }
+
+    const outboxSentMatch = pathname.match(/^\/api\/loja-virtual\/my-store\/whatsapp-outbox\/([0-9a-f-]{36})\/sent$/i);
+    if (outboxSentMatch && req.method === 'POST') {
+      const profile = await requireProfile(deps, req, client, res);
+      if (!profile) return;
+      const store = await loadOwnStore(client, profile.id);
+      if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      const result = await client.query(
+        `UPDATE public.store_whatsapp_outbox SET status = 'enviado', sent_at = NOW()
+         WHERE id = $1 AND store_id = $2 RETURNING id`,
+        [outboxSentMatch[1], store.id],
+      );
+      if (!result.rows[0]) return json(res, 404, { error: 'Aviso não encontrado.' });
+      return json(res, 200, { sent: true });
     }
 
     if (pathname === '/api/loja-virtual/my-store/addons' && req.method === 'PUT') {
@@ -2507,7 +3241,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       const body = await readJson(req);
       const feePercent = Number(body.feePercent);
       if (!Number.isFinite(feePercent) || feePercent < 0 || feePercent > 50) return json(res, 400, { error: 'Taxa inválida (0 a 50%).' });
-      const planId = body.planId ? clean(body.planId, 40) : null;
+      const planId = (body.planId || body.plan) ? clean(body.planId || body.plan, 40) : null;
       const businessType = body.businessType ? slugify(body.businessType) : null;
       if (!planId && !businessType) return json(res, 400, { error: 'Informe o plano, o tipo de negócio ou ambos.' });
       if (businessType) {
@@ -2535,7 +3269,8 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       if (!current) return json(res, 404, { error: 'Regra de taxa não encontrada.' });
       const feePercent = body.feePercent === undefined ? Number(current.fee_percent) : Number(body.feePercent);
       if (!Number.isFinite(feePercent) || feePercent < 0 || feePercent > 50) return json(res, 400, { error: 'Taxa inválida (0 a 50%).' });
-      const planId = body.planId === undefined ? current.plan_id : (body.planId ? clean(body.planId, 40) : null);
+      const rawPlan = body.planId === undefined ? body.plan : body.planId;
+      const planId = rawPlan === undefined ? current.plan_id : (rawPlan ? clean(rawPlan, 40) : null);
       const businessType = body.businessType === undefined ? current.business_type : (body.businessType ? slugify(body.businessType) : null);
       const minFeeCents = body.minFeeCents === undefined ? current.min_fee_cents : (body.minFeeCents === null ? null : intCents(body.minFeeCents));
       const releaseDays = body.releaseDays === undefined ? current.release_days : (body.releaseDays === null ? null : intCents(body.releaseDays));
@@ -2676,6 +3411,210 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       }
     }
 
+
+    // Lojistas (Admin): lista completa com gate, saldo e controles.
+    if (pathname === '/api/admin/loja-virtual/stores' && req.method === 'GET') {
+      const profile = await requireAdmin(deps, req, client, res);
+      if (!profile) return;
+      const search = clean(url.searchParams.get('search'), 80);
+      const result = await client.query(
+        `SELECT s.*, p.name AS owner_name, p.email AS owner_email,
+                (SELECT COUNT(*)::int FROM public.store_products pr WHERE pr.store_id = s.id AND pr.active) AS products_count,
+                (SELECT COUNT(*)::int FROM public.virtual_store_orders o WHERE o.store_id = s.id AND o.payment_status = 'pago') AS paid_orders_count,
+                (SELECT COALESCE(SUM(o.total_cents),0)::int FROM public.virtual_store_orders o WHERE o.store_id = s.id AND o.payment_status = 'pago') AS gmv_cents
+         FROM public.virtual_stores s JOIN public.profiles p ON p.id = s.owner_user_id
+         ${search ? 'WHERE s.name ILIKE $1 OR s.slug ILIKE $1 OR p.email ILIKE $1' : ''}
+         ORDER BY s.created_at DESC LIMIT 200`,
+        search ? [`%${search}%`] : [],
+      );
+      const stores = [];
+      for (const row of result.rows) {
+        const [entitlement, snapshot] = await Promise.all([
+          row.is_demo
+            ? Promise.resolve({ entitled: true, via: 'demo', addonStatus: null, planId: null })
+            : storeEntitlement(client, row.owner_user_id),
+          storeWalletSnapshot(client, row.id),
+        ]);
+        stores.push({
+          ...serializeStore(row, { includePrivate: true }),
+          ownerName: row.owner_name, ownerEmail: row.owner_email,
+          productsCount: Number(row.products_count), paidOrdersCount: Number(row.paid_orders_count),
+          gmvCents: Number(row.gmv_cents),
+          entitlement,
+          suspended: !entitlement.entitled,
+          balances: snapshot.balances,
+        });
+      }
+      return json(res, 200, { stores });
+    }
+
+    const adminStoreMatch = pathname.match(/^\/api\/admin\/loja-virtual\/stores\/([0-9a-f-]{36})$/i);
+    if (adminStoreMatch && req.method === 'PUT') {
+      const profile = await requireAdmin(deps, req, client, res);
+      if (!profile) return;
+      const body = await readJson(req);
+      const store = (await client.query(
+        'SELECT * FROM public.virtual_stores WHERE id = $1', [adminStoreMatch[1]],
+      )).rows[0];
+      if (!store) return json(res, 404, { error: 'Loja não encontrada.' });
+      const status = body.status === undefined ? store.status : body.status;
+      if (!['active', 'paused'].includes(status)) return json(res, 400, { error: 'Status da loja inválido.' });
+      const frozen = body.withdrawalsFrozen === undefined
+        ? store.withdrawals_frozen === true : body.withdrawalsFrozen === true;
+      const frozenReason = frozen
+        ? (clean(body.frozenReason, 300) || store.frozen_reason || 'Congelado pelo Admin da Nextia.')
+        : null;
+      let holdDays = store.payout_hold_days;
+      if (body.payoutHoldDays !== undefined) {
+        holdDays = body.payoutHoldDays === null || body.payoutHoldDays === ''
+          ? null : intCents(body.payoutHoldDays);
+        if (holdDays !== null && (!Number.isInteger(holdDays) || holdDays < 0 || holdDays > 90)) {
+          return json(res, 400, { error: 'Prazo de retenção inválido (0 a 90 dias, vazio = padrão).' });
+        }
+      }
+      const result = await client.query(
+        `UPDATE public.virtual_stores
+         SET status = $2, withdrawals_frozen = $3, frozen_reason = $4,
+             payout_hold_days = $5, updated_at = NOW()
+         WHERE id = $1 RETURNING *`,
+        [store.id, status, frozen, frozenReason, holdDays],
+      );
+      await safeQuery(
+        client,
+        `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'info')`,
+        [store.owner_user_id, 'Atualização da sua loja',
+          frozen
+            ? `Os saques da loja ${store.name} foram congelados: ${frozenReason}`
+            : `A loja ${store.name} foi atualizada pela equipe Nextia (status ${status === 'active' ? 'aberta' : 'pausada'}).`],
+      );
+      return json(res, 200, { store: serializeStore(result.rows[0], { includePrivate: true }) });
+    }
+
+    // Pedidos LV (Admin): busca, fila de estorno manual, refund.
+    if (pathname === '/api/admin/loja-virtual/orders' && req.method === 'GET') {
+      const profile = await requireAdmin(deps, req, client, res);
+      if (!profile) return;
+      const status = clean(url.searchParams.get('status'), 40);
+      const paymentStatus = clean(url.searchParams.get('paymentStatus'), 40);
+      const search = clean(url.searchParams.get('search'), 80);
+      const refundManual = url.searchParams.get('refundManual') === '1';
+      const conditions = [];
+      const params = [];
+      if (status) { params.push(status); conditions.push(`o.status = $${params.length}`); }
+      if (paymentStatus) { params.push(paymentStatus); conditions.push(`o.payment_status = $${params.length}`); }
+      if (refundManual) conditions.push('o.refund_manual = TRUE');
+      if (search) {
+        params.push(`%${search}%`);
+        conditions.push(`(o.public_code ILIKE $${params.length} OR s.name ILIKE $${params.length} OR bp.email ILIKE $${params.length})`);
+      }
+      const result = await client.query(
+        `SELECT o.*, s.slug AS store_slug, s.name AS store_name,
+                bp.name AS buyer_name, bp.email AS buyer_email,
+                op.name AS owner_name, op.email AS owner_email
+         FROM public.virtual_store_orders o
+         JOIN public.virtual_stores s ON s.id = o.store_id
+         JOIN public.profiles bp ON bp.id = o.buyer_user_id
+         JOIN public.profiles op ON op.id = s.owner_user_id
+         ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+         ORDER BY o.created_at DESC LIMIT 200`,
+        params,
+      );
+      return json(res, 200, {
+        orders: result.rows.map((row) => ({
+          ...serializeOrder(row),
+          buyerName: row.buyer_name, customerName: row.buyer_name, buyerEmail: row.buyer_email,
+          ownerName: row.owner_name, ownerEmail: row.owner_email,
+        })),
+      });
+    }
+
+    const adminRefundMatch = pathname.match(/^\/api\/admin\/loja-virtual\/orders\/([0-9a-f-]{36})\/refund$/i);
+    if (adminRefundMatch && req.method === 'POST') {
+      const profile = await requireAdmin(deps, req, client, res);
+      if (!profile) return;
+      const body = await readJson(req);
+      const mode = body.mode === 'manual' ? 'manual' : 'mp';
+      const note = clean(body.note, 500) || null;
+      const order = (await client.query(
+        `SELECT o.*, s.owner_user_id, s.name AS store_name
+         FROM public.virtual_store_orders o JOIN public.virtual_stores s ON s.id = o.store_id
+         WHERE o.id = $1`,
+        [adminRefundMatch[1]],
+      )).rows[0];
+      if (!order) return json(res, 404, { error: 'Pedido não encontrado.' });
+      if (order.payment_status !== 'pago') {
+        return json(res, 409, { error: 'Só é possível estornar pedido pago.', code: 'ORDER_NOT_PAID' });
+      }
+      let refundInfo = { refunded: false, refundManual: true, reason: 'manual_admin' };
+      if (mode === 'mp' && order.commercial_order_id) {
+        const commercial = (await client.query(
+          'SELECT * FROM public.commercial_orders WHERE id = $1', [order.commercial_order_id],
+        )).rows[0];
+        refundInfo = await attemptMpRefund(deps, commercial);
+        if (!refundInfo.refunded && body.force !== true) {
+          return json(res, 502, {
+            error: 'O Mercado Pago não confirmou o estorno. Tente de novo ou registre o estorno manual (você estorna no MP e confirma aqui).',
+            code: 'MP_REFUND_FAILED', reason: refundInfo.reason,
+          });
+        }
+      }
+      await client.query('BEGIN');
+      try {
+        const locked = (await client.query(
+          `SELECT o.*, s.owner_user_id FROM public.virtual_store_orders o
+           JOIN public.virtual_stores s ON s.id = o.store_id WHERE o.id = $1 FOR UPDATE OF o`,
+          [order.id],
+        )).rows[0];
+        if (locked.payment_status !== 'pago') {
+          await client.query('ROLLBACK');
+          return json(res, 409, { error: 'Este pedido já foi estornado.' });
+        }
+        await reverseOrderLedger(client, locked, { provider: 'mercadopago', externalRef: `admin:${profile.id}` });
+        await restoreOrderStock(client, locked);
+        await adjustCouponUsage(client, locked, -1);
+        await client.query(
+          `UPDATE public.virtual_store_orders
+           SET status = 'cancelado', payment_status = 'estornado', psp_status = 'estornado',
+               refund_manual = FALSE,
+               status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb, updated_at = NOW()
+           WHERE id = $1`,
+          [locked.id, JSON.stringify([historyEntry('cancelado', 'admin', {
+            reason: mode === 'manual' ? 'estorno_manual_admin' : 'estorno_mp_admin', note,
+          })])],
+        );
+        if (locked.commercial_order_id) {
+          await safeQuery(
+            client,
+            "UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1",
+            [locked.commercial_order_id],
+          );
+          await safeQuery(
+            client,
+            "UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1",
+            [locked.commercial_order_id],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (cause) {
+        await client.query('ROLLBACK');
+        throw cause;
+      }
+      await safeQuery(
+        client,
+        `INSERT INTO public.notifications(user_id, title, message, type) VALUES ($1,$2,$3,'payment'), ($4,$5,$6,'payment')`,
+        [
+          order.owner_user_id, 'Venda estornada',
+          `O pedido ${order.public_code} foi estornado pela equipe Nextia e o valor saiu da sua carteira.`,
+          order.buyer_user_id, 'Pedido estornado',
+          `O pagamento do pedido ${order.public_code} foi estornado. O valor volta para a forma de pagamento original.`,
+        ],
+      );
+      return json(res, 200, {
+        refunded: true, mode, orderId: order.id,
+        mpRefunded: refundInfo.refunded === true,
+      });
+    }
+
     if (pathname === '/api/admin/loja-virtual/reports' && req.method === 'GET') {
       const profile = await requireAdmin(deps, req, client, res);
       if (!profile) return;
@@ -2713,8 +3652,80 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
           params,
         ),
       ]);
+      // Métricas de operação/custódia (passivo com lojistas, saques
+      // pendentes, lojas, conversão carrinho->pedido, estornos).
+      const [custody, pendingWithdrawals, storeCounts, funnel, reversals, addonsCount] = await Promise.all([
+        client.query(
+          `SELECT COALESCE(SUM(amount_cents),0)::int AS total_cents,
+                  COALESCE(SUM(amount_cents) FILTER (WHERE status = 'pendente' AND release_at > NOW()),0)::int AS pending_cents
+           FROM public.store_wallet_entries WHERE status <> 'estornado'`,
+        ).catch(() => ({ rows: [{ total_cents: 0, pending_cents: 0 }] })),
+        client.query(
+          `SELECT COUNT(*)::int AS total, COALESCE(SUM(amount_cents),0)::int AS total_cents,
+                  MIN(requested_at) AS oldest_at
+           FROM public.store_withdrawals WHERE status IN ('solicitado', 'aprovado')`,
+        ).catch(() => ({ rows: [{ total: 0, total_cents: 0, oldest_at: null }] })),
+        client.query(
+          `SELECT COUNT(*)::int AS total,
+                  COUNT(*) FILTER (WHERE status = 'active' AND NOT is_demo)::int AS active,
+                  COUNT(*) FILTER (WHERE status = 'paused')::int AS paused,
+                  COUNT(*) FILTER (WHERE is_demo)::int AS demo
+           FROM public.virtual_stores`,
+        ).catch(() => ({ rows: [{ total: 0, active: 0, paused: 0, demo: 0 }] })),
+        client.query(
+          `SELECT
+             (SELECT COUNT(*)::int FROM public.store_carts
+               WHERE created_at >= NOW() - ($1 || ' days')::interval) AS carts,
+             (SELECT COUNT(*)::int FROM public.store_carts
+               WHERE status = 'convertido' AND created_at >= NOW() - ($1 || ' days')::interval) AS carts_converted,
+             (SELECT COUNT(*)::int FROM public.virtual_store_orders
+               WHERE created_at >= NOW() - ($1 || ' days')::interval) AS orders_created,
+             (SELECT COUNT(*)::int FROM public.virtual_store_orders
+               WHERE refund_manual = TRUE) AS refund_manual_pending`,
+          [String(days)],
+        ).catch(() => ({ rows: [{ carts: 0, carts_converted: 0, orders_created: 0, refund_manual_pending: 0 }] })),
+        client.query(
+          `SELECT
+             COUNT(*) FILTER (WHERE type = 'chargeback')::int AS chargebacks,
+             COUNT(*) FILTER (WHERE type = 'estorno')::int AS refunds
+           FROM public.store_wallet_entries
+           WHERE created_at >= NOW() - ($1 || ' days')::interval`,
+          [String(days)],
+        ).catch(() => ({ rows: [{ chargebacks: 0, refunds: 0 }] })),
+        client.query(
+          `SELECT addon_code, COUNT(*)::int AS total FROM public.client_addons
+           WHERE status = 'active' AND addon_code LIKE 'addon-loja%'
+           GROUP BY addon_code`,
+        ).catch(() => ({ rows: [] })),
+      ]);
+      const custodyTotal = Number(custody.rows[0].total_cents);
+      const custodyPending = Number(custody.rows[0].pending_cents);
       return json(res, 200, {
         periodDays: days,
+        metrics: {
+          custodyCents: custodyTotal,
+          custodyPendingCents: custodyPending,
+          custodyAvailableCents: custodyTotal - custodyPending,
+          pendingWithdrawalsCount: Number(pendingWithdrawals.rows[0].total),
+          pendingWithdrawalsCents: Number(pendingWithdrawals.rows[0].total_cents),
+          pendingWithdrawalsOldestAt: pendingWithdrawals.rows[0].oldest_at,
+          storesTotal: Number(storeCounts.rows[0].total),
+          storesActive: Number(storeCounts.rows[0].active),
+          storesPaused: Number(storeCounts.rows[0].paused),
+          storesDemo: Number(storeCounts.rows[0].demo),
+          cartsCount: Number(funnel.rows[0].carts),
+          cartsConverted: Number(funnel.rows[0].carts_converted),
+          cartConversionPercent: Number(funnel.rows[0].carts) > 0
+            ? Math.round((Number(funnel.rows[0].carts_converted) / Number(funnel.rows[0].carts)) * 1000) / 10
+            : null,
+          ordersCreated: Number(funnel.rows[0].orders_created),
+          refundManualPending: Number(funnel.rows[0].refund_manual_pending),
+          chargebacksCount: Number(reversals.rows[0].chargebacks),
+          refundsCount: Number(reversals.rows[0].refunds),
+          activeStoreAddons: Object.fromEntries(
+            addonsCount.rows.map((row) => [row.addon_code, Number(row.total)]),
+          ),
+        },
         gmvCents: Number(summary.rows[0].gmv_cents),
         feesCents: Number(summary.rows[0].fees_cents),
         ordersCount: Number(summary.rows[0].orders_count),
@@ -2831,7 +3842,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
           slug, businessType, name, clean(body.description, 500),
           JSON.stringify(body.palette && typeof body.palette === 'object' ? body.palette : {}),
           cardLayout, clean(body.iconSet, 40) || 'padrao', clean(body.heroStyle, 40) || 'simples',
-          clean(body.coverPhotoUrl, 500), intCents(body.sortOrder) || 0, body.active !== false,
+          cleanPhotoUrl(body.coverPhotoUrl, 'Foto de capa'), intCents(body.sortOrder) || 0, body.active !== false,
         ],
       );
       return json(res, 201, { template: serializeTemplate(result.rows[0]) });
@@ -2860,7 +3871,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
           cardLayout,
           body.iconSet === undefined ? current.icon_set : (clean(body.iconSet, 40) || 'padrao'),
           body.heroStyle === undefined ? current.hero_style : (clean(body.heroStyle, 40) || 'simples'),
-          body.coverPhotoUrl === undefined ? current.cover_photo_url : clean(body.coverPhotoUrl, 500),
+          body.coverPhotoUrl === undefined ? current.cover_photo_url : cleanPhotoUrl(body.coverPhotoUrl, 'Foto de capa'),
           body.sortOrder === undefined ? current.sort_order : (intCents(body.sortOrder) || 0),
           body.active === undefined ? current.active : body.active === true,
         ],
@@ -2988,7 +3999,15 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
 
     return json(res, 404, { error: 'Rota da loja virtual não encontrada.' });
   } catch (cause) {
-    if (cause?.statusCode) return json(res, cause.statusCode, { error: cause.message, code: cause.code });
+    if (cause?.statusCode) {
+      return json(res, cause.statusCode, {
+        error: cause.message, code: cause.code,
+        ...(cause.commercialCode ? { commercialCode: cause.commercialCode } : {}),
+        ...(cause.clientAddonStatus !== undefined ? { clientAddonStatus: cause.clientAddonStatus } : {}),
+        ...(cause.productId ? { productId: cause.productId } : {}),
+        ...(cause.variationLabel ? { variationLabel: cause.variationLabel } : {}),
+      });
+    }
     throw cause;
   } finally {
     await client.end();

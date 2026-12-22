@@ -19,7 +19,7 @@ import { ensureAutomationSchema, handleAutomationApi, isAutomationApiPath } from
 import { handleVisualAgentApi, isVisualAgentApiPath } from './visual-agent-api.js';
 import { ensureAcquisitionSchema, handleAcquisitionApi, isAcquisitionApiPath } from './acquisition-api.js';
 import { handleSitePlatformApi, isSitePlatformApiPath } from './site-platform-api.js';
-import { handleLojaVirtualApi, handleVirtualStoreMpPaymentUpdate, isLojaVirtualApiPath } from './loja-virtual-api.js';
+import { handleLojaVirtualApi, handleVirtualStoreMpPaymentUpdate, isLojaVirtualApiPath, runStoreCartRecoverySweep } from './loja-virtual-api.js';
 import { ensureMarketingPopupsSchema, forwardSupportTicketToWhatsApp, getActiveMarketingPopup, handleWhatsAppManagementApi, isWhatsAppManagementApiPath } from './whatsapp-management-api.js';
 import { AutomationWorker } from './automation-engine.js';
 import { AIService } from './ai-service.js';
@@ -146,6 +146,7 @@ async function readJson(req) {
     : pathname === '/api/store/product-orders' ? 8 * 1024 * 1024
       : pathname === '/api/store/own-service-orders' ? 8 * 1024 * 1024
         : pathname.startsWith('/api/admin/store/own-service-orders/') ? 16 * 1024 * 1024
+        : pathname.startsWith('/api/loja-virtual/my-store') ? 8 * 1024 * 1024
           : 1024 * 1024;
   for await (const chunk of req) {
     totalBytes += chunk.length;
@@ -3308,7 +3309,7 @@ function ownServiceRevenueCents(ordersByStatus) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql', '0063_favoritos_vitrine.sql', '0064_commercial_orders_refunded.sql', '0065_frente_c_sites_addons.sql', '0066_frente_c_snapshot_meta.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql', '0063_favoritos_vitrine.sql', '0064_commercial_orders_refunded.sql', '0065_frente_c_sites_addons.sql', '0066_frente_c_snapshot_meta.sql', '0067_frente_d_loja_virtual.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -4625,13 +4626,27 @@ try {
   }
   // Loja Virtual: estorno/chargeback de pedido já pago precisa
   // espelhar no ledger do lojista mesmo com o pedido "já processado".
-  if (order.order_kind === 'loja_virtual' && eventType === 'payment'
-    && ['refunded', 'charged_back'].includes(providerData.status)) {
+  const isLojaVirtualOrder = String(order.item_id || '').startsWith('loja-virtual:');
+  if (isLojaVirtualOrder && eventType === 'payment'
+    && ['refunded', 'charged_back', 'partially_refunded', 'approved'].includes(providerData.status)
+    && (providerData.status !== 'approved' || ['paid', 'refunded'].includes(order.status))) {
+    // Aprovado com pedido já pago = disputa vencida (reversão do
+    // chargeback) ou webhook repetido (idempotente no espelho).
     const mirror = await handleVirtualStoreMpPaymentUpdate(client, {
       commercialOrderId: order.id,
       providerData,
-      paymentId: providerData.id ? String(providerData.id) : paymentId,
+      paymentId: providerData.id ? String(providerData.id) : resourceId,
     });
+    if (['refunded', 'charged_back'].includes(providerData.status) && order.status !== 'refunded') {
+      await client.query(
+        "UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1",
+        [order.id],
+      );
+      await tryQueryTx(client,
+        "UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1",
+        [order.id],
+      );
+    }
     await client.query('COMMIT');
     return { status: 'processed', engagementId: order.engagement_id || null, lojaVirtual: mirror };
   }
@@ -4639,7 +4654,7 @@ try {
   // espelhar no pedido mesmo com o pedido comercial já "pago" — antes caía
   // em already_processed e o pedido seguia recebido/pago.
   if (eventType === 'payment' && ['refunded', 'charged_back'].includes(providerData.status)
-    && order.order_kind !== 'loja_virtual') {
+    && !isLojaVirtualOrder) {
     const refundStatus = providerData.status === 'charged_back' ? 'chargeback' : 'estornado';
     let mirrored = false;
     if (order.item_type === 'partner_product') {
@@ -15711,6 +15726,19 @@ createServer(async (req, res) => {
       reconcileTimer.unref();
       console.log(`[MP Reconcile] Reconciliação automática a cada ${reconcileMinutes} min${mercadoPagoConfig().sandbox ? ' (sandbox)' : ''}.`);
     }
+    const cartRecoveryTimer = setInterval(async () => {
+      const client = dbClient();
+      try {
+        await client.connect();
+        const summary = await runStoreCartRecoverySweep(client);
+        if (summary.reminded) console.log('[LojaVirtual Carrinho]', summary);
+      } catch (err) {
+        console.error('[LojaVirtual Carrinho Warning]', err.message || err);
+      } finally {
+        await client.end().catch(() => undefined);
+      }
+    }, 30 * 60 * 1000);
+    cartRecoveryTimer.unref();
     (async () => {
       try {
         const client = dbClient();

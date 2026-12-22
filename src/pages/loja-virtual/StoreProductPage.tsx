@@ -5,6 +5,7 @@ import { productPhotoSrc } from '../../components/loja-virtual/ProductCard';
 import { EmptyState, ErrorBanner, ExampleDataChip, LoadingBlock, QtyStepper } from '../../components/loja-virtual/ui';
 import {
   buildVariationLabel,
+  selectionsList,
   formatMoney,
   priceWithSelections,
   resolvePalette,
@@ -89,6 +90,7 @@ export default function StoreProductPage() {
       photoUrl: photos[0],
       priceCents: unitPrice,
       variationLabel: buildVariationLabel(product, selections) || undefined,
+      variationSelections: selectionsList(product, selections),
       qty,
       stock: availableStock,
     });
@@ -107,7 +109,7 @@ export default function StoreProductPage() {
         <Link to={`/loja-virtual/${storeSlug}`} className="inline-flex min-h-11 items-center gap-2 text-base font-black hover:underline" style={{ color: palette.primary }}>
           <ArrowLeft className="h-5 w-5" aria-hidden="true" /> Voltar para {store.name}
         </Link>
-        {storefront.source === 'fallback' && (
+        {store.isDemo && (
           <span className="ml-3 align-middle">
             <ExampleDataChip />
           </span>

@@ -26,6 +26,7 @@ import { useAuth } from '../../context/AuthContext';
 import {
   EXAMPLE_STORE_SLUG,
   LvApiError,
+  activateCommercialAddon,
   createMyStore,
   fetchBusinessTypes,
   fetchTemplates,
@@ -141,6 +142,26 @@ export default function LojaVirtualHomePage() {
     setCreatingTemplate(template);
   };
 
+  const [gateBlocked, setGateBlocked] = useState(false);
+  const [activating, setActivating] = useState(false);
+
+  const activateStoreAddon = async () => {
+    setActivating(true);
+    setCreateError('');
+    try {
+      const result = await activateCommercialAddon('addon-loja-virtual');
+      if (result.checkoutUrl) {
+        window.location.assign(result.checkoutUrl);
+        return;
+      }
+      setGateBlocked(false);
+    } catch (err) {
+      setCreateError(lvErrorMessage(err, 'Não foi possível contratar a Loja Virtual agora.'));
+    } finally {
+      setActivating(false);
+    }
+  };
+
   const submitCreation = async () => {
     if (!creatingTemplate) return;
     const name = storeName.trim();
@@ -159,6 +180,7 @@ export default function LojaVirtualHomePage() {
         navigate(loginRedirectUrl(returnTo));
         return;
       }
+      if (err instanceof LvApiError && err.status === 402) setGateBlocked(true);
       setCreateError(lvErrorMessage(err, 'Não foi possível criar sua loja agora. Tente de novo em instantes.'));
     } finally {
       setCreating(false);
@@ -178,6 +200,9 @@ export default function LojaVirtualHomePage() {
           </h1>
           <p className="mt-4 max-w-2xl text-lg leading-8 text-white/90">
             Escolha o tipo do seu negócio, veja os modelos com prévia de verdade e crie sua loja em minutos. Seus clientes compram pelo celular e você recebe via Pix e cartão.
+          </p>
+          <p className="mt-3 max-w-2xl text-base font-bold text-white/85">
+            R$ 79,00/mês (add-on Loja Virtual) ou incluída no plano Business · taxa de 8% por venda · saldo na carteira em D+7, saque via Pix.
           </p>
           <div className="mt-7 flex flex-wrap gap-3">
             <a href="#tipos" className="inline-flex min-h-13 items-center gap-2 rounded-full bg-white px-6 py-3 text-lg font-black text-[#6d28d9] shadow-lg transition hover:bg-violet-50">
@@ -319,6 +344,17 @@ export default function LojaVirtualHomePage() {
                 <div className="mt-4">
                   <ErrorBanner message={createError} />
                 </div>
+                {gateBlocked && (
+                  <div className="mt-4 rounded-2xl bg-white/10 px-4 py-4">
+                    <p className="text-base font-bold text-white/90">
+                      Para abrir a loja, ative o add-on Loja Virtual (R$ 79,00/mês) ou assine o plano Business, que já inclui a loja.
+                    </p>
+                    <button type="button" onClick={() => void activateStoreAddon()} disabled={activating} className="mt-3 inline-flex min-h-12 items-center gap-2 rounded-full bg-white px-6 text-base font-black text-[#6d28d9] disabled:opacity-60">
+                      <Rocket className="h-5 w-5" aria-hidden="true" />
+                      {activating ? 'Contratando…' : 'Ativar Loja Virtual — R$ 79,00/mês'}
+                    </button>
+                  </div>
+                )}
                 <div className="mt-5 flex flex-wrap gap-3">
                   <button type="button" onClick={() => void submitCreation()} disabled={creating} className="inline-flex min-h-13 items-center gap-2 rounded-full bg-white px-7 py-3 text-lg font-black text-[#6d28d9] shadow-lg transition hover:bg-violet-50 disabled:opacity-60">
                     <Rocket className="h-5 w-5" aria-hidden="true" />

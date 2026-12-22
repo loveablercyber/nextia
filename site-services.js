@@ -288,7 +288,8 @@ export async function provisionAddonRealEffect(client, { userId, site, addonCode
       [userId],
     ).catch(() => ({ rows: [] }));
     if (existing.rows[0]) {
-      await client.query("UPDATE public.virtual_stores SET status='active',updated_at=NOW() WHERE id=$1", [existing.rows[0].id]).catch(() => undefined);
+      // Não força 'active': pausa do lojista é dele; o gate por add-on
+      // (loja-virtual-api) é quem abre/fecha a vitrine conforme o pagamento.
       return { virtualStoreSlug: existing.rows[0].slug };
     }
     const base = slugifySubdomain(site.business_name);
@@ -316,12 +317,10 @@ export async function provisionAddonRealEffect(client, { userId, site, addonCode
 }
 
 export async function deprovisionAddonRealEffect(client, { userId, addonCode }) {
-  if (addonCode === 'addon-loja-virtual') {
-    await client.query(
-      "UPDATE public.virtual_stores SET status='paused',updated_at=NOW() WHERE owner_user_id=$1 AND status='active'",
-      [userId],
-    ).catch(() => undefined);
-  }
+  // Loja virtual: suspender é efeito do gate dinâmico (add-on pausado/
+  // cancelado/inadimplente tira a vitrine do ar preservando os dados e
+  // reativa ao pagar). Não mexemos no status que o lojista controla.
+  void userId; void addonCode;
 }
 
 export async function ensureBookingSettings(client, site) {
