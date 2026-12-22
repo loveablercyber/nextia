@@ -145,11 +145,19 @@ interface MyAddon {
   pausedAt?: string | null;
   cancelledAt?: string | null;
   createdAt?: string;
+  statusLabel?: string;
+  subscriptionCheckoutUrl?: string | null;
+  creditCents?: number;
+  refundStatus?: string | null;
   effect?: {
     label: string;
     applied: boolean;
     appliedOnSite: boolean;
     requestStatus?: string | null;
+    serviceRequest?: {
+      status: string; dueAt?: string | null; deliveryNote?: string | null;
+      deliveryUrl?: string | null; deliveredAt?: string | null;
+    } | null;
   } | null;
 }
 
@@ -297,6 +305,8 @@ const ADDON_STATUS: Record<string, { label: string; className: string }> = {
   canceled: { label: "Cancelado", className: "bg-red-100 text-red-700" },
   cancelado: { label: "Cancelado", className: "bg-red-100 text-red-700" },
   pendente: { label: "Pendente", className: "bg-blue-100 text-blue-800" },
+  aguardando_autorizacao: { label: "Aguardando autorização", className: "bg-amber-100 text-amber-900" },
+  suspenso: { label: "Suspenso por mensalidade", className: "bg-red-100 text-red-800" },
   pending: { label: "Pendente", className: "bg-blue-100 text-blue-800" },
 };
 
@@ -818,7 +828,7 @@ export default function MyServicesPage() {
             {visibleEngagements.map((engagement) => {
               const isSite =
                 engagement.service_slug === "sites-prontos" || engagement.service_category === "digital";
-              const href = isSite ? "/painel/site" : `/painel/servicos/${engagement.public_code || engagement.id}`;
+              const href = isSite ? "/painel/meu-site" : `/painel/servicos/${engagement.public_code || engagement.id}`;
               return (
                 <article key={engagement.id} className="rounded-3xl border border-slate-200 bg-white p-5">
                   <div className="flex items-start justify-between gap-3">
@@ -906,7 +916,7 @@ export default function MyServicesPage() {
                     </a>
                   ) : (
                     <Link
-                      to="/painel/site"
+                      to="/painel/meu-site"
                       className="mt-4 inline-flex min-h-12 items-center gap-2 rounded-xl bg-slate-900 px-5 font-bold text-white hover:bg-slate-700"
                     >
                       Gerenciar meu site <ArrowRight className="h-5 w-5" />
@@ -1426,6 +1436,8 @@ export default function MyServicesPage() {
               const isActive = normalized === "active" || normalized === "ativo";
               const isPaused = normalized === "paused" || normalized === "pausado";
               const isPending = normalized === "pendente" || normalized === "pending";
+              const isAwaiting = normalized === "aguardando_autorizacao";
+              const isSuspended = normalized === "suspenso";
               const isCancelled = ["cancelled", "canceled", "cancelado"].includes(normalized);
               const pending = addonAction?.addonId === addon.id ? addonAction : null;
               return (
@@ -1442,7 +1454,18 @@ export default function MyServicesPage() {
                         {isPaused && addon.pausedAt && `Pausado em ${formatDate(addon.pausedAt)}`}
                         {isCancelled && addon.cancelledAt && `Cancelado em ${formatDate(addon.cancelledAt)}`}
                         {isPending && "Aguardando confirmação do pagamento"}
+                        {isAwaiting && "O valor já entrou na mensalidade a autorizar; o recurso liga após a autorização."}
+                        {isSuspended && "Suspenso até a mensalidade ser regularizada."}
+                        {Number(addon.creditCents || 0) > 0 && `Crédito disponível: ${formatMoney(Number(addon.creditCents))} — retomar não cobra de novo.`}
                       </p>
+                      {addon.effect?.serviceRequest && (
+                        <p className="mt-2 text-base font-bold text-slate-800">
+                          Equipe Nextia: {addon.effect.serviceRequest.status.replace(/_/g, " ")}
+                          {addon.effect.serviceRequest.dueAt && addon.effect.serviceRequest.status !== "entregue"
+                            ? ` · prazo ${formatDate(addon.effect.serviceRequest.dueAt)}` : ""}
+                          {addon.effect.serviceRequest.deliveryNote ? ` · ${addon.effect.serviceRequest.deliveryNote}` : ""}
+                        </p>
+                      )}
                       {addon.effect && !isPending && (
                         <p className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-sm font-bold ${addon.effect.applied ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
                           {addon.effect.label}
@@ -1492,7 +1515,7 @@ export default function MyServicesPage() {
                           <Pause className="h-4 w-4" /> Pausar
                         </button>
                       )}
-                      {isPaused && (
+                      {(isPaused || isSuspended) && (
                         <button
                           onClick={() => setAddonAction({ addonId: addon.id, action: "resume" })}
                           className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-green-100 px-4 font-bold text-green-800 hover:bg-green-200"
@@ -1507,6 +1530,16 @@ export default function MyServicesPage() {
                         >
                           <XCircle className="h-4 w-4" /> Cancelar
                         </button>
+                      )}
+                      {isAwaiting && addon.subscriptionCheckoutUrl && (
+                        <a
+                          href={addon.subscriptionCheckoutUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#1677FF] px-4 font-bold text-white hover:bg-blue-600"
+                        >
+                          <CreditCard className="h-4 w-4" /> Autorizar mensalidade
+                        </a>
                       )}
                       {isPending && (
                         <Link

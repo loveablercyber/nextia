@@ -319,7 +319,7 @@ export default function StoreDemoPage() {
                 <strong>Senha temporária:</strong> <code className="rounded bg-white px-2 py-1 font-bold">{demo.temporaryPassword}</code>
               </p>
               <p className="mt-3 text-sm leading-6 text-slate-600">
-                Copie a senha agora — por segurança ela só aparece nesta tela. Você já está conectado; troque a senha no painel quando puder.
+                Copie a senha agora — por segurança ela só aparece nesta tela. Você já está conectado; troque a senha no painel no primeiro acesso. Também enviamos um e-mail de verificação: confirme o e-mail para liberar o pagamento na ativação (sem isso o checkout não conclui).
               </p>
             </div>
           )}

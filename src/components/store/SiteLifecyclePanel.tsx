@@ -144,6 +144,16 @@ export default function SiteLifecyclePanel({ onRestored }: { onRestored?: () => 
     }
   }
 
+  async function createBackup() {
+    try {
+      const data = await requestJson<{ message?: string }>("/api/store/my-site/backup", { method: "POST" });
+      setFeedback(data.message || "Backup gerado.");
+      await loadVersions();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Não foi possível gerar o backup agora.");
+    }
+  }
+
   async function exportData() {
     try {
       const data = await requestJson<{ export: unknown }>("/api/store/my-site/export");
@@ -154,7 +164,7 @@ export default function SiteLifecyclePanel({ onRestored }: { onRestored?: () => 
       link.download = "meus-dados-nextia.json";
       link.click();
       URL.revokeObjectURL(url);
-      setFeedback("Arquivo com seus dados gerado: conteúdo do site, pedidos e domínio.");
+      setFeedback("Arquivo com seus dados gerado: site, contatos, agendamentos, add-ons, contrato, pedidos e domínio.");
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "Não foi possível exportar agora.");
     }
@@ -289,10 +299,13 @@ export default function SiteLifecyclePanel({ onRestored }: { onRestored?: () => 
             ))}
           </ul>
         )}
+        <button type="button" onClick={() => void createBackup()} className="mt-5 mr-3 inline-flex min-h-12 items-center gap-2 rounded-full bg-violet-700 px-5 text-lg font-black text-white transition hover:bg-violet-800">
+          <History className="h-5 w-5" aria-hidden="true" /> Gerar backup agora
+        </button>
         <button type="button" onClick={() => void exportData()} className="mt-5 inline-flex min-h-12 items-center gap-2 rounded-full border-2 border-slate-300 px-5 text-lg font-black text-slate-700 transition hover:bg-slate-50">
           <Download className="h-5 w-5" aria-hidden="true" /> Exportar meus dados
         </button>
-        <p className="mt-2 text-base text-slate-500">Baixa um arquivo com o conteúdo do seu site, pedidos e domínio — sua cópia em caso de cancelamento.</p>
+        <p className="mt-2 text-base text-slate-500">Baixa um arquivo com site, contatos, agendamentos, add-ons, contrato, pedidos e domínio — sua cópia em caso de cancelamento.</p>
       </section>
 
       <section className="rounded-3xl border bg-white p-5" aria-label="Guia rápido do painel">

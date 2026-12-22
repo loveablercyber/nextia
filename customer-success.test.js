@@ -91,9 +91,10 @@ describe('Etapa 10 ownership and RBAC', () => {
     const output = recorder();
     await handleCustomerSuccessRoute({ method: 'POST' }, {}, new URL(`https://test/api/customer-success/subscriptions/${contractId}/cancel`), { client, session: clientSession, json: output.json, readJson: async () => ({ reason: 'price' }) });
     expect(output.calls[0].status).toBe(404);
-    const update = client.query.mock.calls.find(([sql]) => String(sql).includes('UPDATE public.commercial_plan_contracts'));
-    expect(update[1].slice(0, 2)).toEqual([contractId, clientSession.id]);
-    expect(String(update[0])).toContain('user_id=$2');
+    const select = client.query.mock.calls.find(([sql]) => String(sql).includes('FROM public.commercial_plan_contracts'));
+    expect(select[1]).toEqual([contractId, clientSession.id]);
+    expect(String(select[0])).toContain('user_id=$2');
+    expect(client.query.mock.calls.some(([sql]) => String(sql).includes('UPDATE public.commercial_plan_contracts'))).toBe(false);
   });
 
   it('blocks clients from administrative customer-success data', async () => {
@@ -106,6 +107,7 @@ describe('Etapa 10 ownership and RBAC', () => {
     const contract = { id: contractId, user_id: clientSession.id, status: 'active', version: 1, cancellation_requested_at: new Date('2026-09-16T10:00:00Z') };
     const client = { query: vi.fn(async (sql) => {
       const text = String(sql);
+      if (text.includes('SELECT * FROM public.commercial_plan_contracts')) return { rows: [{ ...contract, cancellation_requested_at: null }] };
       if (text.includes('UPDATE public.commercial_plan_contracts')) return { rows: [contract] };
       if (text.includes('INSERT INTO public.retention_signals')) return { rows: [{ id: '33333333-3333-4333-8333-333333333333' }] };
       if (text.includes('INSERT INTO public.subscription_events')) return { rows: [{ id: 'event' }] };

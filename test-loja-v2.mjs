@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { buildPreapprovalPayload } from './mp-payments.js';
 import { isKnownPublicSeoPath, isStoreDynamicPath } from './seo-routing.js';
+import { addonEffectFor as sharedAddonEffectFor } from './site-services.js';
 
 const serverSrc = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
 const acquisitionSrc = fs.readFileSync(new URL('./acquisition-api.js', import.meta.url), 'utf8');
@@ -31,7 +32,7 @@ function extract(src, startMarker, endMarker) {
 }
 
 const v2Block = extract(serverSrc, '// === helpers puros da loja v2 ===', '// === fim dos helpers puros da loja v2 ===');
-const v2 = new Function(`
+const v2 = new Function('addonEffectFor', `
   ${v2Block}
   return {
     computeStoreQuote, validateArtSelection, recomputeContractMonthlyCents, validateAddonMargin, computeLicenseSaleCents, computePremiumPrices, computePremiumQuote, validatePremiumConsent, slugifySubdomain, validateDomainName,
@@ -55,7 +56,7 @@ const v2 = new Function(`
     serializeOwnServiceCycle, serializeOwnServiceSubscription, ownServiceTimeline,
     nextOwnServiceCycleWindow, ownSubscriptionTransition, ownSubscriptionWebhookDecision, ownServiceRevenueCents,
   };
-`)();
+`)(sharedAddonEffectFor);
 const {
   computeStoreQuote, validateArtSelection, recomputeContractMonthlyCents, validateAddonMargin, computeLicenseSaleCents, computePremiumPrices, computePremiumQuote, validatePremiumConsent, slugifySubdomain, validateDomainName,
   domainRdapUrl, interpretRdapResponse, resolveDomainAvailability, resolveDomainPriceCents, domainAvailabilityNote,
@@ -1110,7 +1111,7 @@ check('pedido de plano grava base sem add-ons e client_addons pendentes', () => 
   assert.ok(serverSrc.includes('plan_period_amount_cents'));
   assert.ok(serverSrc.includes('computePlanPeriodBaseCents({'));
   assert.ok(serverSrc.includes('extractSelectionAddons(selection)'));
-  assert.ok(serverSrc.includes("ON CONFLICT (user_id, addon_code) WHERE status IN ('pendente', 'active', 'paused') DO NOTHING"));
+  assert.ok(serverSrc.includes("ON CONFLICT (user_id, addon_code) WHERE status IN ('pendente', 'active', 'paused', 'aguardando_autorizacao', 'suspenso') DO NOTHING"));
 });
 
 check('processOrderPayment: branch de add-on avulso e ativação/cancelamento de pendentes', () => {
@@ -1128,10 +1129,12 @@ check('recálculo de contrato sincroniza preapproval do MP sem bloquear', () => 
   assert.ok(serverSrc.includes("'falhou'"));
 });
 
-check('ativação de add-on: mensal com contrato ativa na hora; senão checkout', () => {
+check('ativação de add-on: mensal só ativa com autorização; senão checkout', () => {
   const activate = extract(serverSrc, "if (url.pathname === '/api/store/addons/activate'", '// ===== Loja V2: site do cliente =====');
   assert.ok(activate.includes("addon.billing_cycle === 'monthly' && contract"));
-  assert.ok(activate.includes('activated: true'));
+  assert.ok(activate.includes('aguardando_autorizacao'));
+  assert.ok(activate.includes('awaitingAuthorization'));
+  assert.ok(activate.includes('activated: activatedNow'));
   assert.ok(activate.includes("item_type, item_id, item_name"));
   assert.ok(activate.includes("'service',$3,$4,$5,$5,$5,'BRL'"));
   assert.ok(activate.includes('checkoutUrl, orderId: commercialOrderId'));
@@ -2591,12 +2594,12 @@ check('add-ons: efeito real no site (módulos ligados, solicitação registrada,
   assert.equal(v2.addonEffectFor('addon-email-profissional').request, 'email');
   assert.equal(v2.addonEffectStatus('addon-agendamento', 'active').applied, true);
   assert.equal(v2.addonEffectStatus('addon-agendamento', 'paused').applied, false);
-  assert.ok(v2.addonEffectStatus('addon-bot-whatsapp', 'active').label.includes('Bot de WhatsApp ativo'));
+  assert.ok(v2.addonEffectStatus('addon-bot-whatsapp', 'active').label.includes('Bot de WhatsApp solicitado'));
   assert.ok(serverSrc.includes('async function applyAddonEffect'), 'efeito aplicado no servidor');
-  assert.ok(serverSrc.includes("source='addon'"), 'módulo ligado com origem addon');
+  assert.ok(serverSrc.includes('recomputeSiteModules'), 'módulos recomputados plano+add-ons');
   assert.ok(serverSrc.includes('await applyAddonEffect(client, { userId: addon.user_id'), 'pausar/retomar/cancelar aplica efeito');
-  assert.ok(serverSrc.includes('Add-ons escolhidos na demonstração/checkout nascem ativos no site'), 'demo/checkout ativa com efeito');
-  assert.ok(serverSrc.includes('Efeito real dos add-ons da demonstração no site ativado'), 'ativação do site aplica efeitos');
+  assert.ok(serverSrc.includes('aguardando_autorizacao'), 'mensal aguarda autorização');
+  assert.ok(serverSrc.includes('Add-ons da demonstração: avulso pago nasce ativo'), 'ativação do site aplica efeitos');
   assert.ok(serverSrc.includes('appliedOnSite'), 'painel recebe o efeito aplicado');
   assert.ok(acquisitionSrc.includes('checkoutOptions'), 'add-ons da demo seguem para o checkout');
   assert.ok(acquisitionSrc.includes("status='selected'"), 'seleção da demo espelhada em site_addons');

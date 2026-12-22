@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Blocks, CheckCircle2, ExternalLink, Globe2, Loader2, Mail, RefreshCw, Save, Timer, WalletCards } from 'lucide-react';
 
 type Addon = { code:string;name:string;description?:string;amount_cents:number;billing_cycle:string };
-type Demo = { business_name:string;segment_slug:string;expires_at:string;active:boolean;demoUrl:string;checkoutUrl:string;plan_name_snapshot:string;activation_amount_cents:number;monthly_amount_cents:number;addons:Addon[];availableAddons:Addon[];domainRegistration:Addon|null };
+type Demo = { business_name:string;segment_slug:string;expires_at:string;active:boolean;state?:string;daysRemaining?:number;emailVerified?:boolean;checkoutBlockedUntilEmailVerified?:boolean;mustChangePassword?:boolean;demoUrl:string;checkoutUrl:string;plan_name_snapshot:string;activation_amount_cents:number;monthly_amount_cents:number;addons:Addon[];availableAddons:Addon[];domainRegistration:Addon|null };
 type SiteModule = { code:string;name:string;description:string;category:string;enabled:boolean|null;source:string|null };
 type CustomerSite = { id:string;business_name:string;segment_slug:string;lifecycle_status:string;demo_experience_plan_id:string;selected_plan_id:string;content_revision:number;modules:SiteModule[] };
 const money = new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'});
@@ -48,7 +48,21 @@ export default function DemoProjectPage() {
     return false;
   }
 
+  async function resendVerification(){
+    setMessage('');
+    try{
+      const response=await fetch('/api/auth/resend-verification',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'});
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(data.error||'Não foi possível reenviar.');
+      setMessage(data.message||'E-mail de verificação reenviado. Confira sua caixa de entrada.');
+    }catch(cause){ setMessage(cause instanceof Error?cause.message:'Não foi possível reenviar.'); }
+  }
+
   async function proceedToCheckout(){
+    if(demo?.checkoutBlockedUntilEmailVerified){
+      setMessage('Verifique seu e-mail antes de pagar: enviamos um link para você. Use “Reenviar verificação” se não chegou.');
+      return;
+    }
     if(!domain.trim()){
       setMessage('Informe o domínio que deseja registrar ou conectar antes de revisar o pedido.');
       return;
@@ -81,6 +95,21 @@ export default function DemoProjectPage() {
       <p className="mt-2 max-w-2xl text-sm text-indigo-100">{demo.active?'Sua demonstração é temporária. A contratação só acontece depois da sua confirmação e do pagamento.':'Seu período gratuito terminou, mas o site, o conteúdo e as configurações continuam vinculados à sua conta e podem ser reativados.'}</p>
       {demo.active?<a href={demo.demoUrl} target="_blank" rel="noreferrer" className="mt-5 inline-flex items-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-black text-indigo-700">Abrir site demonstrativo <ExternalLink className="h-4 w-4"/></a>:<a href="#reativar-site" className="mt-5 inline-flex items-center gap-2 rounded-xl bg-amber-300 px-5 py-3 text-sm font-black text-slate-950">Reativar este site <RefreshCw className="h-4 w-4"/></a>}
     </section>
+
+    {demo.checkoutBlockedUntilEmailVerified&&<section className="rounded-3xl border border-amber-300 bg-amber-50 p-6">
+      <h2 className="flex items-center gap-2 text-xl font-black text-amber-950"><Mail className="h-6 w-6"/> Verifique seu e-mail para ativar</h2>
+      <p className="mt-2 text-base text-amber-950">O pagamento só libera depois da verificação do e-mail. Enviamos um link para o endereço da sua conta.</p>
+      <button onClick={()=>void resendVerification()} className="mt-4 inline-flex min-h-12 items-center gap-2 rounded-xl bg-amber-600 px-5 text-base font-black text-white">Reenviar verificação</button>
+      {message&&<p className="mt-3 text-base font-bold text-amber-950">{message}</p>}
+    </section>}
+    {demo.mustChangePassword&&<section className="rounded-3xl border border-amber-300 bg-amber-50 p-6">
+      <h2 className="text-xl font-black text-amber-950">Troque sua senha temporária</h2>
+      <p className="mt-2 text-base text-amber-950">Você entrou com a senha temporária da demonstração. <a className="font-black underline" href="/painel/configuracoes">Alterar minha senha</a></p>
+    </section>}
+    {demo.state==='expirada'&&<section className="rounded-3xl border border-slate-300 bg-white p-6">
+      <h2 className="text-xl font-black text-slate-950">Demonstração expirada</h2>
+      <p className="mt-2 text-base text-slate-800">O período de 7 dias terminou e o site saiu do ar, mas todo o conteúdo continua guardado. Ative um plano abaixo para publicar de novo.</p>
+    </section>}
 
     <section className="grid gap-4 md:grid-cols-3">
       <Card icon={<WalletCards/>} title="Plano selecionado"><strong>{demo.plan_name_snapshot}</strong><p>{money.format(demo.activation_amount_cents/100)} de ativação</p><p>{money.format(demo.monthly_amount_cents/100)}/mês</p></Card>

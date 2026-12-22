@@ -26,6 +26,7 @@ import {
 import { requestJson } from "../../lib/appData";
 import SiteRenderer, { type SiteContent as RendererSiteContent } from "../../components/store/SiteRenderer";
 import SiteLifecyclePanel from "../../components/store/SiteLifecyclePanel";
+import SiteOperationsPanel from "../../components/store/SiteOperationsPanel";
 import type {
   StoreTemplate as RendererTemplate,
   StoreTemplateCardLayout,
@@ -95,6 +96,10 @@ interface MySite {
   status: "demo" | "ativo" | "sem_site" | string;
   demoUrl?: string;
   expiresAt?: string | null;
+  subdomainUrl?: string | null;
+  publicUrl?: string | null;
+  lifecycleStatus?: string;
+  demoExpired?: boolean;
 }
 
 interface MyReports {
@@ -1648,6 +1653,7 @@ export default function MySitePage() {
         )}
       </section>
 
+      <SiteOperationsPanel subdomainUrl={site?.subdomainUrl || null} />
       <SiteLifecyclePanel onRestored={() => { void loadSite(); }} />
     </div>
   );

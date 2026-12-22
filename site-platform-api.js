@@ -2,6 +2,22 @@ import { randomUUID } from 'node:crypto';
 import { createSlidingWindowLimiter, requestIp } from './operational-guards.js';
 import { handleEvolutionWebhook } from './evolution-whatsapp.js';
 import { isWhatsAppConfigured } from './site-message-delivery.js';
+import { modulesForAddonCodes, recomputeSiteModules } from './site-services.js';
+
+// Fonte única de conteúdo: site_content é a canônica (a que o público lê);
+// preview e site_instances.content são espelhos para leitores legados.
+async function mirrorSiteContent(client, site, content) {
+  await client.query(
+    'UPDATE public.site_instances SET content=$2,updated_at=NOW() WHERE id=$1',
+    [site.id, JSON.stringify(content)],
+  ).catch(() => undefined);
+  if (site.acquisition_preview_id) {
+    await client.query(
+      'UPDATE public.acquisition_preview_projects SET content=$2,updated_at=NOW() WHERE id=$1',
+      [site.acquisition_preview_id, JSON.stringify(content)],
+    ).catch(() => undefined);
+  }
+}
 
 const SITE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Segmentos aceitos: os 12 da loja (store_segments) + os legados do funil
@@ -105,7 +121,16 @@ async function sitePayload(client, site) {
     client.query(`SELECT a.code,a.name,a.description,a.amount_cents,a.billing_cycle,sa.status
       FROM public.site_addons sa JOIN public.commercial_addons a ON a.code=sa.addon_code WHERE sa.site_id=$1 ORDER BY a.name`, [site.id]),
   ]);
-  return { ...site, modules: modules.rows, addons: addons.rows, demoUrl: `/demonstracao/${site.public_key}` };
+  const domain = (await client.query(
+    'SELECT subdomain,custom_domain,status FROM public.client_domains WHERE site_id=$1 ORDER BY created_at LIMIT 1',
+    [site.id],
+  ).catch(() => ({ rows: [] }))).rows[0] || null;
+  return {
+    ...site, modules: modules.rows, addons: addons.rows,
+    demoUrl: `/demonstracao/${site.public_key}`,
+    subdomain: domain?.subdomain || null,
+    publicUrl: domain?.subdomain ? `https://${domain.subdomain}.nextia.dev.br` : null,
+  };
 }
 
 export async function handleSitePlatformApi(req, res, url, deps) {
@@ -155,6 +180,13 @@ export async function handleSitePlatformApi(req, res, url, deps) {
           VALUES($1,$2,$3,'web_form',$4) RETURNING id,public_code`, [site.id,contact.id,`MSG-${randomUUID().slice(0,8).toUpperCase()}`,subject])).rows[0];
         await client.query(`INSERT INTO public.site_messages(conversation_id,direction,sender_contact_id,body,delivery_status)
           VALUES($1,'inbound',$2,$3,'received')`, [conversation.id,contact.id,message]);
+        await client.query(
+          `INSERT INTO public.site_events(site_key,user_id,event_type,metadata)
+           SELECT $1,m.user_id,'contato',$2 FROM public.organization_members m
+           JOIN public.site_instances si ON si.organization_id=m.organization_id
+           WHERE si.id=$3 AND m.status='active' ORDER BY (m.role='owner') DESC LIMIT 1`,
+          [publicContactMatch[1], JSON.stringify({ siteId: site.id, source: 'public_contact' }), site.id],
+        ).catch(() => undefined);
         await client.query(`INSERT INTO public.notifications(user_id,title,message,type)
           SELECT m.user_id,'Nova mensagem pelo site',$2,'info' FROM public.organization_members m
           JOIN public.site_instances si ON si.organization_id=m.organization_id
@@ -173,10 +205,33 @@ export async function handleSitePlatformApi(req, res, url, deps) {
           si.demo_expires_at expires_at,sc.content
         FROM public.site_instances si JOIN public.site_content sc ON sc.site_id=si.id
         WHERE si.public_key=$1 AND (si.lifecycle_status='active' OR (si.lifecycle_status='demo' AND si.demo_expires_at>NOW()))`, [publicMatch[1]]);
-      if (!result.rows[0]) return json(res,404,{error:'Site não encontrado ou demonstração expirada.',code:'SITE_UNAVAILABLE'});
+      if (!result.rows[0]) {
+        const suspended = (await client.query(
+          `SELECT si.id,si.public_key,si.business_name,si.lifecycle_status FROM public.site_instances si
+           WHERE si.public_key=$1 AND si.lifecycle_status='suspended'`, [publicMatch[1]],
+        ).catch(() => ({ rows: [] }))).rows[0];
+        if (suspended) return json(res,200,{site:{...suspended,suspended:true,modules:[]},preview:{...suspended,suspended:true,modules:[]}});
+        return json(res,404,{error:'Site não encontrado ou demonstração expirada.',code:'SITE_UNAVAILABLE'});
+      }
       const site = result.rows[0];
       const modules = (await client.query('SELECT module_code code,enabled FROM public.site_modules WHERE site_id=$1 ORDER BY module_code', [site.id])).rows;
-      return json(res,200,{site:{...site,modules},preview:{...site,modules}});
+      const enabledModules = new Set(modules.filter((m) => m.enabled).map((m) => m.code));
+      const [domain, blogPosts, customPages] = await Promise.all([
+        client.query('SELECT subdomain,custom_domain,status FROM public.client_domains WHERE site_id=$1 ORDER BY created_at LIMIT 1', [site.id]).catch(() => ({ rows: [] })),
+        enabledModules.has('blog')
+          ? client.query(`SELECT id,slug,title,excerpt,body,cover_url,published_at FROM public.site_blog_posts
+              WHERE site_id=$1 AND status='published' ORDER BY published_at DESC LIMIT 20`, [site.id]).catch(() => ({ rows: [] }))
+          : Promise.resolve({ rows: [] }),
+        client.query(`SELECT id,slug,title,body,published_at FROM public.site_custom_pages
+            WHERE site_id=$1 AND status='published' ORDER BY created_at LIMIT 20`, [site.id]).catch(() => ({ rows: [] })),
+      ]);
+      const subdomain = domain.rows[0]?.subdomain || null;
+      const payload = {
+        ...site, modules, subdomain,
+        publicUrl: subdomain ? `https://${subdomain}.nextia.dev.br` : null,
+        blogPosts: blogPosts.rows, customPages: customPages.rows,
+      };
+      return json(res,200,{site:payload,preview:payload});
     }
 
     const profile = await getSessionProfile(req, client);
@@ -293,6 +348,7 @@ export async function handleSitePlatformApi(req, res, url, deps) {
           ON CONFLICT(site_id) DO UPDATE SET content=EXCLUDED.content,updated_by=EXCLUDED.updated_by,updated_at=NOW()`, [site.id,JSON.stringify(content),profile.id]);
         await client.query(`INSERT INTO public.site_content_revisions(site_id,revision,segment_slug,template_slug,theme,content,reason,created_by)
           VALUES($1,$2,$3,$4,$5,$6,'manual_save',$7)`, [site.id,revision,site.segment_slug,site.template_slug,JSON.stringify(theme),JSON.stringify(content),profile.id]);
+        await mirrorSiteContent(client, site, content);
         await client.query('COMMIT');
         return json(res,200,{saved:true,revision});
       } catch (cause) { await client.query('ROLLBACK'); throw cause; }
@@ -329,12 +385,17 @@ export async function handleSitePlatformApi(req, res, url, deps) {
           ON CONFLICT(site_id) DO UPDATE SET content=EXCLUDED.content,updated_by=EXCLUDED.updated_by,updated_at=NOW()`, [site.id,JSON.stringify(content),profile.id]);
         await client.query(`INSERT INTO public.site_content_revisions(site_id,revision,segment_slug,template_slug,theme,content,reason,created_by)
           VALUES($1,$2,$3,$4,$5,$6,'segment_changed',$7)`, [site.id,revision,segment,template,JSON.stringify(theme),JSON.stringify(content),profile.id]);
-        await client.query(`DELETE FROM public.site_modules sm USING public.module_definitions m WHERE sm.site_id=$1
-          AND sm.module_code=m.code AND cardinality(m.eligible_segments)>0 AND NOT ($2=ANY(m.eligible_segments))`, [site.id,segment]);
-        await client.query(`INSERT INTO public.site_modules(site_id,module_code,enabled,source)
-          SELECT $1,m.code,TRUE,'demo' FROM public.module_definitions m WHERE m.active=TRUE AND m.demo_available=TRUE
-          AND (cardinality(m.eligible_segments)=0 OR $2=ANY(m.eligible_segments))
-          ON CONFLICT(site_id,module_code) DO UPDATE SET enabled=TRUE,source='demo',updated_at=NOW()`, [site.id,segment]);
+        // Trocar modelo/segmento NUNCA religa módulo não contratado:
+        // demo volta aos módulos da demonstração; site pago recalcula
+        // plano + add-ons ativos (bypass fechado).
+        await mirrorSiteContent(client, { ...site, segment_slug: segment, template_slug: template }, content);
+        if (site.acquisition_preview_id) {
+          await client.query(
+            'UPDATE public.acquisition_preview_projects SET segment_slug=$2,template_slug=$3,updated_at=NOW() WHERE id=$1',
+            [site.acquisition_preview_id, segment, template],
+          ).catch(() => undefined);
+        }
+        await recomputeSiteModules(client, site.id);
         await client.query(`INSERT INTO public.audit_log(actor_user_id,action,entity_type,entity_id,metadata)
           VALUES($1,'site.segment_changed','site_instance',$2,$3)`, [profile.id,site.id,JSON.stringify({from:site.segment_slug,to:segment,revision})]);
         await client.query('COMMIT');
@@ -352,13 +413,21 @@ export async function handleSitePlatformApi(req, res, url, deps) {
         AND (cardinality(eligible_segments)=0 OR $2=ANY(eligible_segments))`, [moduleMatch[2],site.segment_slug])).rows[0];
       if (!definition) return json(res,404,{error:'Módulo indisponível para este segmento.'});
       const enabled = body.enabled === true;
+      let source = site.lifecycle_status === 'demo' ? 'demo' : 'plan';
       if (site.lifecycle_status !== 'demo' && enabled) {
-        const entitled = (await client.query(`SELECT 1 FROM public.plan_module_entitlements WHERE plan_id=$1 AND module_code=$2 AND enabled=TRUE`, [site.selected_plan_id,moduleMatch[2]])).rowCount > 0;
-        if (!entitled) return json(res,409,{error:'Este módulo não está incluído no plano atual.',code:'MODULE_NOT_ENTITLED'});
+        const planEntitled = (await client.query(`SELECT 1 FROM public.plan_module_entitlements WHERE plan_id=$1 AND module_code=$2 AND enabled=TRUE`, [site.selected_plan_id,moduleMatch[2]])).rowCount > 0;
+        const activeAddons = (await client.query(`SELECT addon_code FROM public.site_addons WHERE site_id=$1 AND status='active'`, [site.id]).catch(() => ({ rows: [] }))).rows.map((row) => row.addon_code);
+        const addonEntitled = modulesForAddonCodes(activeAddons).has(moduleMatch[2]);
+        if (!planEntitled && !addonEntitled) return json(res,409,{error:'Este módulo não está incluído no plano nem em add-on ativo.',code:'MODULE_NOT_ENTITLED'});
+        source = planEntitled ? 'plan' : 'addon';
       }
+      const configuration = {
+        ...(body.configuration && typeof body.configuration === 'object' ? body.configuration : {}),
+        manual: enabled ? 'on' : 'off',
+      };
       await client.query(`INSERT INTO public.site_modules(site_id,module_code,enabled,source,configuration)
-        VALUES($1,$2,$3,$4,$5) ON CONFLICT(site_id,module_code) DO UPDATE SET enabled=EXCLUDED.enabled,
-        configuration=EXCLUDED.configuration,updated_at=NOW()`, [site.id,moduleMatch[2],enabled,site.lifecycle_status==='demo'?'demo':'plan',JSON.stringify(body.configuration && typeof body.configuration==='object' ? body.configuration : {})]);
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(site_id,module_code) DO UPDATE SET enabled=EXCLUDED.enabled,source=EXCLUDED.source,
+        configuration=EXCLUDED.configuration,updated_at=NOW()`, [site.id,moduleMatch[2],enabled,source,JSON.stringify(configuration)]);
       return json(res,200,{saved:true,moduleCode:moduleMatch[2],enabled});
     }
 

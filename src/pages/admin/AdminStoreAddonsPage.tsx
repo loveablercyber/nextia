@@ -16,6 +16,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { requestJson } from "../../lib/appData";
+import AdminServiceQueue from "../../components/admin/AdminServiceQueue";
 
 interface StoreAddon {
   code: string;
@@ -455,6 +456,8 @@ export default function AdminStoreAddonsPage() {
           <Plus className="h-5 w-5" /> Novo add-on
         </button>
       </div>
+
+      <AdminServiceQueue />
 
       <div className="mt-6 grid gap-4 sm:grid-cols-2">
         <div className="rounded-2xl border bg-white p-5">

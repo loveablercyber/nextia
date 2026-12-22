@@ -177,7 +177,25 @@ export async function handleAcquisitionApi(req, res, url, deps) {
       // nascem cobrados e ativos na ativação, não apenas marcados.
       const demoAddonCodes = Array.isArray(demo.addons) ? demo.addons.map((addon) => addon.code).filter(Boolean) : [];
       const checkoutOptions = demoAddonCodes.length ? `&options=${encodeURIComponent(demoAddonCodes.join(','))}` : '';
-      return json(res, 200, { demo: { ...demo, active: demo.demo_status === 'active' && new Date(demo.expires_at).getTime() > Date.now(), availableAddons, domainRegistration, demoUrl: `/demonstracao/${demo.share_key}`, checkoutUrl: `/checkout?service=sites-prontos&plan=${encodeURIComponent(demo.selected_plan_id || '')}&demo=${demo.share_key}${checkoutOptions}` } });
+      const authRow = (await client.query(
+        'SELECT must_change_password FROM public.local_auth_users WHERE id=$1', [profile.id],
+      ).catch(() => ({ rows: [] }))).rows[0];
+      const expiresMs = new Date(demo.expires_at).getTime();
+      const state = demo.lifecycle_status === 'active' ? 'publicado'
+        : demo.lifecycle_status === 'suspended' ? 'suspenso'
+        : (demo.demo_status === 'expired' || expiresMs <= Date.now()) ? 'expirada' : 'ativa';
+      return json(res, 200, { demo: {
+        ...demo,
+        active: state === 'ativa',
+        state,
+        daysRemaining: Math.max(0, Math.ceil((expiresMs - Date.now()) / 86400000)),
+        emailVerified: Boolean(profile.emailVerified),
+        checkoutBlockedUntilEmailVerified: !profile.emailVerified,
+        mustChangePassword: Boolean(authRow?.must_change_password),
+        availableAddons, domainRegistration,
+        demoUrl: `/demonstracao/${demo.share_key}`,
+        checkoutUrl: `/checkout?service=sites-prontos&plan=${encodeURIComponent(demo.selected_plan_id || '')}&demo=${demo.share_key}${checkoutOptions}`,
+      } });
     }
 
     if (url.pathname === '/api/acquisition/my-demo/configuration' && req.method === 'POST') {
@@ -338,9 +356,11 @@ export async function handleAcquisitionApi(req, res, url, deps) {
           VALUES($1,$2,'sites-prontos','Site profissional','digital',$3,$4,$5,$6,$7,$8,'site_ready_v1','client_admin','demo_active','demo',$9,$10,$11)
           ON CONFLICT(demo_session_id) WHERE demo_session_id IS NOT NULL DO UPDATE SET user_id=EXCLUDED.user_id,plan_id=EXCLUDED.plan_id,plan_name_snapshot=EXCLUDED.plan_name_snapshot,activation_amount_cents=EXCLUDED.activation_amount_cents,monthly_amount_cents=EXCLUDED.monthly_amount_cents,updated_at=NOW() RETURNING id`,
         [`DEMO-${randomUUID().slice(0,8).toUpperCase()}`,userId,preview.segment_slug,clean(preview.segment_slug.replace(/-/g,' '),80),preview.template_slug,preview.business_name,plan.id,plan.name,activationTotal,monthlyTotal,session.id]);
-        await client.query(`UPDATE public.acquisition_preview_projects SET owner_user_id=$2,engagement_id=$3,demo_status='active',expires_at=LEAST(expires_at,NOW()+INTERVAL '7 days'),updated_at=NOW() WHERE id=$1`, [preview.id,userId,engagement.rows[0].id]);
+        await client.query(`UPDATE public.acquisition_preview_projects SET owner_user_id=$2,engagement_id=$3,demo_status='active',expires_at=NOW()+INTERVAL '7 days',updated_at=NOW() WHERE id=$1`, [preview.id,userId,engagement.rows[0].id]);
         const persistedPreview = { ...preview, owner_user_id:userId, engagement_id:engagement.rows[0].id };
         const site = await provisionSiteFromPreview(client, { preview:persistedPreview, session, userId, engagementId:engagement.rows[0].id });
+        await client.query("UPDATE public.site_instances SET demo_expires_at=NOW()+INTERVAL '7 days',updated_at=NOW() WHERE id=$1 AND lifecycle_status='demo'", [site.id]).catch(() => undefined);
+        site.demo_expires_at = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
         await client.query(`UPDATE public.acquisition_funnel_sessions SET user_id=$2,consent_recovery=$3,accepted_terms_at=NOW(),demo_created_at=COALESCE(demo_created_at,NOW()),current_step='complete',last_activity_at=NOW(),updated_at=NOW() WHERE id=$1`, [session.id,userId,body.consentRecovery===true]);
         if (body.consentRecovery === true) await client.query(`INSERT INTO public.acquisition_abandonment_contacts(session_id,name,email,phone,consented_at) VALUES($1,$2,$3,$4,NOW()) ON CONFLICT(session_id) DO UPDATE SET name=EXCLUDED.name,email=EXCLUDED.email,phone=EXCLUDED.phone,consented_at=NOW(),revoked_at=NULL,updated_at=NOW()`, [session.id,name,contactEmail,contactPhone||null]);
         await appendEvent(client, session, 'demo_created', { planId: plan.id, segment: preview.segment_slug }, 'demo_created');

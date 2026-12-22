@@ -3,6 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSlidingWindowLimiter } from './operational-guards.js';
+import { mercadoPagoConfig, mpApiBaseUrl } from './mp-payments.js';
+import {
+  PAST_DUE_GRACE_DAYS, addonEffectFor, ensureAddonServiceRequest, ownerSite,
+  provisionAddonRealEffect, reactivateSiteForBilling, recomputeSiteModules,
+  suspendSiteForBilling,
+} from './site-services.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -110,6 +116,43 @@ async function openRetentionSignal(client, { customerId, subscriptionId, type, s
   return result.rows[0] || null;
 }
 
+// Assinatura autorizada: add-ons mensais que aguardavam ligam de verdade
+// (módulos/fila/provisionamento) e site suspenso por mensalidade volta.
+async function activateAwaitingAddons(client, contract) {
+  const awaiting = await client.query(
+    `UPDATE public.client_addons SET status='active',started_at=COALESCE(started_at,NOW()),updated_at=NOW()
+     WHERE contract_id=$1 AND status='aguardando_autorizacao' RETURNING *`,
+    [contract.id],
+  ).catch(() => ({ rows: [] }));
+  const site = await ownerSite(client, contract.user_id);
+  for (const addon of awaiting.rows) {
+    if (site) {
+      const effect = addonEffectFor(addon.addon_code);
+      let request = null;
+      if (effect.request) {
+        request = await ensureAddonServiceRequest(client, {
+          userId: contract.user_id, siteId: site.id, clientAddonId: addon.id,
+          addonCode: addon.addon_code, addonName: addon.addon_name,
+        }).catch(() => null);
+      }
+      await client.query(
+        `INSERT INTO public.site_addons(site_id,addon_code,status,configuration)
+         VALUES ($1,$2,'active',$3)
+         ON CONFLICT(site_id,addon_code) DO UPDATE SET status='active',configuration=EXCLUDED.configuration,updated_at=NOW()`,
+        [site.id, addon.addon_code, JSON.stringify({
+          modules: effect.modules, request: effect.request || null,
+          requestStatus: request?.status || (effect.request ? 'solicitado' : null),
+          serviceRequestId: request?.id || null, label: effect.activeLabel,
+          appliedAt: new Date().toISOString(),
+        })],
+      ).catch(() => undefined);
+      await provisionAddonRealEffect(client, { userId: contract.user_id, site, addonCode: addon.addon_code }).catch(() => ({}));
+    }
+  }
+  if (site) await recomputeSiteModules(client, site.id);
+  return awaiting.rows.length;
+}
+
 export async function syncProviderSubscription(client, { contractId, resourceId, providerEventId, providerData }) {
   const locked = await client.query('SELECT * FROM public.commercial_plan_contracts WHERE id=$1 FOR UPDATE', [contractId]);
   const contract = locked.rows[0];
@@ -136,6 +179,19 @@ export async function syncProviderSubscription(client, { contractId, resourceId,
   if (event.rows[0]) await appendOutbox(client, 'subscription', contractId, eventType, {
     subscriptionId: contractId, customerId: contract.user_id, fromStatus: contract.status, toStatus: nextStatus,
   }, `${eventType}:${providerEventId}`);
+  if (nextStatus === 'active') {
+    await client.query(
+      'UPDATE public.commercial_plan_contracts SET grace_until=NULL,suspended_at=NULL,updated_at=NOW() WHERE id=$1',
+      [contractId],
+    ).catch(() => undefined);
+    await activateAwaitingAddons(client, updated.rows[0]);
+    await reactivateSiteForBilling(client, { userId: contract.user_id });
+  } else if (nextStatus === 'cancelled' || nextStatus === 'paused') {
+    await suspendSiteForBilling(client, {
+      userId: contract.user_id,
+      reason: nextStatus === 'cancelled' ? 'assinatura cancelada no Mercado Pago' : 'assinatura pausada no Mercado Pago',
+    });
+  }
   return { contract: updated.rows[0], duplicate: !event.rows[0] };
 }
 
@@ -173,9 +229,24 @@ export async function syncRecurringPayment(client, { contractId, resourceId, pro
     );
     await recordSubscriptionEvent(client, { subscriptionId: contractId, eventType: 'subscription.renewed', fromStatus: contract.status, toStatus: 'active', providerEventId, providerResourceId: resourceId, occurredAt: approvedAt, metadata: { amountCents, currency: contract.currency, nextBillingAt } });
     await appendOutbox(client, 'subscription', contractId, 'subscription.renewed', { subscriptionId: contractId, customerId: contract.user_id, amountCents, nextBillingAt }, `subscription.renewed:${providerEventId}`);
+    await client.query(
+      'UPDATE public.commercial_plan_contracts SET grace_until=NULL,suspended_at=NULL,updated_at=NOW() WHERE id=$1',
+      [contractId],
+    ).catch(() => undefined);
+    const renewedContract = (await client.query('SELECT * FROM public.commercial_plan_contracts WHERE id=$1', [contractId])).rows[0];
+    if (renewedContract) await activateAwaitingAddons(client, renewedContract);
+    await reactivateSiteForBilling(client, { userId: contract.user_id });
     return { renewed: true };
   }
-  await client.query("UPDATE public.commercial_plan_contracts SET status='past_due',version=version+1,updated_at=NOW() WHERE id=$1", [contractId]);
+  await client.query(
+    `UPDATE public.commercial_plan_contracts SET status='past_due',
+       grace_until=NOW()+($2||' days')::interval,version=version+1,updated_at=NOW() WHERE id=$1`,
+    [contractId, String(PAST_DUE_GRACE_DAYS)],
+  );
+  await client.query(
+    `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Mensalidade em atraso',$2,'payment')`,
+    [contract.user_id, `A cobrança da mensalidade não foi aprovada. Você tem ${PAST_DUE_GRACE_DAYS} dias de carência para regularizar no Mercado Pago; depois disso o site e os add-ons mensais são suspensos até o pagamento.`],
+  ).catch(() => undefined);
   await recordSubscriptionEvent(client, { subscriptionId: contractId, eventType: 'subscription.payment_failed', fromStatus: contract.status, toStatus: 'past_due', providerEventId, providerResourceId: resourceId, metadata: { providerStatus: providerData.status } });
   await openRetentionSignal(client, { customerId: contract.user_id, subscriptionId: contractId, type: 'payment_failed', severity: 'high', reason: 'Pagamento recorrente não aprovado pelo gateway.', evidence: { providerEventId, providerStatus: providerData.status }, nextAction: 'Revisar cobrança no gateway e contatar o cliente conforme preferências.' });
   await appendOutbox(client, 'subscription', contractId, 'subscription.payment_failed', { subscriptionId: contractId, customerId: contract.user_id, providerStatus: providerData.status }, `subscription.payment_failed:${providerEventId}`);
@@ -184,7 +255,7 @@ export async function syncRecurringPayment(client, { contractId, resourceId, pro
 
 async function clientOverview(client, customerId, page, limit) {
   const offset = (page - 1) * limit;
-  const contracts = await client.query(`SELECT id,plan_id,plan_name,service_slug,status,billing_cycle,monthly_amount_cents,currency,current_period_start,current_period_end,next_billing_at,cancellation_requested_at,cancel_at,cancelled_at,created_at FROM public.commercial_plan_contracts WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`, [customerId, limit, offset]);
+  const contracts = await client.query(`SELECT id,plan_id,plan_name,service_slug,status,billing_cycle,monthly_amount_cents,currency,current_period_start,current_period_end,next_billing_at,cancellation_requested_at,cancel_at,cancelled_at,created_at,grace_until,suspended_at,cancel_effective_at,subscription_checkout_url FROM public.commercial_plan_contracts WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`, [customerId, limit, offset]);
   const events = await client.query(`SELECT e.* FROM public.subscription_events e JOIN public.commercial_plan_contracts c ON c.id=e.subscription_id WHERE c.user_id=$1 ORDER BY e.occurred_at DESC,e.id DESC LIMIT $2`, [customerId, limit]);
   const services = await client.query(`SELECT id,service_slug,service_name_snapshot,status,activated_at,completed_at,created_at FROM public.service_engagements WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2`, [customerId, limit]);
   const feedback = await client.query(`SELECT id,rating,comment,context,created_at FROM public.customer_feedback WHERE customer_id=$1 ORDER BY created_at DESC LIMIT $2`, [customerId, limit]);
@@ -212,7 +283,50 @@ async function adminOverview(client, page, limit) {
   const contracts = await client.query(`SELECT c.*,p.name customer_name,p.email customer_email FROM public.commercial_plan_contracts c JOIN public.profiles p ON p.id=c.user_id ORDER BY c.updated_at DESC LIMIT $1 OFFSET $2`, [limit, offset]);
   const risks = await client.query(`SELECT r.*,p.name customer_name,p.email customer_email,c.plan_name FROM public.retention_signals r JOIN public.profiles p ON p.id=r.customer_id LEFT JOIN public.commercial_plan_contracts c ON c.id=r.subscription_id WHERE r.status IN ('open','acknowledged') ORDER BY CASE r.severity WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,r.detected_at DESC LIMIT $1`, [limit]);
   const suggestions = await client.query(`SELECT s.*,p.name customer_name,p.email customer_email,cs.name current_service_name,ss.name suggested_service_name FROM public.expansion_suggestions s JOIN public.profiles p ON p.id=s.customer_id LEFT JOIN public.commercial_services cs ON cs.slug=s.current_service_slug JOIN public.commercial_services ss ON ss.slug=s.suggested_service_slug ORDER BY s.created_at DESC LIMIT $1`, [limit]);
-  return { summary: summary.rows[0], subscriptions: contracts.rows, risks: risks.rows, suggestions: suggestions.rows, pagination: { page, limit } };
+  const [byPlan, byModel, byAddon, pendingAged, conversion] = await Promise.all([
+    client.query(`SELECT plan_id, plan_name, COUNT(*)::int contracts,
+        COUNT(*) FILTER(WHERE status='active')::int active,
+        COUNT(*) FILTER(WHERE status='subscription_pending')::int subscription_pending,
+        COUNT(*) FILTER(WHERE status='past_due')::int past_due,
+        COUNT(*) FILTER(WHERE status='cancelled')::int cancelled,
+        COALESCE(SUM(CASE WHEN billing_cycle='annual' THEN ROUND(monthly_amount_cents/12.0) ELSE monthly_amount_cents END)
+          FILTER(WHERE status='active' AND currency='BRL'),0)::bigint mrr_cents,
+        COALESCE(SUM(CASE WHEN billing_cycle='annual' THEN ROUND(monthly_amount_cents/12.0) ELSE monthly_amount_cents END)
+          FILTER(WHERE status='subscription_pending' AND currency='BRL'),0)::bigint pending_mrr_cents
+      FROM public.commercial_plan_contracts GROUP BY plan_id, plan_name ORDER BY mrr_cents DESC`).catch(() => ({ rows: [] })),
+    client.query(`SELECT template_slug, segment_slug, COUNT(*)::int sites,
+        COUNT(*) FILTER(WHERE lifecycle_status='active')::int active,
+        COUNT(*) FILTER(WHERE lifecycle_status='demo')::int demo,
+        COUNT(*) FILTER(WHERE lifecycle_status='suspended')::int suspended
+      FROM public.site_instances GROUP BY template_slug, segment_slug ORDER BY sites DESC LIMIT 50`).catch(() => ({ rows: [] })),
+    client.query(`SELECT addon_code, addon_name, COUNT(*)::int total,
+        COUNT(*) FILTER(WHERE status='active')::int active,
+        COUNT(*) FILTER(WHERE status='aguardando_autorizacao')::int awaiting,
+        COALESCE(SUM(amount_cents) FILTER(WHERE status='active' AND billing_cycle='monthly'),0)::bigint mrr_cents
+      FROM public.client_addons GROUP BY addon_code, addon_name ORDER BY active DESC, total DESC`).catch(() => ({ rows: [] })),
+    client.query(`SELECT COUNT(*)::int total,
+        COUNT(*) FILTER(WHERE created_at < NOW()-INTERVAL '3 days')::int over_3_days,
+        COALESCE(SUM(monthly_amount_cents),0)::bigint pending_cents
+      FROM public.commercial_plan_contracts WHERE status='subscription_pending'`).catch(() => ({ rows: [{ total: 0, over_3_days: 0, pending_cents: 0 }] })),
+    client.query(`SELECT COUNT(*)::int demos,
+        COUNT(*) FILTER(WHERE demo_status='published')::int converted,
+        COUNT(*) FILTER(WHERE demo_status='expired')::int expired
+      FROM public.acquisition_preview_projects`).catch(() => ({ rows: [{ demos: 0, converted: 0, expired: 0 }] })),
+  ]);
+  const demoStats = conversion.rows[0] || { demos: 0, converted: 0, expired: 0 };
+  return {
+    summary: summary.rows[0], subscriptions: contracts.rows, risks: risks.rows, suggestions: suggestions.rows,
+    metrics: {
+      byPlan: byPlan.rows, byModel: byModel.rows, byAddon: byAddon.rows,
+      subscriptionPending: pendingAged.rows[0],
+      demoConversion: {
+        ...demoStats,
+        rate: Number(demoStats.demos) > 0 ? Number(demoStats.converted) / Number(demoStats.demos) : 0,
+      },
+      mrrCents: Number(summary.rows[0]?.mrr_cents || 0),
+    },
+    pagination: { page, limit },
+  };
 }
 
 async function customerTimeline(client, customerId, limit) {
@@ -313,28 +427,83 @@ export async function handleCustomerSuccessRoute(req, res, url, { client, sessio
     if (!isUuid(cancelMatch[1])) return json(res, 400, { error: 'Assinatura inválida.' });
     const body = await readJson(req);
     const reason = normalizeCancellationReason(body.reason, body.note);
+    const existing = (await client.query(
+      'SELECT * FROM public.commercial_plan_contracts WHERE id=$1 AND user_id=$2',
+      [cancelMatch[1], session.id],
+    )).rows[0];
+    if (!existing) return json(res, 404, { error: 'Assinatura não encontrada.' });
+    if (existing.status === 'cancelled') {
+      return json(res, 200, { message: 'Esta assinatura já está cancelada.', subscription: existing });
+    }
+    // Quem nunca autorizou (ou ainda não ativou) cancela na hora: cancela a
+    // preapproval no MP e suspende o site — sem depender de análise.
+    if (['subscription_pending', 'activation_pending', 'pending'].includes(existing.status)) {
+      let mpSync = 'sem_assinatura';
+      const mpConfig = mercadoPagoConfig();
+      if (existing.subscription_id && mpConfig.configured) {
+        try {
+          const response = await fetch(`${mpApiBaseUrl()}/preapproval/${encodeURIComponent(existing.subscription_id)}`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${mpConfig.accessToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: 'cancelled' }),
+          });
+          mpSync = response.ok ? 'ok' : 'falhou';
+        } catch { mpSync = 'falhou'; }
+      }
+      await client.query('BEGIN');
+      try {
+        const updated = await client.query(
+          `UPDATE public.commercial_plan_contracts SET status='cancelled',cancelled_at=NOW(),
+             cancellation_requested_at=COALESCE(cancellation_requested_at,NOW()),
+             cancellation_reason_code=$3,cancellation_reason_note=$4,cancellation_requested_by=$2,
+             cancellation_executed_at=NOW(),cancellation_executed_by=$2,
+             cancel_effective_at=NOW(),mp_sync_status=$5,version=version+1,updated_at=NOW()
+           WHERE id=$1 AND user_id=$2 RETURNING *`,
+          [cancelMatch[1], session.id, reason.code, reason.note, mpSync],
+        );
+        await recordSubscriptionEvent(client, {
+          subscriptionId: existing.id, eventType: 'subscription.cancelled',
+          fromStatus: existing.status, toStatus: 'cancelled', actorId: session.id,
+          metadata: { reason: reason.code, note: reason.note, effect: 'immediate_never_authorized', mpSync },
+        });
+        await suspendSiteForBilling(client, { userId: session.id, reason: 'plano cancelado antes da autorização' });
+        await client.query(
+          `INSERT INTO public.audit_log(actor_user_id,action,entity_type,entity_id,metadata) VALUES($1,'SUBSCRIPTION_CANCELLED','subscription',$2,$3)`,
+          [session.id, existing.id, JSON.stringify({ reason: reason.code, mpSync })],
+        );
+        await client.query('COMMIT');
+        return json(res, 200, {
+          subscription: updated.rows[0], mpSync,
+          message: 'Plano cancelado. A cobrança recorrente foi encerrada e o site foi suspenso; seu conteúdo continua guardado.',
+        });
+      } catch (error) { await client.query('ROLLBACK'); throw error; }
+    }
+    if (!['active', 'past_due', 'paused'].includes(existing.status)) {
+      return json(res, 409, { error: 'Esta assinatura não pode ser cancelada neste estado.' });
+    }
+    if (existing.cancellation_requested_at) {
+      return json(res, 200, { message: 'Solicitação de cancelamento já registrada — a equipe executa e avisa aqui.', subscription: existing });
+    }
     await client.query('BEGIN');
     try {
       const result = await client.query(
-        `UPDATE public.commercial_plan_contracts SET cancellation_requested_at=COALESCE(cancellation_requested_at,NOW()),
+        `UPDATE public.commercial_plan_contracts SET cancellation_requested_at=NOW(),
          cancellation_reason_code=$3,cancellation_reason_note=$4,cancellation_requested_by=$2,version=version+1,updated_at=NOW()
-         WHERE id=$1 AND user_id=$2 AND status IN ('active','past_due','paused') AND cancellation_requested_at IS NULL RETURNING *`,
+         WHERE id=$1 AND user_id=$2 RETURNING *`,
         [cancelMatch[1], session.id, reason.code, reason.note],
       );
       const contract = result.rows[0];
-      if (!contract) {
-        const existing = (await client.query('SELECT cancellation_requested_at FROM public.commercial_plan_contracts WHERE id=$1 AND user_id=$2', [cancelMatch[1], session.id])).rows[0];
-        await client.query('ROLLBACK');
-        return existing?.cancellation_requested_at
-          ? json(res, 200, { message: 'Solicitação de cancelamento já registrada.' })
-          : json(res, 404, { error: 'Assinatura elegível não encontrada.' });
-      }
-      await recordSubscriptionEvent(client, { subscriptionId: contract.id, eventType: 'subscription.cancellation_requested', fromStatus: contract.status, toStatus: contract.status, actorId: session.id, metadata: { reason: reason.code, note: reason.note, effect: 'awaiting_commercial_review' } });
-      await openRetentionSignal(client, { customerId: session.id, subscriptionId: contract.id, type: 'cancellation_requested', severity: 'high', reason: `Cancelamento solicitado: ${reason.code}.`, evidence: { note: reason.note }, nextAction: 'Analisar solicitação e política comercial aplicável.' });
+      await recordSubscriptionEvent(client, { subscriptionId: contract.id, eventType: 'subscription.cancellation_requested', fromStatus: contract.status, toStatus: contract.status, actorId: session.id, metadata: { reason: reason.code, note: reason.note, effect: 'awaiting_admin_execution' } });
+      await openRetentionSignal(client, { customerId: session.id, subscriptionId: contract.id, type: 'cancellation_requested', severity: 'high', reason: `Cancelamento solicitado: ${reason.code}.`, evidence: { note: reason.note }, nextAction: 'Executar o cancelamento no Admin (Recorrência) ou reter o cliente.' });
       await appendOutbox(client, 'subscription', contract.id, 'subscription.cancellation_requested', { subscriptionId: contract.id, customerId: session.id, reason: reason.code }, `subscription.cancellation_requested:${contract.id}:${contract.cancellation_requested_at?.toISOString?.() || contract.cancellation_requested_at}`);
+      await client.query(
+        `INSERT INTO public.notifications(user_id,title,message,type)
+         SELECT id,'Cancelamento de plano solicitado',$1,'payment' FROM public.profiles WHERE role='admin'`,
+        [`Cliente ${session.email || session.id} solicitou cancelamento (${reason.code}). Execute em Admin → Recorrência.`],
+      ).catch(() => undefined);
       await client.query(`INSERT INTO public.audit_log(actor_user_id,action,entity_type,entity_id,metadata) VALUES($1,'SUBSCRIPTION_CANCELLATION_REQUESTED','subscription',$2,$3)`, [session.id, contract.id, JSON.stringify({ reason: reason.code })]);
       await client.query('COMMIT');
-      return json(res, 202, { subscription: contract, message: 'Solicitação registrada para análise.' });
+      return json(res, 202, { subscription: contract, message: 'Solicitação registrada. A equipe executa o cancelamento (preapproval no Mercado Pago + suspensão na data certa) e você é avisado aqui.' });
     } catch (error) { await client.query('ROLLBACK'); throw error; }
   }
 

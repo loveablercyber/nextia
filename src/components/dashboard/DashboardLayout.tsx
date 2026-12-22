@@ -17,7 +17,7 @@ interface DashboardLayoutProps {
 const globalNavItems = [
   { to: '/painel', icon: LayoutDashboard, label: 'Visão geral', exact: true },
   { to: '/painel/ofertas', icon: Sparkles, label: 'Ofertas e upgrades' },
-  { to: '/painel/site', icon: Globe2, label: 'Meu site' },
+  { to: '/painel/meu-site', icon: Globe2, label: 'Meu site' },
   { to: '/painel/mensagens', icon: MessageSquare, label: 'Mensagens do site' },
   { to: '/painel/servicos', icon: FolderOpen, label: 'Serviços contratados' },
   { to: '/painel/pedidos', icon: ClipboardList, label: 'Meus pedidos' },
