@@ -3825,6 +3825,26 @@ async function createStoreCheckoutPreference({ commercialOrderId, title, totalCe
 
 // Aplica o resultado do estorno nos três lados (pedido da loja, pedido
 // comercial, fatura) e avisa o cliente. Usado pelo cancelamento do Admin,
+// Query opcional dentro de transação: .catch() sozinho NÃO basta — uma
+// falha aborta a transação inteira (25P02) e o COMMIT vira rollback
+// silencioso (estorno "aplicado" na resposta, pedido intacto no banco).
+// SAVEPOINT isola a falha opcional do restante da transação.
+let txSavepointSeq = 0;
+async function tryQueryTx(client, sql, params) {
+  txSavepointSeq += 1;
+  const sp = `sp_try_${txSavepointSeq}`;
+  await client.query(`SAVEPOINT ${sp}`);
+  try {
+    const result = await client.query(sql, params);
+    await client.query(`RELEASE SAVEPOINT ${sp}`);
+    return result;
+  } catch {
+    await client.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => undefined);
+    await client.query(`RELEASE SAVEPOINT ${sp}`).catch(() => undefined);
+    return { rows: [] };
+  }
+}
+
 // pela rota de refund e pelo webhook refunded/chargeback.
 async function applySupplierOrderRefund(client, { supplierOrder, refundStatus, refundProviderId = null, reason = null, notify = true }) {
   const paymentStatus = refundStatus === 'estornado' || refundStatus === 'chargeback' ? 'estornado' : 'pendente_manual';
@@ -3841,24 +3861,24 @@ async function applySupplierOrderRefund(client, { supplierOrder, refundStatus, r
     [supplierOrder.id, paymentStatus, refundStatus, refundProviderId, reason],
   );
   if (paymentStatus === 'estornado') {
-    await client.query(
+    await tryQueryTx(client,
       `UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1`,
       [supplierOrder.commercial_order_id],
-    ).catch(() => undefined);
-    await client.query(
+    );
+    await tryQueryTx(client,
       `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`,
       [supplierOrder.commercial_order_id],
-    ).catch(() => undefined);
+    );
   }
   if (notify && supplierOrder.user_id) {
-    await client.query(
+    await tryQueryTx(client,
       `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,$2,$3,'payment')`,
       [supplierOrder.user_id,
         paymentStatus === 'estornado' ? 'Estorno confirmado' : 'Estorno em andamento',
         paymentStatus === 'estornado'
           ? `O valor do pedido ${supplierOrder.public_code} foi estornado para a forma de pagamento original.`
           : `O pedido ${supplierOrder.public_code} foi cancelado e o estorno está sendo processado pela equipe Nextia.`],
-    ).catch(() => undefined);
+    );
   }
   return updated.rows[0] || supplierOrder;
 }
@@ -4487,10 +4507,10 @@ try {
     const refundStatus = providerData.status === 'charged_back' ? 'chargeback' : 'estornado';
     let mirrored = false;
     if (order.item_type === 'partner_product') {
-      const supplierResult = await client.query(
+      const supplierResult = await tryQueryTx(client,
         'SELECT * FROM public.supplier_orders WHERE commercial_order_id = $1 FOR UPDATE',
         [order.id],
-      ).catch(() => ({ rows: [] }));
+      );
       const supplierOrder = supplierResult.rows[0];
       if (supplierOrder && supplierOrder.payment_status !== 'estornado') {
         await client.query(
@@ -4508,14 +4528,14 @@ try {
         mirrored = true;
       }
     } else if (order.item_type === 'own_service') {
-      const ownUpdated = await client.query(
+      const ownUpdated = await tryQueryTx(client,
         `UPDATE public.own_service_orders
          SET payment_status = 'estornado', refund_status = 'estornado',
              refund_requested_at = COALESCE(refund_requested_at, NOW()), updated_at = NOW()
          WHERE commercial_order_id = $1 AND payment_status <> 'estornado'
          RETURNING id`,
         [order.id],
-      ).catch(() => ({ rows: [] }));
+      );
       mirrored = ownUpdated.rows.length > 0;
     }
     if (order.status !== 'refunded') {
@@ -4523,10 +4543,10 @@ try {
         `UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1`,
         [order.id],
       );
-      await client.query(
+      await tryQueryTx(client,
         `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`,
         [order.id],
-      ).catch(() => undefined);
+      );
       mirrored = true;
     }
     await client.query('COMMIT');
@@ -8712,16 +8732,16 @@ async function handleCatalogApi(req, res, url) {
             reason: 'admin_cancelamento',
           });
         } else if (cancelling && current.payment_status !== 'pago') {
-          await client.query(
+          await tryQueryTx(client,
             `UPDATE public.commercial_orders SET status = 'cancelled', updated_at = NOW()
              WHERE id = $1 AND status NOT IN ('paid', 'active', 'refunded')`,
             [current.commercial_order_id],
-          ).catch(() => undefined);
-          await client.query(
+          );
+          await tryQueryTx(client,
             `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW()
              WHERE order_id = $1 AND status <> 'paid'`,
             [current.commercial_order_id],
-          ).catch(() => undefined);
+          );
         }
         await client.query('COMMIT');
         return json(res, 200, {

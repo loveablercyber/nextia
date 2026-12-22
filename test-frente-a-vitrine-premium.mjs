@@ -150,6 +150,8 @@ check('rotas Frente A registradas (cliente + Admin)', () => {
     "supplier-orders\\\/([^/]+)\\\/model-change",
     "'/api/admin/store/reviews'",
     'attemptSupplierOrderRefund',
+    'tryQueryTx',
+    'SAVEPOINT',
     'applySupplierOrderRefund',
     "model-change:",
     'aguardando_diferenca',
