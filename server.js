@@ -52,7 +52,8 @@ import {
   ensureAddonServiceRequest, ensureBookingSettings, ensureClientSubdomain,
   normalizeBookingSettings, ownerSite, provisionAddonRealEffect,
   reactivateSiteForBilling, recomputeSiteModules, slugifySubdomain as slugifySiteSubdomain,
-  suspendSiteForBilling, sweepBillingConsequences,
+  siteOwnerUserId, suspendSiteForBilling, sweepBillingConsequences,
+  sweepDemoAndDomainNotices,
 } from './site-services.js';
 
 const port = Number(process.env.PORT || 3000);
@@ -5147,7 +5148,8 @@ try {
         // Subdomínio próprio do site ativo + agenda padrão quando o plano
         // ou add-on inclui agendamento.
         const subdomainRow = await ensureClientSubdomain(client, { userId: order.user_id, site: activatedSiteRow })
-          .catch(() => null);
+          .catch((err) => { console.error('[Activation Subdomain]', err.message); return null; });
+        console.log('[Activation Subdomain]', activatedSiteId, subdomainRow?.subdomain || null);
         const bookingModule = await client.query(
           "SELECT enabled FROM public.site_modules WHERE site_id=$1 AND module_code='booking'",
           [activatedSiteId],
