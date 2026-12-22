@@ -239,4 +239,20 @@ check('0063 cria partner_store_favorites (sem colidir com a 0039)', () => {
   assert.ok(serverSrc.includes("'0063_favoritos_vitrine.sql'"));
 });
 
+// 0064: commercial_orders aceita 'refunded' (constraint antiga sem o valor
+// abortava a transação do estorno — 23514 no staging).
+const migration0064 = fs.readFileSync(
+  new URL('./database/migrations/0064_commercial_orders_refunded.sql', import.meta.url), 'utf8',
+);
+await db.exec(`CREATE TABLE public.commercial_orders (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'payment_pending', 'paid', 'active', 'failed', 'cancelled')));`);
+await db.exec(migration0064);
+await db.exec(migration0064);
+await db.query(`INSERT INTO public.commercial_orders (status) VALUES ('refunded'), ('paid')`);
+check('0064 commercial_orders aceita refunded (idempotente)', () => {
+  assert.ok(serverSrc.includes("'0064_commercial_orders_refunded.sql'"));
+});
+
 console.log(`\n${passed}/${passed} testes Frente A passaram`);
