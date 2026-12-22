@@ -393,10 +393,10 @@ export default function StoreHomePage() {
               A CarolSol, ecossistema digital de beleza criado pela Nextia, reúne salão, loja e academia online na mesma estrutura de site com agendamento que o seu negócio pode ter.
             </p>
             <Link
-              to="/portfolio/carolsol"
+              to="/loja/testar?servico=salao-agendamento&segmento=saloes&plano=salao"
               className="mt-6 inline-flex min-h-12 items-center gap-2 rounded-full bg-white px-6 text-base font-black text-[#4c1d95] transition hover:bg-violet-50"
             >
-              Ver o case CarolSol <ArrowRight className="h-5 w-5" aria-hidden="true" />
+              Testar grátis por 7 dias <ArrowRight className="h-5 w-5" aria-hidden="true" />
             </Link>
           </div>
           <div>

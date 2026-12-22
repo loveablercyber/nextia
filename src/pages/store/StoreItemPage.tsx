@@ -125,7 +125,7 @@ export default function StoreItemPage() {
   const plans = useCommercialPlans();
   const { user } = useAuth();
   const localItem = slug ? findDigitalService(slug) : undefined;
-  const { product: apiItem, loading: apiLoading } = useStoreProduct(localItem ? undefined : slug);
+  const { product: apiItem, loading: apiLoading } = useStoreProduct(localItem || (slug && findFallbackOwnService(slug)) ? undefined : slug);
   const item: StoreItem | undefined = localItem || apiItem || (slug ? findPremiumModel(slug) : undefined);
   const { segments } = useStoreSegments();
   const { detail: plansDetail } = usePlansDetail();
@@ -637,8 +637,8 @@ export default function StoreItemPage() {
             <p className="mt-2 text-base leading-7 text-white/85">
               A mesma estrutura de site com agendamento que o seu salão pode ter — criada pela Nextia para um ecossistema real de beleza.
             </p>
-            <Link to="/portfolio/carolsol" className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-full bg-white px-5 text-base font-black text-[#4c1d95] transition hover:bg-violet-50">
-              Ver o case CarolSol <ArrowRight className="h-5 w-5" aria-hidden="true" />
+            <Link to="/loja/testar?servico=salao-agendamento&segmento=saloes&plano=salao" className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-full bg-white px-5 text-base font-black text-[#4c1d95] transition hover:bg-violet-50">
+              Testar grátis por 7 dias <ArrowRight className="h-5 w-5" aria-hidden="true" />
             </Link>
           </div>
         )}

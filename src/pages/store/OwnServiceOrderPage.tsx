@@ -193,6 +193,12 @@ export default function OwnServiceOrderPage() {
             >
               {submitting ? 'Criando pedido…' : user ? <>Pagar {formatBRL(summary?.totalCents || 0)} <ArrowRight className="h-6 w-6" aria-hidden="true" /></> : <>Entrar e pagar <ArrowRight className="h-6 w-6" aria-hidden="true" /></>}
             </button>
+            {!user && (
+              <p className="mt-2 text-center text-sm font-semibold text-slate-500">
+                Seu briefing e este resumo ficam guardados — após entrar, você volta direto para este pedido.{' '}
+                <Link to={`/cadastro?redirect=${encodeURIComponent(`/loja/${service.slug}/pedir-servico`)}`} className="font-black text-[#7b2ff7] hover:underline">Criar conta grátis</Link>
+              </p>
+            )}
             <p className="mt-3 flex items-center justify-center gap-1.5 text-center text-sm font-semibold text-slate-500">
               <Lock className="h-4 w-4" aria-hidden="true" /> Pagamento seguro via Mercado Pago (Pix ou cartão).
             </p>

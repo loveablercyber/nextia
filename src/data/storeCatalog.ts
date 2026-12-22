@@ -59,7 +59,7 @@ export interface StoreItem {
   activateHref?: string;
   /** CTA de teste grátis (serviços com demo). */
   trialHref?: string;
-  /** Link secundário de detalhes (ex.: /planos). */
+  /** Link secundário de detalhes dentro da loja. */
   detailsHref?: string;
   /** Mostra o case CarolSol no detalhe (só flagship). */
   showCarolSolCase?: boolean;
@@ -154,7 +154,6 @@ export const digitalServices: StoreItem[] = [
     ],
     activateHref: '/loja/testar?modo=contratar&servico=salao-agendamento&segmento=saloes&plano=salao',
     trialHref: '/loja/testar?servico=salao-agendamento&segmento=saloes&plano=salao',
-    detailsHref: '/solucoes/saloes',
     showCarolSolCase: true,
     recurring: true,
     sortOrder: 1,
@@ -180,8 +179,8 @@ export const digitalServices: StoreItem[] = [
       'Botão de WhatsApp sempre visível',
       'Sem precisar de site completo para começar',
     ],
-    activateHref: '/nextia-bio',
-    trialHref: '/nextia-bio',
+    activateHref: '/loja/testar?modo=contratar&servico=bio-agendamento&plano=start',
+    trialHref: '/loja/testar?servico=bio-agendamento&plano=start',
     recurring: true,
     sortOrder: 2,
   },
@@ -206,7 +205,6 @@ export const digitalServices: StoreItem[] = [
     ],
     activateHref: '/loja/testar?modo=contratar&servico=site-start&plano=start',
     trialHref: '/loja/testar?servico=site-start&plano=start',
-    detailsHref: '/planos',
     recurring: true,
     sortOrder: 3,
   },
@@ -232,7 +230,6 @@ export const digitalServices: StoreItem[] = [
     ],
     activateHref: '/loja/testar?modo=contratar&servico=site-pro&plano=pro',
     trialHref: '/loja/testar?servico=site-pro&plano=pro',
-    detailsHref: '/planos',
     recurring: true,
     sortOrder: 4,
   },
@@ -258,7 +255,6 @@ export const digitalServices: StoreItem[] = [
     ],
     activateHref: '/loja/testar?modo=contratar&servico=site-business&plano=business',
     trialHref: '/loja/testar?servico=site-business&plano=business',
-    detailsHref: '/planos',
     recurring: true,
     sortOrder: 5,
   },

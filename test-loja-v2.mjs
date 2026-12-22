@@ -2674,4 +2674,40 @@ check('imagens: nenhum item compartilha foto; premium com prévia real própria 
   assert.ok(!storePhotosSrc.includes('base64'), 'fotos fora do bundle do frontend');
 });
 
+// --- Defeito 22/12: compra deslogado escondia o resumo atrás do login ---
+check('pedido de produto deslogado mostra o resumo antes de pedir login', () => {
+  const src = fs.readFileSync(new URL('./src/pages/store/ProductOrderPage.tsx', import.meta.url), 'utf8');
+  assert.ok(!src.includes('if (!authLoading && !user) {\n      navigate(`/login'), 'sem redirecionamento automático para login');
+  assert.ok(src.includes('aria-label="Resumo do pedido"'), 'resumo renderizado para visitante');
+  assert.ok(src.includes('Entrar para concluir o pedido'), 'login pedido após o resumo, de forma clara');
+  assert.ok(src.includes('suas escolhas não se perdem'), 'avisa que o pedido é preservado');
+  assert.ok(src.includes("const loginHref = `/login?redirect=${encodeURIComponent(returnPath)}`"), 'login retorna ao resumo');
+  assert.ok(src.includes("const registerHref = `/cadastro?redirect=${encodeURIComponent(returnPath)}`"), 'cadastro retorna ao resumo');
+  assert.ok(src.includes('{user && (\n        <form'), 'endereço/pagamento só após login');
+  const loginSrc = fs.readFileSync(new URL('./src/pages/LoginPage.tsx', import.meta.url), 'utf8');
+  assert.ok(loginSrc.includes('/cadastro?redirect=${encodeURIComponent(redirectParam)}'), 'link Cadastre-se preserva o retorno');
+  const ownSrc = fs.readFileSync(new URL('./src/pages/store/OwnServiceOrderPage.tsx', import.meta.url), 'utf8');
+  assert.ok(ownSrc.includes('Resumo do pedido') && ownSrc.includes('ficam guardados'), 'serviço próprio: resumo visível deslogado com retorno');
+});
+
+// --- Decisão 22/12: loja sem página de planos nem links do site antigo ---
+check('nenhum link da loja aponta para /planos ou páginas do site antigo', () => {
+  const oldPaths = ['/planos', '/solucoes', '/cases', '/portfolio', '/nextia-bio', '/bauru/', '/contato', '/orcamento', '/modelos', '/sites', '/crie-seu-site'];
+  const files = [
+    'src/components/store/StoreShell.tsx', 'src/components/store/PlanComparison.tsx',
+    'src/pages/store/StoreHomePage.tsx', 'src/pages/store/StoreItemPage.tsx',
+    'src/pages/store/HelpPage.tsx', 'src/data/storeCatalog.ts', 'visual-agent-api.js',
+  ];
+  for (const file of files) {
+    const src = fs.readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+    for (const old of oldPaths) {
+      const linkPattern = new RegExp(`(to=|href=|path:|activateHref:|trialHref:|detailsHref:|'|")${old.replace('/', '\\/')}(['"#?/]|$)`);
+      assert.ok(!linkPattern.test(src), `${file} ainda linka para ${old}`);
+    }
+  }
+  const shell = fs.readFileSync(new URL('./src/components/store/StoreShell.tsx', import.meta.url), 'utf8');
+  assert.ok(!shell.includes("['Planos'"), 'menu sem item Planos');
+  assert.ok(shell.includes("['Meus Serviços', '/painel/meus-servicos']"), 'menu dentro da loja/painel');
+});
+
 console.log(`\n${passed} testes passaram.`);

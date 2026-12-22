@@ -66,12 +66,12 @@ export default function ProductOrderPage() {
     }
   }, [draft, slug, navigate]);
 
-  // Exige login: sem sessão, vai para /login com retorno (padrão ?redirect= do LoginPage).
-  useEffect(() => {
-    if (!authLoading && !user) {
-      navigate(`/login?redirect=${encodeURIComponent(returnPath)}`, { replace: true });
-    }
-  }, [authLoading, user, navigate, returnPath]);
+  // Visitante deslogado VÊ o resumo do pedido primeiro (defeito 22/12: o
+  // redirecionamento automático para /login escondia o resumo). O login só é
+  // pedido no bloco abaixo do resumo, com retorno para esta página e o
+  // rascunho preservado em sessionStorage — nada das seleções se perde.
+  const loginHref = `/login?redirect=${encodeURIComponent(returnPath)}`;
+  const registerHref = `/cadastro?redirect=${encodeURIComponent(returnPath)}`;
 
   useEffect(() => {
     if (user?.name) setCustomerName((current) => current || user.name);
@@ -164,7 +164,7 @@ export default function ProductOrderPage() {
     }
   }
 
-  if (authLoading || loading) {
+  if (loading) {
     return (
       <StoreShell activeNav="loja" hideBottomNav>
         <div className="mx-auto w-full max-w-3xl animate-pulse px-4 py-10 sm:px-6" aria-label="Carregando pedido">
@@ -217,7 +217,7 @@ export default function ProductOrderPage() {
           <ArrowLeft className="h-5 w-5" aria-hidden="true" /> Voltar ao produto
         </Link>
         <h1 className="mt-3 text-3xl font-black text-[#1D0B3D] sm:text-4xl">Finalizar pedido</h1>
-        <p className="mt-2 text-lg leading-7 text-slate-600">Confira o produto, informe onde entregar e pague para confirmar. A produção parceira começa após a confirmação do pagamento.</p>
+        <p className="mt-2 text-lg leading-7 text-slate-600">Confira o resumo do seu pedido{user ? ', informe onde entregar e pague para confirmar' : ''}. A produção parceira começa após a confirmação do pagamento.</p>
 
         {/* Resumo completo da configuração */}
         <section className="mt-6 rounded-3xl border border-violet-100 bg-white p-4 sm:p-5" aria-label="Resumo do pedido">
@@ -362,6 +362,25 @@ export default function ProductOrderPage() {
           </div>
         )}
 
+        {!authLoading && !user && (
+          <section className="mt-6 rounded-3xl border-2 border-violet-200 bg-violet-50 p-5 sm:p-6" aria-label="Entrar para concluir o pedido">
+            <h2 className="text-2xl font-black text-[#1D0B3D]">Entre para concluir o pedido</h2>
+            <p className="mt-2 text-lg leading-7 text-slate-700">
+              O resumo acima está guardado — suas escolhas não se perdem. Entre na sua conta (ou crie uma em 1 minuto)
+              e você volta direto para este pedido para informar o endereço e pagar.
+            </p>
+            <div className="mt-4 flex flex-col gap-3 sm:flex-row">
+              <Link to={loginHref} className="inline-flex min-h-14 flex-1 items-center justify-center gap-2 rounded-full bg-[#7b2ff7] px-6 text-lg font-black text-white shadow-lg shadow-violet-600/25 transition hover:bg-[#6825d6]">
+                <Lock className="h-5 w-5" aria-hidden="true" /> Entrar e continuar
+              </Link>
+              <Link to={registerHref} className="inline-flex min-h-14 flex-1 items-center justify-center rounded-full border-2 border-[#7b2ff7] px-6 text-lg font-black text-[#7b2ff7] transition hover:bg-white">
+                Criar conta grátis
+              </Link>
+            </div>
+          </section>
+        )}
+
+        {user && (
         <form onSubmit={(event) => void handleSubmit(event)} className="mt-6 space-y-5 rounded-3xl border border-violet-100 bg-white p-5 sm:p-6" noValidate>
           <h2 className="text-2xl font-black text-[#1D0B3D]">Endereço de entrega</h2>
           <div>
@@ -430,6 +449,7 @@ export default function ProductOrderPage() {
             Você será redirecionado para o pagamento seguro. O pedido só é confirmado após o pagamento aprovado.
           </p>
         </form>
+        )}
       </div>
     </StoreShell>
   );

@@ -150,7 +150,7 @@ export default function LoginPage() {
 
           <p className="text-center text-sm text-gray-500 mt-6">
             Não tem uma conta?{' '}
-            <Link to="/cadastro" className="text-[#5B4FE9] font-semibold hover:underline">
+            <Link to={redirectParam ? `/cadastro?redirect=${encodeURIComponent(redirectParam)}` : '/cadastro'} className="text-[#5B4FE9] font-semibold hover:underline">
               Cadastre-se
             </Link>
           </p>

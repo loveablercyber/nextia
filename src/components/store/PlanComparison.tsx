@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { Check, ChevronDown, Minus, Zap } from 'lucide-react';
 import { formatBRL, type PlansDetail, type StoreTemplate } from '../../data/storeCatalog';
 import { beginTemplateDemo, saveChosenTemplate, storeDemoHref, usePlansDetail } from '../../hooks/useStoreProducts';
@@ -206,12 +206,6 @@ export default function PlanComparison({ detail: detailProp, selectedAddonCodes 
         })}
       </div>
 
-      <p className="mt-4 text-center text-sm font-medium text-slate-500">
-        Prefere ver tudo com calma?{' '}
-        <Link to="/planos" className="font-bold text-[#7b2ff7] hover:underline">
-          Ver página de planos
-        </Link>
-      </p>
     </section>
   );
 }

@@ -6,7 +6,7 @@ import { AIService } from './ai-service.js';
 const PUBLIC_PREFIX = '/api/visual-agent';
 const ADMIN_PREFIX = '/api/admin/visual-agent';
 const allowedStates = new Set(['idle','listening','thinking','speaking','success','happy','warning','error','attention']);
-const allowedPages = new Set(['/painel/pedidos','/painel/configuracoes','/painel/servicos','/painel/suporte','/modelos','/solucoes','/sites','/nextia-bio','/planos','/orcamento','/projeto-personalizado','/contato','/login']);
+const allowedPages = new Set(['/','/loja','/loja/testar','/ajuda','/painel','/painel/meus-servicos','/painel/pedidos','/painel/configuracoes','/painel/servicos','/painel/suporte','/login','/cadastro']);
 const bioPlanNames = new Map([['start', 'Plano Start'], ['pro', 'Plano Pro'], ['business', 'Plano Premium']]);
 const siteIndex = loadSiteIndex();
 
@@ -112,8 +112,8 @@ export async function commercialKnowledge(client, message, currentPage = null) {
   }));
   const pages = relevantSitePages(message, currentPage);
   return {
-    pages: asksAboutBio && !pages.some((page) => page.path === '/nextia-bio')
-      ? [{ path: '/nextia-bio', title: 'Nextia Bio', description: 'Página oficial do Nextia Bio com planos, preços e contratação.' }, ...pages]
+    pages: asksAboutBio && !pages.some((page) => page.path === '/loja/bio-agendamento')
+      ? [{ path: '/loja/bio-agendamento', title: 'Bio de agendamento', description: 'Serviço Bio na loja Nextia, com planos, preços e contratação.' }, ...pages]
       : pages,
     services,
     plans: (!asksAboutBio && (asksAboutSite || asksPrice) ? plansResult.rows : []).map((plan) => ({
@@ -121,11 +121,11 @@ export async function commercialKnowledge(client, message, currentPage = null) {
       name: plan.name,
       monthly: moneyFromCents(plan.monthly_amount_cents),
       activation: moneyFromCents(plan.activation_amount_cents),
-      path: `/planos#${plan.id}`,
+      path: '/loja/testar',
     })),
     ...(asksAboutBio ? {
       nextiaBio: {
-        path: '/nextia-bio',
+        path: '/loja/bio-agendamento',
         billingCycles: { monthly: 'ciclo mensal', annual: 'ciclo anual' },
         plans: bioPlansResult.rows.filter((plan) => bioPlanNames.has(plan.id)).map((plan) => ({
           id: plan.id,
@@ -155,8 +155,8 @@ export function localAnswer(message, authenticated) {
   const value = message.toLocaleLowerCase('pt-BR');
   if (/onde.{0,20}(meus )?pedidos|ver.{0,15}pedidos/.test(value)) return authenticated ? { message: 'Seus pedidos ficam em Meu painel → Pedidos.', path: '/painel/pedidos' } : { message: 'Entre na sua conta para consultar seus pedidos.', path: '/login' };
   if (/(alterar|trocar|mudar).{0,15}senha/.test(value)) return authenticated ? { message: 'Abra as configurações da conta para atualizar sua senha.', path: '/painel/configuracoes' } : { message: 'Na tela de login, use “Esqueci minha senha”.', path: '/login' };
-  if (/entrar em contato|falar com|contato/.test(value)) return { message: 'Você pode falar com a equipe pela página de contato.', path: '/contato' };
-  if (/onde.{0,30}(serviços|soluções)|ver.{0,20}(serviços|soluções)/.test(value)) return { message: 'Veja todas as soluções disponíveis na página de soluções.', path: '/solucoes' };
+  if (/entrar em contato|falar com|contato/.test(value)) return { message: 'Você pode falar com a equipe pela página de ajuda.', path: '/ajuda' };
+  if (/onde.{0,30}(serviços|soluções)|ver.{0,20}(serviços|soluções)/.test(value)) return { message: 'Veja todos os serviços prontos na loja Nextia.', path: '/loja' };
   return null;
 }
 function structured(message, path = null, avatarState = 'success') { return { message, avatarState, speak: false, suggestedAction: path ? { type: 'open_page', path, label: 'Abrir página' } : null }; }

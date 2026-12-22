@@ -16,11 +16,12 @@ const BOTTOM_NAV: { key: StoreNavKey; label: string; to: string; icon: typeof Ho
   { key: 'perfil', label: 'Perfil', to: '/painel', icon: UserRound },
 ];
 
+// Menu da loja (decisão do Antonio 22/12): sem página de planos e sem
+// links para o site antigo — tudo vive dentro da loja/painel/ajuda.
 const DESKTOP_LINKS: [string, string][] = [
+  ['Início', '/'],
   ['Loja', '/loja'],
-  ['Planos', '/planos'],
-  ['Soluções', '/solucoes'],
-  ['Cases', '/cases'],
+  ['Meus Serviços', '/painel/meus-servicos'],
   ['Ajuda', '/ajuda'],
 ];
 
@@ -92,10 +93,9 @@ export default function StoreShell({ children, activeNav, hideBottomNav = false,
             <nav aria-label="Links institucionais">
               <p className="text-base font-black uppercase tracking-wide text-[#7b2ff7]">A Nextia</p>
               <ul className="mt-3 space-y-2 text-base font-semibold text-slate-700">
-                <li><Link to="/planos" className="hover:text-[#7b2ff7]">Planos e preços</Link></li>
-                <li><Link to="/solucoes/saloes" className="hover:text-[#7b2ff7]">Soluções para salões</Link></li>
-                <li><Link to="/bauru/saloes/criacao-de-sites" className="hover:text-[#7b2ff7]">Sites para salões em Bauru</Link></li>
-                <li><Link to="/portfolio/carolsol" className="hover:text-[#7b2ff7]">Case CarolSol</Link></li>
+                <li><Link to="/loja" className="hover:text-[#7b2ff7]">Loja de serviços</Link></li>
+                <li><Link to={storeDemoHref({ segmentSlug: readStoredSegmentSlug() })} className="hover:text-[#7b2ff7]">Teste grátis por 7 dias</Link></li>
+                <li><Link to="/painel/meus-servicos" className="hover:text-[#7b2ff7]">Meus Serviços</Link></li>
                 <li><Link to="/ajuda" className="hover:text-[#7b2ff7]">Ajuda</Link></li>
               </ul>
             </nav>
