@@ -36,7 +36,6 @@ const TemplateDetailPage = lazy(() => import('./pages/TemplateDetailPage'));
 const PortfolioPage = lazy(() => import('./pages/PortfolioPage'));
 const PortfolioDetailPage = lazy(() => import('./pages/PortfolioDetailPage'));
 const CasesPage = lazy(() => import('./pages/CasesPage'));
-const PlansPage = lazy(() => import('./pages/PlansPage'));
 const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage'));
 const CustomProjectPage = lazy(() => import('./pages/CustomProjectPage'));
 const ContactPage = lazy(() => import('./pages/ContactPage'));
@@ -298,7 +297,7 @@ function PartnerContainer() {
 function AppRoutes() {
   const { pathname } = useLocation();
   const isPrivate = ['/admin', '/painel', '/parceiro', '/tecnico', '/checkout', '/perfil', '/login', '/cadastro', '/recuperar-senha', '/redefinir-senha', '/verificar-email', '/suporte/ticket'].some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
-  const isStorePage = pathname === '/' || pathname === '/loja' || pathname.startsWith('/loja/') || pathname === '/ajuda' || pathname === '/loja-virtual' || pathname.startsWith('/loja-virtual/');
+  const isStorePage = pathname === '/' || pathname === '/loja' || pathname.startsWith('/loja/') || pathname === '/ajuda' || pathname === '/termos' || pathname === '/privacidade' || pathname === '/cookies' || pathname === '/loja-virtual' || pathname.startsWith('/loja-virtual/');
   const hasLayout = !isStorePage && !noLayoutPages.includes(pathname) && !pathname.startsWith('/painel') && !pathname.startsWith('/admin') && !pathname.startsWith('/demo') && !pathname.startsWith('/demonstracao') && !pathname.startsWith('/parceiro') && !pathname.startsWith('/tecnico') && !pathname.startsWith('/bio');
 
   const content = (
@@ -351,7 +350,8 @@ function AppRoutes() {
       <Route path="/portfolio/:slug" element={<PortfolioDetailPage />} />
       <Route path="/cases" element={<CasesPage />} />
       <Route path="/demo/:slug" element={<TemplateDemoPage />} />
-      <Route path="/planos" element={<PlansPage />} />
+      {/* Sem página de planos (decisão 22/12): quem chega pelo endereço antigo cai na loja. */}
+      <Route path="/planos" element={<Navigate to="/loja" replace />} />
       <Route path="/como-funciona" element={<HowItWorksPage />} />
       <Route path="/projeto-personalizado" element={<CustomProjectPage />} />
       <Route path="/contato" element={<ContactPage />} />

@@ -27,7 +27,7 @@ export default function ServicesPage() {
         <CircleAlert className="mx-auto h-10 w-10 text-slate-400" />
         <h2 className="mt-4 text-xl font-bold text-slate-900">Nenhum serviço contratado</h2>
         <p className="mt-2 text-sm text-slate-600">Quando uma contratação for confirmada, ela aparecerá aqui com suas ferramentas e etapas.</p>
-        <Link to="/solucoes" className="mt-5 inline-flex rounded-xl bg-[#5B4FE9] px-5 py-3 text-sm font-bold text-white">Conhecer soluções</Link>
+        <Link to="/loja" className="mt-5 inline-flex rounded-xl bg-[#5B4FE9] px-5 py-3 text-sm font-bold text-white">Conhecer a loja</Link>
       </div>
     );
   }

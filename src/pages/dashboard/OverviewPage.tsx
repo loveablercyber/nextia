@@ -256,8 +256,8 @@ export default function OverviewPage() {
           <div className="py-6 text-center text-gray-400">
             <CheckCircle2 className="w-8 h-8 text-green-500 mx-auto mb-2" />
             <p className="text-xs font-medium">Nenhum serviço solicitado até o momento.</p>
-            <Link to="/solucoes" className="mt-2 inline-block text-xs text-[#5B4FE9] font-bold hover:underline">
-              Conhecer soluções →
+            <Link to="/loja" className="mt-2 inline-block text-xs text-[#5B4FE9] font-bold hover:underline">
+              Conhecer a loja →
             </Link>
           </div>
         ) : (

@@ -2710,4 +2710,17 @@ check('nenhum link da loja aponta para /planos ou páginas do site antigo', () =
   assert.ok(shell.includes("['Meus Serviços', '/painel/meus-servicos']"), 'menu dentro da loja/painel');
 });
 
+check('páginas legais dentro da loja, sem conteúdo do site antigo', () => {
+  const legal = fs.readFileSync(new URL('./src/pages/LegalPages.tsx', import.meta.url), 'utf8');
+  assert.ok(legal.includes('StoreShell'), 'termos/privacidade/cookies usam o menu da loja');
+  assert.ok(!/TechCare|suporte técnico corporativo|segurança eletrônica/.test(legal), 'sem serviços removidos nos termos');
+  const app = fs.readFileSync(new URL('./src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(app.includes("pathname === '/termos'"), 'termos sem cabeçalho/rodapé antigos');
+  assert.ok(app.includes('<Route path="/planos" element={<Navigate to="/loja" replace />} />'), '/planos antigo cai na loja');
+  for (const file of ['src/pages/dashboard/OverviewPage.tsx', 'src/pages/dashboard/ServicesPage.tsx']) {
+    const src = fs.readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+    assert.ok(!src.includes('to="/solucoes"'), `${file} sem link para o site antigo`);
+  }
+});
+
 console.log(`\n${passed} testes passaram.`);
