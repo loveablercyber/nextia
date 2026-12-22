@@ -1067,14 +1067,22 @@ export async function runStoreCartRecoverySweep(client, { limit = 100 } = {}) {
 // então uma falha aqui (ex.: tabela auxiliar ausente) não aborta o
 // pagamento nem o cancelamento em andamento.
 async function safeQuery(client, sql, params) {
-  await client.query('SAVEPOINT loja_virtual_aux');
+  // SAVEPOINT só existe dentro de transação; fora dela, roda direto.
+  let inTransaction = true;
+  try {
+    await client.query('SAVEPOINT loja_virtual_aux');
+  } catch {
+    inTransaction = false;
+  }
   try {
     const result = await client.query(sql, params);
-    await client.query('RELEASE SAVEPOINT loja_virtual_aux');
+    if (inTransaction) await client.query('RELEASE SAVEPOINT loja_virtual_aux').catch(() => undefined);
     return result;
   } catch (cause) {
-    await client.query('ROLLBACK TO SAVEPOINT loja_virtual_aux').catch(() => undefined);
-    await client.query('RELEASE SAVEPOINT loja_virtual_aux').catch(() => undefined);
+    if (inTransaction) {
+      await client.query('ROLLBACK TO SAVEPOINT loja_virtual_aux').catch(() => undefined);
+      await client.query('RELEASE SAVEPOINT loja_virtual_aux').catch(() => undefined);
+    }
     console.error('[LojaVirtual Aux]', cause.message || cause);
     return { rows: [] };
   }
@@ -3505,7 +3513,7 @@ export async function handleLojaVirtualApi(req, res, url, deps) {
       if (refundManual) conditions.push('o.refund_manual = TRUE');
       if (search) {
         params.push(`%${search}%`);
-        conditions.push(`(o.public_code ILIKE $${params.length} OR s.name ILIKE $${params.length} OR bp.email ILIKE $${params.length})`);
+        conditions.push(`(o.public_code ILIKE $${params.length} OR s.name ILIKE $${params.length} OR s.slug ILIKE $${params.length} OR bp.email ILIKE $${params.length})`);
       }
       const result = await client.query(
         `SELECT o.*, s.slug AS store_slug, s.name AS store_name,
