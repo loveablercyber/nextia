@@ -4,7 +4,7 @@ import {
   LayoutDashboard, Users, MessageSquare, CreditCard,
   Zap, Menu, ChevronRight, Bell, ExternalLink,
   FileText, Briefcase, HelpCircle, UserCog, Database, BarChart3, ChevronDown, Settings, Workflow, Bot, KeyRound, ClipboardList, Sparkles,
-  ShoppingBag, Truck
+  ShoppingBag, Truck, Camera
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useAuth } from '../../context/AuthContext';
@@ -60,6 +60,7 @@ const moreToolsNavItems: NavItem[] = [
   { to: '/admin/automacoes', icon: Workflow, label: 'Automações', exact: true },
   { to: '/admin/automacoes/execucoes', icon: BarChart3, label: 'Execuções e erros' },
   { to: '/admin/whatsapp', icon: MessageSquare, label: 'WhatsApp e Marketing' },
+  { to: '/admin/instagram', icon: Camera, label: 'Instagram e Messenger' },
   { to: '/admin/ia', icon: Bot, label: 'Inteligência Artificial' },
   { to: '/admin/servicos-contratados', icon: Briefcase, label: 'Serviços Contratados' },
   { to: '/admin/dominios', icon: Database, label: 'Gestor de Domínios' },

@@ -21,6 +21,7 @@ import { ensureAcquisitionSchema, handleAcquisitionApi, isAcquisitionApiPath } f
 import { handleSitePlatformApi, isSitePlatformApiPath } from './site-platform-api.js';
 import { handleLojaVirtualApi, handleVirtualStoreMpPaymentUpdate, isLojaVirtualApiPath, runStoreCartRecoverySweep } from './loja-virtual-api.js';
 import { ensureMarketingPopupsSchema, forwardSupportTicketToWhatsApp, getActiveMarketingPopup, handleWhatsAppManagementApi, isWhatsAppManagementApiPath } from './whatsapp-management-api.js';
+import { ensureSocialSchema, handleInstagramApi, isInstagramApiPath } from './instagram-api.js';
 import { AutomationWorker } from './automation-engine.js';
 import { AIService } from './ai-service.js';
 import { AutomationError } from './automation-core.js';
@@ -3309,7 +3310,7 @@ function ownServiceRevenueCents(ordersByStatus) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql', '0063_favoritos_vitrine.sql', '0064_commercial_orders_refunded.sql', '0065_frente_c_sites_addons.sql', '0066_frente_c_snapshot_meta.sql', '0067_frente_d_loja_virtual.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql', '0063_favoritos_vitrine.sql', '0064_commercial_orders_refunded.sql', '0065_frente_c_sites_addons.sql', '0066_frente_c_snapshot_meta.sql', '0067_frente_d_loja_virtual.sql', '0068_instagram_bot_oficial.sql', '0069_messenger_bot_oficial.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -15595,6 +15596,9 @@ createServer(async (req, res) => {
     if (isWhatsAppManagementApiPath(url.pathname)) {
       return await handleWhatsAppManagementApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
     }
+    if (isInstagramApiPath(url.pathname)) {
+      return await handleInstagramApi(req, res, url, { dbClient, getSessionProfile, json, readJson });
+    }
     if (url.pathname === '/api/marketing/popups' && req.method === 'GET') {
       const popupClient = dbClient();
       await popupClient.connect();
@@ -15750,6 +15754,7 @@ createServer(async (req, res) => {
         await ensureCustomerSuccessSchema(client);
         await ensureContentSchema(client);
         await ensureAcquisitionSchema(client);
+        await ensureSocialSchema(client);
         const supportAutoReplySweep = await processPendingSupportAutoReplies(client, 10);
         await client.end();
         console.log('[Startup Schema] Auto-migração e verificação de tabelas canônicas concluídas.');

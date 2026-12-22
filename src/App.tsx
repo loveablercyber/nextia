@@ -160,6 +160,7 @@ const CartCheckoutPage = lazy(() => import('./pages/loja-virtual/CartCheckoutPag
 const CustomerAreaPage = lazy(() => import('./pages/loja-virtual/CustomerAreaPage'));
 const OwnerPanelPage = lazy(() => import('./pages/loja-virtual/OwnerPanelPage'));
 const AdminLojaVirtualPage = lazy(() => import('./pages/admin/AdminLojaVirtualPage'));
+const AdminInstagramPage = lazy(() => import('./pages/admin/AdminInstagramPage'));
 const AdminPremiumModelsPage = lazy(() => import('./pages/admin/AdminPremiumModelsPage'));
 const MarketingPopupWidget = lazy(() => import('./components/marketing/MarketingPopup'));
 
@@ -596,6 +597,7 @@ function AppRoutes() {
       <Route path="/admin/automacoes/execucoes" element={<AdminContainer title="Execuções de automação"><AdminAutomationRunsPage /></AdminContainer>}/>
       <Route path="/admin/automacoes/aprovacoes" element={<AdminContainer title="Aprovações"><AdminApprovalsPage /></AdminContainer>}/>
       <Route path="/admin/whatsapp" element={<AdminContainer title="WhatsApp, IA e Marketing"><AdminWhatsAppPage /></AdminContainer>}/>
+      <Route path="/admin/instagram" element={<AdminContainer title="Instagram e Messenger — Bot de atendimento"><AdminInstagramPage /></AdminContainer>}/>
       <Route path="/admin/ia" element={<AdminContainer title="Inteligência Artificial"><AdminAiPage /></AdminContainer>}/>
       <Route path="/admin/ia/assistente" element={<AdminContainer title="Assistente IA e Avatar Live2D"><AdminVisualAgentPage /></AdminContainer>}/>
       <Route
