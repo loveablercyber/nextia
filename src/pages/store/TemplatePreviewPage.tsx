@@ -130,7 +130,7 @@ export default function TemplatePreviewPage() {
 
       {/* Site renderizado em tela cheia */}
       <div className="w-full">
-        <SiteRenderer template={template} segment={segment} />
+        <SiteRenderer template={template} segment={segment} interactive />
       </div>
 
       {/* Rodapé da prévia */}

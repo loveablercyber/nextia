@@ -59,7 +59,7 @@ export default function PreviewSite({ preview, page, onPage, device = 'desktop' 
       {mobile ? <button className="rounded-lg border border-slate-200 p-2" aria-label="Abrir menu"><Menu className="h-4 w-4" /></button> : <nav className="flex items-center gap-1 text-xs font-bold">{navigation.map((item)=><button key={item} onClick={()=>onPage(item)} className="rounded-lg px-3 py-2 capitalize" style={{color:page===item?primary:'#64748b',background:page===item?`${primary}12`:'transparent'}}>{item === 'agendamento' ? preset.bookingLabel : item}</button>)}</nav>}
     </header>
 
-    {page === 'inicio' && storeTemplate && <SiteRenderer template={storeTemplate} segment={storeSegment} showExampleBadge={false} content={{
+    {page === 'inicio' && storeTemplate && <SiteRenderer template={storeTemplate} segment={storeSegment} showExampleBadge={false} interactive content={{
       businessName: preview.business_name,
       headline: content.headline,
       subheadline: content.description,

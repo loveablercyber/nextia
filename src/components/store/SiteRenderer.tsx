@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useRef, useState, type CSSProperties } from 'react';
 import {
   Award,
   CalendarCheck,
@@ -17,6 +17,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { storePhoto } from '../../data/storePhotos';
+import PreviewFlow, { FLOW_CTA, previewFlowKind, type PreviewFlowRequest } from './PreviewFlows';
 import type { StoreSegment, StoreTemplate, StoreTemplateIconSet } from '../../data/storeCatalog';
 
 export interface SiteServiceContent {
@@ -292,9 +293,11 @@ interface SiteRendererProps {
   compact?: boolean;
   /** Mostra o selo de dados de exemplo (prévia pública). */
   showExampleBadge?: boolean;
+  /** Prévia viva: botões, agendamento/pedido/orçamento e contato funcionam. */
+  interactive?: boolean;
 }
 
-export default function SiteRenderer({ template, segment, content, compact = false, showExampleBadge = true }: SiteRendererProps) {
+export default function SiteRenderer({ template, segment, content, compact = false, showExampleBadge = true, interactive = false }: SiteRendererProps) {
   const fallback = defaultSiteContent(template.segmentSlug, segment?.label);
   const site: SiteContent = {
     ...fallback,
@@ -306,6 +309,16 @@ export default function SiteRenderer({ template, segment, content, compact = fal
   const palette = template.palette;
   const iconSet = ICON_SETS[template.iconSet] || ICON_SETS.moderno;
   const cover = storePhoto(template.coverPhotoUrl);
+  const kind = previewFlowKind(template.segmentSlug);
+  const cta = FLOW_CTA[kind];
+  const [flow, setFlow] = useState<PreviewFlowRequest | null>(null);
+  const [contactSent, setContactSent] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const anchorPrefix = `previa-${template.slug}`;
+  function scrollToSection(id: string) {
+    rootRef.current?.querySelector(`#${anchorPrefix}-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  const live = interactive && !compact;
 
   const vars = {
     '--site-primary': palette.primary,
@@ -344,6 +357,13 @@ export default function SiteRenderer({ template, segment, content, compact = fal
             <h3 className={`${compact ? 'text-base' : 'text-xl'} font-black leading-snug`} style={{ color: 'var(--site-text)' }}>{service.name}</h3>
             <p className={`${text.body} leading-6 opacity-75`} style={{ color: 'var(--site-text)' }}>{service.description}</p>
             <p className={`${text.price} mt-2 font-black`} style={{ color: 'var(--site-primary)' }}>{service.priceLabel}</p>
+            {live && (
+              <button type="button" onClick={() => setFlow({ type: 'main', serviceIndex: index })}
+                className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-full px-5 text-base font-black text-white transition hover:opacity-90"
+                style={{ backgroundColor: 'var(--site-primary)' }}>
+                {cta.service}
+              </button>
+            )}
           </div>
         </div>
       </article>
@@ -361,7 +381,16 @@ export default function SiteRenderer({ template, segment, content, compact = fal
                 <h3 className={`${compact ? 'text-base' : 'text-lg'} font-black leading-snug`} style={{ color: 'var(--site-text)' }}>{service.name}</h3>
                 <p className={`${text.body} leading-6 opacity-75`} style={{ color: 'var(--site-text)' }}>{service.description}</p>
               </div>
-              <p className={`${text.price} shrink-0 font-black`} style={{ color: 'var(--site-primary)' }}>{service.priceLabel}</p>
+              <div className="shrink-0 text-right">
+                <p className={`${text.price} font-black`} style={{ color: 'var(--site-primary)' }}>{service.priceLabel}</p>
+                {live && (
+                  <button type="button" onClick={() => setFlow({ type: 'main', serviceIndex: index })}
+                    className="mt-2 inline-flex min-h-11 items-center rounded-full px-4 text-sm font-black text-white transition hover:opacity-90"
+                    style={{ backgroundColor: 'var(--site-primary)' }}>
+                    {cta.service}
+                  </button>
+                )}
+              </div>
             </article>
           ))}
         </div>
@@ -377,6 +406,13 @@ export default function SiteRenderer({ template, segment, content, compact = fal
               <h3 className={`${compact ? 'text-xl' : 'text-3xl'} mt-1 font-black leading-tight`}>{first.name}</h3>
               <p className={`${text.body} mt-1 leading-6 opacity-90`}>{first.description}</p>
               <p className={`${compact ? 'text-xl' : 'text-3xl'} mt-3 font-black`}>{first.priceLabel}</p>
+              {live && (
+                <button type="button" onClick={() => setFlow({ type: 'main', serviceIndex: 0 })}
+                  className="mt-4 inline-flex min-h-11 items-center rounded-full bg-white px-5 text-base font-black transition hover:opacity-90"
+                  style={{ color: 'var(--site-primary)' }}>
+                  {cta.service}
+                </button>
+              )}
             </article>
           )}
           <div className="grid gap-4 sm:grid-cols-3">{rest.map((service, index) => serviceCard(service, index + 1))}</div>
@@ -400,12 +436,28 @@ export default function SiteRenderer({ template, segment, content, compact = fal
         <h1 className={`${text.h1} mt-2 font-black leading-tight`}>{site.headline}</h1>
         <p className={`${text.body} mt-3 leading-7 opacity-90`}>{site.subheadline}</p>
         <div className={`mt-5 flex flex-wrap gap-3 ${centered ? 'justify-center' : ''}`}>
-          <span className="inline-flex min-h-11 items-center gap-2 rounded-full px-5 text-base font-black text-white" style={{ backgroundColor: 'var(--site-primary)' }}>
-            <CalendarCheck className="h-5 w-5" aria-hidden="true" /> Agendar agora
-          </span>
-          <span className="inline-flex min-h-11 items-center gap-2 rounded-full bg-emerald-600 px-5 text-base font-black text-white">
-            <MessageCircle className="h-5 w-5" aria-hidden="true" /> WhatsApp
-          </span>
+          {live ? (
+            <>
+              <button type="button" onClick={() => setFlow({ type: 'main' })}
+                className="inline-flex min-h-12 items-center gap-2 rounded-full px-6 text-base font-black text-white shadow-md transition hover:opacity-90"
+                style={{ backgroundColor: 'var(--site-primary)' }}>
+                <CalendarCheck className="h-5 w-5" aria-hidden="true" /> {cta.primary}
+              </button>
+              <button type="button" onClick={() => setFlow({ type: 'whatsapp' })}
+                className="inline-flex min-h-12 items-center gap-2 rounded-full bg-emerald-600 px-6 text-base font-black text-white shadow-md transition hover:bg-emerald-700">
+                <MessageCircle className="h-5 w-5" aria-hidden="true" /> WhatsApp
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="inline-flex min-h-11 items-center gap-2 rounded-full px-5 text-base font-black text-white" style={{ backgroundColor: 'var(--site-primary)' }}>
+                <CalendarCheck className="h-5 w-5" aria-hidden="true" /> {cta.primary}
+              </span>
+              <span className="inline-flex min-h-11 items-center gap-2 rounded-full bg-emerald-600 px-5 text-base font-black text-white">
+                <MessageCircle className="h-5 w-5" aria-hidden="true" /> WhatsApp
+              </span>
+            </>
+          )}
         </div>
       </div>
     );
@@ -456,28 +508,47 @@ export default function SiteRenderer({ template, segment, content, compact = fal
   }
 
   return (
-    <div style={{ ...vars, backgroundColor: 'var(--site-bg)', color: 'var(--site-text)' }} className="w-full overflow-hidden">
+    <div ref={rootRef} style={{ ...vars, backgroundColor: 'var(--site-bg)', color: 'var(--site-text)' }} className="w-full overflow-hidden">
       {showExampleBadge && usingExample && (
         <p className="bg-amber-100 px-4 py-2 text-center text-xs font-bold text-amber-900 sm:text-sm">
           Exemplo — seus dados entram na demonstração
         </p>
       )}
 
-      <header className="flex items-center justify-between gap-3 px-5 py-3" style={{ backgroundColor: 'var(--site-surface)' }}>
+      <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-3" style={{ backgroundColor: 'var(--site-surface)' }}>
         <p className={`${compact ? 'text-base' : 'text-xl'} font-black`} style={{ color: 'var(--site-primary)' }}>{site.businessName}</p>
-        <span className="inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-sm font-black text-white" style={{ backgroundColor: 'var(--site-primary)' }}>
-          <CalendarCheck className="h-4 w-4" aria-hidden="true" /> Agendar
-        </span>
+        {live && (
+          <nav className="order-3 flex w-full flex-wrap gap-1 sm:order-none sm:w-auto" aria-label="Seções do site">
+            {[['servicos', cta.servicesTitle], ['sobre', 'Sobre'], ['depoimentos', 'Depoimentos'], ['contato', 'Contato']].map(([id, label]) => (
+              <button key={id} type="button" onClick={() => scrollToSection(id)}
+                className="inline-flex min-h-11 items-center rounded-full px-4 text-base font-bold transition hover:bg-black/5"
+                style={{ color: 'var(--site-text)' }}>
+                {label}
+              </button>
+            ))}
+          </nav>
+        )}
+        {live ? (
+          <button type="button" onClick={() => setFlow({ type: 'main' })}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-full px-5 text-base font-black text-white transition hover:opacity-90"
+            style={{ backgroundColor: 'var(--site-primary)' }}>
+            <CalendarCheck className="h-5 w-5" aria-hidden="true" /> {kind === 'booking' ? 'Agendar' : cta.primary}
+          </button>
+        ) : (
+          <span className="inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-sm font-black text-white" style={{ backgroundColor: 'var(--site-primary)' }}>
+            <CalendarCheck className="h-4 w-4" aria-hidden="true" /> {kind === 'booking' ? 'Agendar' : cta.primary}
+          </span>
+        )}
       </header>
 
       {renderHero()}
 
-      <section className={pad} aria-label="Serviços">
-        <h2 className={`${text.h2} font-black`} style={{ color: 'var(--site-text)' }}>Nossos serviços</h2>
+      <section id={`${anchorPrefix}-servicos`} className={`${pad} scroll-mt-4`} aria-label={cta.servicesTitle}>
+        <h2 className={`${text.h2} font-black`} style={{ color: 'var(--site-text)' }}>{cta.servicesTitle}</h2>
         <div className="mt-4">{renderServices()}</div>
       </section>
 
-      <section className={pad} style={{ backgroundColor: 'var(--site-surface)' }} aria-label="Sobre e horários">
+      <section id={`${anchorPrefix}-sobre`} className={`${pad} scroll-mt-4`} style={{ backgroundColor: 'var(--site-surface)' }} aria-label="Sobre e horários">
         <div className="grid gap-6 sm:grid-cols-2">
           <div>
             <h2 className={`${text.h2} font-black`} style={{ color: 'var(--site-text)' }}>Sobre nós</h2>
@@ -499,23 +570,103 @@ export default function SiteRenderer({ template, segment, content, compact = fal
         </div>
       </section>
 
-      <section className={`${pad} text-center`} style={{ backgroundColor: 'var(--site-primary)', color: '#fff' }} aria-label="Contato">
-        <h2 className={`${text.h2} font-black`}>Pronto para agendar?</h2>
-        <p className={`${text.body} mt-2 opacity-90`}>Fale com a gente agora e garanta seu horário.</p>
+      {live && (
+        <section id={`${anchorPrefix}-depoimentos`} className={`${pad} scroll-mt-4`} aria-label="Depoimentos de clientes">
+          <h2 className={`${text.h2} font-black`} style={{ color: 'var(--site-text)' }}>Quem já veio, recomenda</h2>
+          <div className="mt-4 grid gap-4 sm:grid-cols-3">
+            {[
+              { name: 'Mariana S.', text: 'Agendei pelo site em menos de um minuto e recebi a confirmação no WhatsApp. Atendimento impecável!' },
+              { name: 'Carlos E.', text: 'Preço claro, horário respeitado e qualidade acima do esperado. Virei cliente fiel.' },
+              { name: 'Juliana R.', text: 'Achei pelo Google, vi os serviços e preços no site e já reservei. Recomendo de olhos fechados.' },
+            ].map((item) => (
+              <figure key={item.name} className="rounded-3xl p-5 shadow-sm" style={{ backgroundColor: 'var(--site-surface)' }}>
+                <p className="flex gap-0.5" aria-label="5 de 5 estrelas">
+                  {[0, 1, 2, 3, 4].map((star) => (
+                    <Star key={star} className="h-5 w-5 text-amber-500" fill="currentColor" aria-hidden="true" />
+                  ))}
+                </p>
+                <blockquote className={`${text.body} mt-2 leading-6 opacity-85`} style={{ color: 'var(--site-text)' }}>“{item.text}”</blockquote>
+                <figcaption className="mt-2 text-base font-black" style={{ color: 'var(--site-primary)' }}>{item.name}</figcaption>
+              </figure>
+            ))}
+          </div>
+          <div className="mt-4 grid grid-cols-3 gap-3" aria-label="Galeria de fotos">
+            {['top', 'center', 'bottom'].map((position) => (
+              <img key={position} src={cover} alt={`Foto de ${site.businessName}`} className="h-28 w-full rounded-3xl object-cover sm:h-40" style={{ objectPosition: position }} loading="lazy" />
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section id={`${anchorPrefix}-contato`} className={`${pad} scroll-mt-4 text-center`} style={{ backgroundColor: 'var(--site-primary)', color: '#fff' }} aria-label="Contato">
+        <h2 className={`${text.h2} font-black`}>{cta.finalTitle}</h2>
+        <p className={`${text.body} mt-2 opacity-90`}>Fale com a gente agora{kind === 'booking' ? ' e garanta seu horário' : ''}.</p>
         <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
-          <span className="inline-flex min-h-11 items-center gap-2 rounded-full bg-emerald-600 px-5 text-base font-black text-white">
-            <MessageCircle className="h-5 w-5" aria-hidden="true" /> {site.phone}
-          </span>
-          <span className="inline-flex min-h-11 items-center gap-2 rounded-full bg-white/15 px-5 text-base font-bold">
-            <MapPin className="h-5 w-5" aria-hidden="true" /> {site.address}
-          </span>
+          {live ? (
+            <>
+              <button type="button" onClick={() => setFlow({ type: 'main' })}
+                className="inline-flex min-h-12 items-center gap-2 rounded-full bg-white px-6 text-base font-black transition hover:opacity-90"
+                style={{ color: 'var(--site-primary)' }}>
+                <CalendarCheck className="h-5 w-5" aria-hidden="true" /> {cta.primary}
+              </button>
+              <button type="button" onClick={() => setFlow({ type: 'whatsapp' })}
+                className="inline-flex min-h-12 items-center gap-2 rounded-full bg-emerald-600 px-6 text-base font-black text-white transition hover:bg-emerald-700">
+                <MessageCircle className="h-5 w-5" aria-hidden="true" /> {site.phone}
+              </button>
+              <button type="button" onClick={() => setFlow({ type: 'address' })}
+                className="inline-flex min-h-12 items-center gap-2 rounded-full bg-white/15 px-6 text-base font-bold text-white transition hover:bg-white/25">
+                <MapPin className="h-5 w-5" aria-hidden="true" /> {site.address}
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="inline-flex min-h-11 items-center gap-2 rounded-full bg-emerald-600 px-5 text-base font-black text-white">
+                <MessageCircle className="h-5 w-5" aria-hidden="true" /> {site.phone}
+              </span>
+              <span className="inline-flex min-h-11 items-center gap-2 rounded-full bg-white/15 px-5 text-base font-bold">
+                <MapPin className="h-5 w-5" aria-hidden="true" /> {site.address}
+              </span>
+            </>
+          )}
         </div>
+        {live && (
+          contactSent ? (
+            <p className="mx-auto mt-6 max-w-md rounded-2xl bg-white/15 px-5 py-4 text-base font-bold" role="status">
+              Mensagem enviada! No seu site, ela chega no seu painel e WhatsApp — demonstração, nada foi gravado.
+            </p>
+          ) : (
+            <form
+              className="mx-auto mt-6 grid max-w-md gap-3 text-left"
+              onSubmit={(event) => { event.preventDefault(); setContactSent(true); }}
+            >
+              <label className="block">
+                <span className="mb-1 block text-base font-bold">Seu nome</span>
+                <input required className="w-full rounded-2xl border-0 px-4 py-3 text-base text-slate-900 outline-none focus:ring-2 focus:ring-white/70" placeholder="Ex.: Maria Silva" autoComplete="name" />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-base font-bold">Seu WhatsApp</span>
+                <input required className="w-full rounded-2xl border-0 px-4 py-3 text-base text-slate-900 outline-none focus:ring-2 focus:ring-white/70" placeholder="(14) 99999-9999" inputMode="tel" autoComplete="tel" />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-base font-bold">Mensagem</span>
+                <textarea required rows={3} className="w-full rounded-2xl border-0 px-4 py-3 text-base text-slate-900 outline-none focus:ring-2 focus:ring-white/70" placeholder="Como podemos ajudar?" />
+              </label>
+              <button type="submit" className="inline-flex min-h-12 items-center justify-center gap-2 rounded-full bg-white px-6 text-base font-black transition hover:opacity-90" style={{ color: 'var(--site-primary)' }}>
+                Enviar mensagem
+              </button>
+            </form>
+          )
+        )}
       </section>
 
       <footer className="px-5 py-4 text-center text-sm font-semibold opacity-70" style={{ color: 'var(--site-text)' }}>
         {site.businessName} · {site.address} · {site.phone}
         <span className="block text-xs opacity-70">Site criado com Nextia</span>
       </footer>
+
+      {live && flow && (
+        <PreviewFlow segmentSlug={template.segmentSlug} site={site} request={flow} primaryColor={palette.primary} onClose={() => setFlow(null)} />
+      )}
     </div>
   );
 }
