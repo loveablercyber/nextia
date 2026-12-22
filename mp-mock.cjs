@@ -34,18 +34,18 @@ const server = http.createServer(async (req, res) => {
     authorizedPayments.set(authorizedId, authorized);
     return send(res, 201, { ...payment, authorized_payment_id: authorizedId, preapproval_id: preapprovalId });
   }
-  const authPayMatch = p.match(/^\/authorized_payments\/([^/]+)$/);
-  if (authPayMatch && req.method === 'GET') { const auth = authorizedPayments.get(authPayMatch[1]); return auth ? send(res, 200, auth) : send(res, 404, { message: 'authorized payment not found' }); }
   if (p === '/authorized_payments/search' && req.method === 'GET') {
     const preId = u.searchParams.get('preapproval_id') || '';
     return send(res, 200, { results: [...authorizedPayments.values()].filter((x) => !preId || x.preapproval_id === preId) });
   }
-  const payMatch = p.match(/^\/v1\/payments\/([^/]+)$/);
-  if (payMatch && req.method === 'GET') { const pay = payments.get(payMatch[1]); return pay ? send(res, 200, pay) : send(res, 404, { message: 'payment not found' }); }
+  const authPayMatch = p.match(/^\/authorized_payments\/([^/]+)$/);
+  if (authPayMatch && req.method === 'GET') { const auth = authorizedPayments.get(authPayMatch[1]); return auth ? send(res, 200, auth) : send(res, 404, { message: 'authorized payment not found' }); }
   if (p === '/v1/payments/search' && req.method === 'GET') {
     const ref = u.searchParams.get('external_reference') || '';
     return send(res, 200, { results: [...payments.values()].filter((x) => x.external_reference === ref) });
   }
+  const payMatch = p.match(/^\/v1\/payments\/([^/]+)$/);
+  if (payMatch && req.method === 'GET') { const pay = payments.get(payMatch[1]); return pay ? send(res, 200, pay) : send(res, 404, { message: 'payment not found' }); }
   const refundMatch = p.match(/^\/v1\/payments\/([^/]+)\/refunds$/);
   if (refundMatch && req.method === 'POST') {
     const pay = payments.get(refundMatch[1]); if (!pay) return send(res, 404, { message: 'payment not found' });
