@@ -103,6 +103,8 @@ export default function StoreHomePage() {
   }, []);
 
   const [category, setCategory] = useState<string>('Tudo');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [sortMode, setSortMode] = useState<'relevancia' | 'preco-asc' | 'preco-desc' | 'nome' | 'avaliacao'>('relevancia');
   const [segmentSlug, setSegmentSlug] = useState<string>(() => readStoredSegmentSlug());
 
   useEffect(() => {
@@ -111,6 +113,13 @@ export default function StoreHomePage() {
 
   const segment = segments.find((entry) => entry.slug === segmentSlug) || segments[0];
   const startPlan = plans.find((plan) => plan.id === 'start');
+
+  // Categorias exibidas = as que têm item real na vitrine (M6: nada de chip
+  // vazio/divergente; o rótulo vem do mapeamento categoria do backend).
+  const visibleCategories = useMemo(() => {
+    const present = new Set([...digitalServices, ...products, ...ownServices].map((item) => item.category));
+    return STORE_CATEGORIES.filter((entry) => entry === 'Tudo' || present.has(entry));
+  }, [products, ownServices]);
 
   const items = useMemo(() => {
     const merged = [...digitalServices, ...products, ...ownServices];
@@ -121,8 +130,22 @@ export default function StoreHomePage() {
       const [flagship] = merged.splice(flagshipIndex, 1);
       merged.unshift(flagship);
     }
-    return category === 'Tudo' ? merged : merged.filter((item) => item.category === category);
-  }, [products, ownServices, category]);
+    let filtered = category === 'Tudo' ? merged : merged.filter((item) => item.category === category);
+    const term = searchTerm.trim().toLowerCase();
+    if (term) {
+      filtered = filtered.filter((item) =>
+        `${item.name} ${item.shortDescription || ''} ${item.category}`.toLowerCase().includes(term),
+      );
+    }
+    const priceOf = (item: StoreItem) => item.premiumPrices?.licenseSaleCents ?? item.priceCents ?? Number.MAX_SAFE_INTEGER;
+    if (sortMode === 'preco-asc') filtered = [...filtered].sort((a, b) => priceOf(a) - priceOf(b));
+    if (sortMode === 'preco-desc') filtered = [...filtered].sort((a, b) => priceOf(b) - priceOf(a));
+    if (sortMode === 'nome') filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    if (sortMode === 'avaliacao') {
+      filtered = [...filtered].sort((a, b) => (b.avgRating || 0) - (a.avgRating || 0) || (b.ratings || 0) - (a.ratings || 0));
+    }
+    return filtered;
+  }, [products, ownServices, category, searchTerm, sortMode]);
 
   // Preço do card principal de site conforme o segmento:
   // salões → oferta R$ 49 + R$ 197; demais → planos a partir do Start.
@@ -274,8 +297,35 @@ export default function StoreHomePage() {
           </Link>
         </div>
 
+        <div className="mt-5 flex w-full flex-wrap items-end gap-3">
+          <label className="min-w-56 flex-1">
+            <span className="text-base font-bold text-[#2A1454]">Buscar na loja</span>
+            <input
+              type="search"
+              value={searchTerm}
+              onChange={(event) => setSearchTerm(event.target.value)}
+              placeholder="Ex.: cartões, modelo premium, posts…"
+              className="mt-1 min-h-12 w-full rounded-full border border-violet-200 bg-white px-5 text-base font-semibold text-[#1D0B3D] placeholder:text-slate-400 focus:outline-2 focus:outline-[#7b2ff7]"
+            />
+          </label>
+          <label>
+            <span className="text-base font-bold text-[#2A1454]">Ordenar por</span>
+            <select
+              value={sortMode}
+              onChange={(event) => setSortMode(event.target.value as typeof sortMode)}
+              className="mt-1 min-h-12 rounded-full border border-violet-200 bg-white px-4 text-base font-bold text-[#2A1454]"
+            >
+              <option value="relevancia">Destaques</option>
+              <option value="preco-asc">Menor preço</option>
+              <option value="preco-desc">Maior preço</option>
+              <option value="nome">Nome (A–Z)</option>
+              <option value="avaliacao">Melhor avaliação</option>
+            </select>
+          </label>
+        </div>
+
         <div className="mt-5 flex w-full gap-2 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" role="tablist" aria-label="Filtrar por categoria">
-          {STORE_CATEGORIES.map((entry) => (
+          {visibleCategories.map((entry) => (
             <button
               key={entry}
               type="button"
@@ -305,7 +355,9 @@ export default function StoreHomePage() {
           </div>
         ) : items.length === 0 ? (
           <p className="mt-8 rounded-3xl border border-violet-100 bg-white p-8 text-center text-lg font-semibold text-slate-600">
-            Nenhum item nesta categoria por enquanto. Volte em breve ou veja tudo na loja.
+            {searchTerm.trim()
+              ? `Nada encontrado para “${searchTerm.trim()}”. Tente outra palavra ou veja tudo na loja.`
+              : 'Nenhum item nesta categoria por enquanto. Volte em breve ou veja tudo na loja.'}
           </p>
         ) : (
           <div className="mt-6 grid w-full grid-cols-2 gap-4 md:grid-cols-3 md:gap-6 xl:grid-cols-4">

@@ -61,6 +61,9 @@ export interface ApiStoreProduct {
   installFeeCents?: number;
   installFeePercent?: number;
   premiumPrices?: { licenseSaleCents: number; installFeeCents: number; withInstallCents: number };
+  avgRating?: number | null;
+  ratings?: number;
+  reviews?: { rating: number; comment?: string | null; ratedAt?: string | null }[];
   baseQuantity?: number;
   optionGroups?: StoreOptionGroup[];
   matrixPrices?: { prices: Record<string, number>; dimGroupKeys: string[]; quantityGroupKey: string } | null;
@@ -169,6 +172,9 @@ export function mapApiProduct(product: ApiStoreProduct): StoreItem {
     installFeeCents: product.installFeeCents,
     installFeePercent: product.installFeePercent,
     premiumPrices: product.premiumPrices,
+    avgRating: product.avgRating ?? null,
+    ratings: product.ratings || 0,
+    reviews: Array.isArray(product.reviews) ? product.reviews : undefined,
     optionGroups: Array.isArray(product.optionGroups) ? product.optionGroups : undefined,
     matrixPrices: product.matrixPrices?.prices || null,
     matrixDimGroupKeys: product.matrixPrices?.dimGroupKeys || undefined,
@@ -212,12 +218,15 @@ interface UseStoreProductResult {
   product: StoreItem | null;
   loading: boolean;
   notFound: boolean;
+  /** Falha de rede/5xx (≠ 404): fallback local pode ser usado, rotulado. */
+  error: boolean;
 }
 
 export function useStoreProduct(slug: string | undefined): UseStoreProductResult {
   const [product, setProduct] = useState<StoreItem | null>(null);
   const [loading, setLoading] = useState(Boolean(slug));
   const [notFound, setNotFound] = useState(false);
+  const [error, setError] = useState(false);
 
   useEffect(() => {
     if (!slug) {
@@ -244,13 +253,13 @@ export function useStoreProduct(slug: string | undefined): UseStoreProductResult
       })
       .catch((err: unknown) => {
         if ((err as { name?: string })?.name === 'AbortError') return;
-        setNotFound(true);
+        setError(true);
         setLoading(false);
       });
     return () => controller.abort();
   }, [slug]);
 
-  return { product, loading, notFound };
+  return { product, loading, notFound, error };
 }
 
 // ---------------------------------------------------------------------------

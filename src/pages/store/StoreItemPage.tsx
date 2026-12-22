@@ -20,6 +20,7 @@ import {
   Printer,
   Share2,
   ShieldCheck,
+  Star,
   Shirt,
   Truck,
   Wrench,
@@ -118,6 +119,41 @@ function readFavorites(): string[] {
   }
 }
 
+function ReviewsSection({ item }: { item: StoreItem }) {
+  const reviews = item.reviews || [];
+  if (!item.ratings && reviews.length === 0) return null;
+  return (
+    <section className="mt-8" aria-label="Avaliações de clientes">
+      <h2 className="flex flex-wrap items-center gap-2 text-2xl font-black text-[#1D0B3D]">
+        Avaliações
+        {item.avgRating ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-base font-black text-amber-900">
+            <Star className="h-5 w-5 fill-amber-500 text-amber-500" aria-hidden="true" />
+            {item.avgRating.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
+            <span className="font-bold">({item.ratings} {item.ratings === 1 ? 'avaliação' : 'avaliações'})</span>
+          </span>
+        ) : null}
+      </h2>
+      <div className="mt-4 space-y-3">
+        {reviews.map((review, index) => (
+          <article key={index} className="rounded-2xl border border-violet-100 bg-[#FBF9FF] p-4">
+            <p className="flex items-center gap-1" aria-label={`${review.rating} de 5 estrelas`}>
+              {[1, 2, 3, 4, 5].map((star) => (
+                <Star
+                  key={star}
+                  className={`h-6 w-6 ${star <= review.rating ? 'fill-amber-400 text-amber-400' : 'text-slate-300'}`}
+                  aria-hidden="true"
+                />
+              ))}
+            </p>
+            {review.comment && <p className="mt-2 text-lg leading-7 text-slate-700">“{review.comment}”</p>}
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export default function StoreItemPage() {
   const { slug } = useParams();
   const navigate = useNavigate();
@@ -126,7 +162,7 @@ export default function StoreItemPage() {
   const { user } = useAuth();
   const localItem = slug ? findDigitalService(slug) : undefined;
   const premiumItem = slug ? findPremiumModel(slug) : undefined;
-  const { product: apiItem, loading: apiLoading } = useStoreProduct(localItem || premiumItem ? undefined : slug);
+  const { product: apiItem, loading: apiLoading, error: apiError } = useStoreProduct(localItem ? undefined : slug);
   // B-08: quem decide se é serviço próprio é a API (serviço novo do Admin
   // abre; serviço desligado responde 404 e não abre pelo fallback local).
   const [ownServiceState, setOwnServiceState] = useState<'loading' | 'found' | 'absent'>(localItem || premiumItem || !slug ? 'absent' : 'loading');
@@ -140,7 +176,7 @@ export default function StoreItemPage() {
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug]);
-  const item: StoreItem | undefined = localItem || apiItem || (slug ? findPremiumModel(slug) : undefined);
+  const item: StoreItem | undefined = localItem || apiItem || (apiError && slug ? findPremiumModel(slug) : undefined);
   const { segments } = useStoreSegments();
   const { detail: plansDetail } = usePlansDetail();
 
@@ -178,8 +214,17 @@ export default function StoreItemPage() {
   }, [segment]);
 
   useEffect(() => {
-    if (slug) setFavorite(readFavorites().includes(slug));
-  }, [slug]);
+    if (!slug) return;
+    setFavorite(readFavorites().includes(slug));
+    if (!user) return;
+    // Logado: favorito mora na conta (B1); local é só do visitante.
+    fetch('/api/store/my-favorites', { credentials: 'include' })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { favorites?: string[] } | null) => {
+        if (data?.favorites) setFavorite(data.favorites.includes(slug));
+      })
+      .catch(() => undefined);
+  }, [slug, user]);
 
   function toggleFavorite() {
     if (!slug) return;
@@ -191,6 +236,14 @@ export default function StoreItemPage() {
       // sem persistência disponível: mantém só o estado visual
     }
     setFavorite(next.includes(slug));
+    if (user) {
+      void fetch('/api/store/my-favorites', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productSlug: slug, favorite: next.includes(slug) }),
+      }).catch(() => undefined);
+    }
   }
 
   async function handleShare() {
@@ -356,6 +409,7 @@ export default function StoreItemPage() {
               Ver planos de site
             </Link>
           </div>
+          <ReviewsSection item={item} />
           <p className="mt-4 text-base leading-7 text-slate-500">
             Pagamento único na Nextia. A licença do modelo é comprada em seu nome, na sua conta TemplateMonster, logo após a
             confirmação do pagamento. Com instalação, seu site nasce em <strong>seunegocio.nextia.dev.br</strong> e você pode
@@ -657,6 +711,7 @@ export default function StoreItemPage() {
         )}
 
         <div className="mt-7">
+        <ReviewsSection item={item} />
           <NiaBubble
             message={
               isProduct

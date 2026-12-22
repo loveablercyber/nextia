@@ -48,12 +48,54 @@ interface ClientReport {
   revenueCents?: number;
 }
 
+interface StoreReport {
+  orders: number;
+  paidOrders: number;
+  revenueCents: number;
+  cancellations: number;
+  refunds: number;
+  refundsPendingManual: number;
+  premiumOrders: number;
+  premiumPaidOrders: number;
+  premiumRevenueCents: number;
+  avgRating: number | null;
+  ratings: number;
+  favorites: number;
+  byStatus: Record<string, { total: number; totalCents: number }>;
+  licensesByStatus: Record<string, number>;
+  byCategory: Array<{ category: string; total: number; revenueCents: number }>;
+}
+
 interface AdminReportsResponse {
   totals?: ReportTotals;
+  store?: StoreReport;
   bySegment?: SegmentReport[];
   byClient?: ClientReport[];
   periodDays?: number;
 }
+
+const STORE_STATUS_LABELS: Record<string, string> = {
+  aguardando_pagamento: "Aguardando pagamento",
+  recebido: "Recebido",
+  repassado: "Repassado",
+  producao: "Em produção",
+  enviado: "Enviado",
+  entregue: "Entregue",
+  cancelado: "Cancelado",
+};
+
+const LICENSE_LABELS: Record<string, string> = {
+  pendente: "Licença pendente",
+  conta_criada: "Conta criada",
+  comprada: "Licença comprada",
+  entregue: "Licença entregue",
+};
+
+const CATEGORY_LABELS: Record<string, string> = {
+  grafica: "Gráfica",
+  personalizados: "Personalizados",
+  modelos: "Modelos Premium",
+};
 
 const PERIOD_OPTIONS = [
   { value: 7, label: "7 dias" },
@@ -154,16 +196,34 @@ export default function AdminStoreReportsPage() {
     [bySegment],
   );
 
+  const store = data?.store;
   const hasAnyData =
-    totals.visitas > 0 || totals.agendamentos > 0 || totals.pedidos > 0 || totals.contatos > 0 || byClient.length > 0;
+    totals.visitas > 0 || totals.agendamentos > 0 || totals.pedidos > 0 || totals.contatos > 0 || byClient.length > 0 || (store?.orders || 0) > 0;
 
   const cards = [
     { label: "Visitas aos sites", value: formatNumber(totals.visitas), icon: Eye, className: "bg-blue-50 text-blue-700" },
     { label: "Agendamentos", value: formatNumber(totals.agendamentos), icon: CalendarCheck, className: "bg-violet-50 text-violet-700" },
     { label: "Pedidos da loja", value: formatNumber(totals.pedidos), icon: ShoppingBag, className: "bg-amber-50 text-amber-700" },
     { label: "Contatos recebidos", value: formatNumber(totals.contatos), icon: MessageCircle, className: "bg-emerald-50 text-emerald-700" },
-    { label: "Receita no período", value: formatMoney(totals.revenueCents), icon: Wallet, className: "bg-pink-50 text-pink-700" },
+    { label: "Receita da loja no período", value: formatMoney(totals.revenueCents), icon: Wallet, className: "bg-pink-50 text-pink-700" },
   ];
+
+  const storeCards = store
+    ? [
+        { label: "Pedidos pagos", value: formatNumber(store.paidOrders) },
+        { label: "Pedidos premium (pagos)", value: `${formatNumber(store.premiumOrders)} (${formatNumber(store.premiumPaidOrders)})` },
+        { label: "Receita premium", value: formatMoney(store.premiumRevenueCents) },
+        { label: "Cancelamentos", value: formatNumber(store.cancellations) },
+        { label: "Estornos / pendente manual", value: `${formatNumber(store.refunds)} / ${formatNumber(store.refundsPendingManual)}` },
+        {
+          label: "Avaliação média",
+          value: store.avgRating
+            ? `${store.avgRating.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} (${formatNumber(store.ratings)})`
+            : "—",
+        },
+        { label: "Favoritos salvos", value: formatNumber(store.favorites) },
+      ]
+    : [];
 
   return (
     <main className="mx-auto max-w-7xl px-5 py-8 text-[#07162B]">
@@ -245,6 +305,61 @@ export default function AdminStoreReportsPage() {
               </div>
             ))}
           </div>
+
+          {store && (
+            <section className="mt-6 rounded-2xl border bg-white p-5" aria-label="Pedidos da loja e premium">
+              <h2 className="text-lg font-black">Loja e modelos premium no período</h2>
+              <p className="mt-1 text-sm text-slate-500">
+                Pedidos reais da loja (fornecedor e premium), cancelamentos, estornos e avaliações — últimos {days} dias.
+              </p>
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {storeCards.map((card) => (
+                  <div key={card.label} className="rounded-xl bg-violet-50 p-4">
+                    <p className="text-sm font-bold text-slate-500">{card.label}</p>
+                    <p className="mt-1 text-2xl font-black text-[#2A1454]">{card.value}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-4 grid gap-4 md:grid-cols-3">
+                <div>
+                  <h3 className="font-black">Pedidos por status</h3>
+                  <ul className="mt-2 space-y-1 text-base">
+                    {Object.entries(store.byStatus).map(([status, entry]) => (
+                      <li key={status} className="flex justify-between gap-3">
+                        <span>{STORE_STATUS_LABELS[status] || status}</span>
+                        <strong>{formatNumber(entry.total)} · {formatMoney(entry.totalCents)}</strong>
+                      </li>
+                    ))}
+                    {Object.keys(store.byStatus).length === 0 && <li className="text-slate-500">Sem pedidos no período.</li>}
+                  </ul>
+                </div>
+                <div>
+                  <h3 className="font-black">Licenças premium</h3>
+                  <ul className="mt-2 space-y-1 text-base">
+                    {Object.entries(store.licensesByStatus).map(([status, total]) => (
+                      <li key={status} className="flex justify-between gap-3">
+                        <span>{LICENSE_LABELS[status] || status}</span>
+                        <strong>{formatNumber(total)}</strong>
+                      </li>
+                    ))}
+                    {Object.keys(store.licensesByStatus).length === 0 && <li className="text-slate-500">Sem licenças no período.</li>}
+                  </ul>
+                </div>
+                <div>
+                  <h3 className="font-black">Por categoria</h3>
+                  <ul className="mt-2 space-y-1 text-base">
+                    {store.byCategory.map((entry) => (
+                      <li key={entry.category} className="flex justify-between gap-3">
+                        <span>{CATEGORY_LABELS[entry.category] || entry.category}</span>
+                        <strong>{formatNumber(entry.total)} · {formatMoney(entry.revenueCents)}</strong>
+                      </li>
+                    ))}
+                    {store.byCategory.length === 0 && <li className="text-slate-500">Sem pedidos no período.</li>}
+                  </ul>
+                </div>
+              </div>
+            </section>
+          )}
 
           {/* Gráfico de barras por segmento */}
           <section className="mt-6 rounded-2xl border bg-white p-5" aria-label="Visitas e contatos por segmento">

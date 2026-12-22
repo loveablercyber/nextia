@@ -94,6 +94,12 @@ interface SupplierOrder {
   supplierOrderLinkIsShortcut?: boolean;
   totalCents: number;
   createdAt: string;
+  modelChange?: {
+    status: string;
+    productName?: string | null;
+    priceDiffCents?: number | null;
+    note?: string | null;
+  } | null;
 }
 
 interface ModelForm {
@@ -154,7 +160,7 @@ export default function AdminPremiumModelsPage() {
     try {
       const [productsData, ordersData, suppliersData] = await Promise.all([
         requestJson<{ products: PremiumModel[] }>("/api/admin/store/products"),
-        requestJson<{ orders: SupplierOrder[] }>("/api/admin/store/supplier-orders"),
+        requestJson<{ orders: SupplierOrder[] }>("/api/admin/store/supplier-orders?premium=1"),
         requestJson<{ suppliers: Supplier[] }>("/api/admin/store/suppliers").catch(() => ({ suppliers: [] })),
       ]);
       setSuppliers(suppliersData.suppliers || []);
@@ -347,6 +353,23 @@ export default function AdminPremiumModelsPage() {
     }
   }
 
+  async function decideModelChange(order: SupplierOrder, action: "approve" | "reject") {
+    setLicenseSaving(order.id);
+    setFeedback("");
+    try {
+      const data = await requestJson<{ message?: string }>(
+        `/api/admin/store/supplier-orders/${order.id}/model-change`,
+        { method: "POST", body: JSON.stringify({ action }) },
+      );
+      setFeedback(data.message || (action === "approve" ? "Troca de modelo aprovada." : "Troca de modelo recusada."));
+      await load();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Não foi possível decidir a troca de modelo.");
+    } finally {
+      setLicenseSaving(null);
+    }
+  }
+
   if (loading) {
     return (
       <div className="flex items-center gap-3 p-6 text-lg font-semibold text-slate-600">
@@ -531,20 +554,59 @@ export default function AdminPremiumModelsPage() {
                       </a>
                     </p>
                   )}
-                  <div className="mt-4 flex flex-wrap gap-2">
-                    <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "conta_criada")} className="inline-flex min-h-12 items-center gap-2 rounded-full bg-violet-100 px-5 text-lg font-black text-violet-800 transition hover:bg-violet-200 disabled:opacity-60">
-                      Conta do cliente criada
-                    </button>
-                    <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "comprada")} className="inline-flex min-h-12 items-center gap-2 rounded-full bg-violet-700 px-5 text-lg font-black text-white transition hover:bg-violet-800 disabled:opacity-60">
-                      <BadgeCheck className="h-5 w-5" aria-hidden="true" /> Registrar compra da licença
-                    </button>
-                    <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "entregue")} className="inline-flex min-h-12 items-center rounded-full bg-emerald-600 px-5 text-lg font-black text-white transition hover:bg-emerald-700 disabled:opacity-60">
-                      Entregue ao cliente
-                    </button>
-                    <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "pendente")} className="inline-flex min-h-12 items-center rounded-full border-2 border-slate-300 px-5 text-lg font-black text-slate-700 transition hover:bg-slate-50 disabled:opacity-60">
-                      Voltar para pendente
-                    </button>
-                  </div>
+                  {order.modelChange?.status === "solicitada" && (
+                    <div className="mt-4 rounded-2xl bg-violet-50 p-4">
+                      <p className="text-lg font-black text-violet-900">
+                        Cliente pediu troca para {order.modelChange.productName || "outro modelo"}
+                        {typeof order.modelChange.priceDiffCents === "number"
+                          ? ` · diferença ${formatBRL(order.modelChange.priceDiffCents)}`
+                          : ""}
+                      </p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button type="button" disabled={licenseSaving === order.id} onClick={() => void decideModelChange(order, "approve")} className="inline-flex min-h-12 items-center rounded-full bg-violet-700 px-5 text-lg font-black text-white transition hover:bg-violet-800 disabled:opacity-60">
+                          Aprovar troca
+                        </button>
+                        <button type="button" disabled={licenseSaving === order.id} onClick={() => void decideModelChange(order, "reject")} className="inline-flex min-h-12 items-center rounded-full border-2 border-slate-300 px-5 text-lg font-black text-slate-700 transition hover:bg-slate-50 disabled:opacity-60">
+                          Recusar
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {order.modelChange?.status === "aguardando_diferenca" && (
+                    <p className="mt-4 rounded-2xl bg-amber-50 p-4 text-lg font-bold text-amber-900">
+                      Troca aprovada aguardando o cliente pagar a diferença
+                      {typeof order.modelChange.priceDiffCents === "number" ? ` de ${formatBRL(order.modelChange.priceDiffCents)}` : ""}.
+                      A licença avança depois do pagamento.
+                    </p>
+                  )}
+                  {order.paymentStatus !== "pago" ? (
+                    <p className="mt-4 rounded-2xl bg-amber-50 p-4 text-lg font-bold text-amber-900">
+                      Aguardando pagamento confirmado — a licença só avança depois que o cliente pagar.
+                    </p>
+                  ) : (
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      {order.licenseStatus === "pendente" && (
+                        <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "conta_criada")} className="inline-flex min-h-12 items-center gap-2 rounded-full bg-violet-700 px-5 text-lg font-black text-white transition hover:bg-violet-800 disabled:opacity-60">
+                          Conta do cliente criada
+                        </button>
+                      )}
+                      {order.licenseStatus === "conta_criada" && (
+                        <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "comprada")} className="inline-flex min-h-12 items-center gap-2 rounded-full bg-violet-700 px-5 text-lg font-black text-white transition hover:bg-violet-800 disabled:opacity-60">
+                          <BadgeCheck className="h-5 w-5" aria-hidden="true" /> Registrar compra da licença
+                        </button>
+                      )}
+                      {order.licenseStatus === "comprada" && (
+                        <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, "entregue")} className="inline-flex min-h-12 items-center rounded-full bg-emerald-600 px-5 text-lg font-black text-white transition hover:bg-emerald-700 disabled:opacity-60">
+                          Entregue ao cliente
+                        </button>
+                      )}
+                      {order.licenseStatus !== "entregue" && (
+                        <button type="button" disabled={licenseSaving === order.id} onClick={() => void saveLicense(order, order.licenseStatus || "pendente")} className="inline-flex min-h-12 items-center rounded-full border-2 border-slate-300 px-5 text-lg font-black text-slate-700 transition hover:bg-slate-50 disabled:opacity-60">
+                          Salvar dados da licença
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </article>
               );
             })}

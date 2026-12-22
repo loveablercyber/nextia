@@ -79,6 +79,10 @@ export interface StoreItem {
   installFeeCents?: number;
   installFeePercent?: number;
   premiumPrices?: { licenseSaleCents: number; installFeeCents: number; withInstallCents: number };
+  /** Avaliação média dos pedidos entregues (G4). */
+  avgRating?: number | null;
+  ratings?: number;
+  reviews?: { rating: number; comment?: string | null; ratedAt?: string | null }[];
   recurring?: boolean;
   sortOrder?: number;
   /** Tipo de fluxo da página (site com demo × serviço único × produto). */

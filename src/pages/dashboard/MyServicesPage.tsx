@@ -25,6 +25,7 @@ import {
   RefreshCw,
   ShoppingBag,
   Sparkles,
+  Star,
   Truck,
   XCircle,
 } from "lucide-react";
@@ -118,7 +119,18 @@ interface StoreOrder {
   artFilename?: string | null;
   areaM2?: number | null;
   licenseStatus?: string | null;
+  isPremiumModel?: boolean;
   purchaseMode?: string | null;
+  rating?: number | null;
+  ratingComment?: string | null;
+  refundStatus?: string | null;
+  checkoutUrl?: string | null;
+  modelChange?: {
+    status: string;
+    productName?: string | null;
+    priceDiffCents?: number | null;
+    note?: string | null;
+  } | null;
   statusHistory?: OrderStatusEntry[];
 }
 
@@ -173,6 +185,7 @@ interface StoreProduct {
   badge?: string;
   recurring?: boolean;
   active?: boolean;
+  isPremiumModel?: boolean;
 }
 
 const ENGAGEMENT_STATUS_LABELS: Record<string, string> = {
@@ -309,6 +322,10 @@ export default function MyServicesPage() {
   const [loading, setLoading] = useState(true);
   const [partialError, setPartialError] = useState(false);
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
+  const [orderActionMsg, setOrderActionMsg] = useState<Record<string, string>>({});
+  const [orderActingId, setOrderActingId] = useState<string | null>(null);
+  const [ratingDraft, setRatingDraft] = useState<Record<string, { stars: number; comment: string }>>({});
+  const [changeModelDraft, setChangeModelDraft] = useState<Record<string, string>>({});
 
   const [mySite, setMySite] = useState<MySiteSummary | null>(null);
   const [myAddons, setMyAddons] = useState<MyAddon[]>([]);
@@ -352,6 +369,37 @@ export default function MyServicesPage() {
     setPartialError(failures > 0);
     setLoading(false);
   }, []);
+
+  const runStoreOrderAction = useCallback(
+    async (order: StoreOrder, action: "cancel" | "rate" | "change-model", payload: Record<string, unknown> = {}) => {
+      setOrderActingId(order.id);
+      try {
+        const data = await requestJson<{ order: StoreOrder; message?: string }>(
+          `/api/store/my-orders/${order.id}/${action}`,
+          { method: "POST", body: JSON.stringify(payload) },
+        );
+        setStoreOrders((prev) => prev.map((item) => (item.id === order.id ? { ...item, ...data.order } : item)));
+        setOrderActionMsg((prev) => ({
+          ...prev,
+          [order.id]:
+            data.message ||
+            (action === "cancel"
+              ? "Pedido cancelado."
+              : action === "rate"
+                ? "Avaliação registrada. Obrigado!"
+                : "Troca de modelo solicitada."),
+        }));
+      } catch (e) {
+        setOrderActionMsg((prev) => ({
+          ...prev,
+          [order.id]: e instanceof Error ? e.message : "Não foi possível concluir agora. Tente de novo.",
+        }));
+      } finally {
+        setOrderActingId(null);
+      }
+    },
+    [],
+  );
 
   const loadAddons = useCallback(async () => {
     setAddonsLoading(true);
@@ -958,20 +1006,43 @@ export default function MyServicesPage() {
 
                   {cancelled ? (
                     <p className="mt-4 rounded-2xl bg-red-50 p-4 text-base font-bold text-red-700">
-                      Este pedido foi cancelado. Se precisar, fale com o suporte.
+                      {order.paymentStatus === "estornado" || order.refundStatus === "estornado"
+                        ? "Pedido cancelado e valor estornado para a forma de pagamento original."
+                        : order.paymentStatus === "pendente_manual" || order.refundStatus === "pendente_manual"
+                          ? "Pedido cancelado. O estorno está sendo processado pela equipe Nextia."
+                          : "Este pedido foi cancelado. Se precisar, fale com o suporte."}
                     </p>
                   ) : awaitingPayment ? (
                     <div className="mt-4 rounded-2xl bg-amber-50 p-4">
                       <p className="text-base font-bold text-amber-900">
                         Aguardando pagamento — o pedido entra em produção assim que o pagamento for confirmado.
                       </p>
-                      <Link
-                        to="/painel/pedidos"
-                        className="mt-3 inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#1677FF] px-5 font-bold text-white hover:bg-blue-600"
-                      >
-                        <CreditCard className="h-5 w-5" />
-                        {hasPendingCheckout ? "Concluir pagamento" : "Ver meus pedidos e faturas"}
-                      </Link>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {order.checkoutUrl ? (
+                          <a
+                            href={order.checkoutUrl}
+                            className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#1677FF] px-5 font-bold text-white hover:bg-blue-600"
+                          >
+                            <CreditCard className="h-5 w-5" /> Concluir pagamento
+                          </a>
+                        ) : (
+                          <Link
+                            to="/painel/pedidos"
+                            className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#1677FF] px-5 font-bold text-white hover:bg-blue-600"
+                          >
+                            <CreditCard className="h-5 w-5" />
+                            {hasPendingCheckout ? "Concluir pagamento" : "Ver meus pedidos e faturas"}
+                          </Link>
+                        )}
+                        <button
+                          type="button"
+                          disabled={orderActingId === order.id}
+                          onClick={() => void runStoreOrderAction(order, "cancel")}
+                          className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-red-200 bg-white px-5 font-bold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                        >
+                          <XCircle className="h-5 w-5" /> Cancelar pedido
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -1094,14 +1165,18 @@ export default function MyServicesPage() {
                                       ? "Licença do modelo comprada na sua conta TemplateMonster — preparando a entrega do acesso e do comprovante."
                                       : order.licenseStatus === "conta_criada"
                                         ? "Sua conta TemplateMonster foi criada: ative pelo link enviado ao seu e-mail e defina a sua senha para comprarmos a licença."
-                                        : "Pagamento confirmado: vamos criar a sua conta TemplateMonster e comprar a licença deste modelo em seu nome."
+                                        : order.paymentStatus === "pago"
+                                          ? "Pagamento confirmado: vamos criar a sua conta TemplateMonster e comprar a licença deste modelo em seu nome."
+                                          : "Assim que o pagamento for confirmado, criamos a sua conta TemplateMonster e compramos a licença deste modelo em seu nome."
                                   : order.licenseStatus === "entregue"
                                     ? "Seu site com este modelo foi entregue e publicado."
                                     : order.licenseStatus === "comprada"
                                       ? "Licença do modelo comprada na sua conta TemplateMonster — estamos montando seu site."
                                       : order.licenseStatus === "conta_criada"
                                         ? "Sua conta TemplateMonster foi criada: ative pelo link enviado ao seu e-mail e defina a sua senha para comprarmos a licença e montarmos seu site."
-                                        : "Pagamento confirmado: vamos criar a sua conta TemplateMonster, comprar a licença em seu nome e montar seu site."}
+                                        : order.paymentStatus === "pago"
+                                          ? "Pagamento confirmado: vamos criar a sua conta TemplateMonster, comprar a licença em seu nome e montar seu site."
+                                          : "Assim que o pagamento for confirmado, criamos a sua conta TemplateMonster, compramos a licença em seu nome e montamos seu site."}
                               </p>
                             )}
                           </div>
@@ -1147,6 +1222,135 @@ export default function MyServicesPage() {
                               </div>
                             )}
                           </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {orderActionMsg[order.id] && (
+                    <p className="mt-4 rounded-2xl bg-blue-50 p-4 text-base font-bold text-blue-900" role="status">
+                      {orderActionMsg[order.id]}
+                    </p>
+                  )}
+
+                  {order.modelChange && (
+                    <p className="mt-4 rounded-2xl bg-violet-50 p-4 text-base font-bold text-violet-900">
+                      {order.modelChange.status === "solicitada"
+                        ? `Troca para ${order.modelChange.productName || "outro modelo"} aguardando aprovação da equipe.`
+                        : order.modelChange.status === "aguardando_diferenca"
+                          ? `Troca aprovada para ${order.modelChange.productName || "o novo modelo"}: pague a diferença de ${formatMoney(order.modelChange.priceDiffCents)} pelo link nas suas faturas para a licença avançar.`
+                          : order.modelChange.status === "aprovada"
+                            ? `Modelo trocado para ${order.modelChange.productName || "o novo modelo"}.`
+                            : "A troca de modelo não foi aprovada; o modelo original segue valendo."}
+                    </p>
+                  )}
+
+                  {order.isPremiumModel &&
+                    !cancelled &&
+                    order.licenseStatus !== "comprada" &&
+                    order.licenseStatus !== "entregue" &&
+                    order.modelChange?.status !== "solicitada" &&
+                    order.modelChange?.status !== "aguardando_diferenca" && (
+                      <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-slate-100 pt-4">
+                        <label className="min-w-56 flex-1">
+                          <span className="text-base font-bold text-slate-700">
+                            Trocar de modelo antes da compra da licença
+                          </span>
+                          <select
+                            value={changeModelDraft[order.id] || ""}
+                            onChange={(event) =>
+                              setChangeModelDraft((prev) => ({ ...prev, [order.id]: event.target.value }))
+                            }
+                            className="mt-1 min-h-12 w-full rounded-xl border border-slate-300 bg-white px-3 text-base font-semibold"
+                          >
+                            <option value="">Escolha outro modelo premium…</option>
+                            {storeProducts
+                              .filter((product) => product.isPremiumModel && product.slug !== order.productSlug)
+                              .map((product) => (
+                                <option key={product.slug} value={product.slug}>
+                                  {product.name}
+                                </option>
+                              ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={!changeModelDraft[order.id] || orderActingId === order.id}
+                          onClick={() =>
+                            void runStoreOrderAction(order, "change-model", {
+                              productSlug: changeModelDraft[order.id],
+                            })
+                          }
+                          className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-violet-700 px-5 font-bold text-white hover:bg-violet-800 disabled:opacity-50"
+                        >
+                          Solicitar troca
+                        </button>
+                      </div>
+                    )}
+
+                  {order.status === "entregue" && (
+                    <div className="mt-4 border-t border-slate-100 pt-4">
+                      {order.rating ? (
+                        <p className="flex flex-wrap items-center gap-2 text-base font-bold text-slate-800">
+                          <span className="inline-flex" aria-label={`Sua avaliação: ${order.rating} de 5`}>
+                            {[1, 2, 3, 4, 5].map((star) => (
+                              <Star
+                                key={star}
+                                className={`h-6 w-6 ${star <= (order.rating || 0) ? "fill-amber-400 text-amber-400" : "text-slate-300"}`}
+                              />
+                            ))}
+                          </span>
+                          Sua avaliação{order.ratingComment ? `: “${order.ratingComment}”` : ""}
+                        </p>
+                      ) : (
+                        <div>
+                          <p className="text-base font-black text-slate-900">Como foi sua compra?</p>
+                          <div className="mt-2 flex items-center gap-1" role="radiogroup" aria-label="Avaliar de 1 a 5 estrelas">
+                            {[1, 2, 3, 4, 5].map((star) => (
+                              <button
+                                key={star}
+                                type="button"
+                                role="radio"
+                                aria-checked={(ratingDraft[order.id]?.stars || 0) === star}
+                                aria-label={`${star} estrela${star > 1 ? "s" : ""}`}
+                                onClick={() =>
+                                  setRatingDraft((prev) => ({
+                                    ...prev,
+                                    [order.id]: { stars: star, comment: prev[order.id]?.comment || "" },
+                                  }))
+                                }
+                                className="rounded-lg p-1 hover:bg-amber-50"
+                              >
+                                <Star
+                                  className={`h-9 w-9 ${star <= (ratingDraft[order.id]?.stars || 0) ? "fill-amber-400 text-amber-400" : "text-slate-300"}`}
+                                />
+                              </button>
+                            ))}
+                          </div>
+                          <textarea
+                            value={ratingDraft[order.id]?.comment || ""}
+                            onChange={(event) =>
+                              setRatingDraft((prev) => ({
+                                ...prev,
+                                [order.id]: { stars: prev[order.id]?.stars || 0, comment: event.target.value },
+                              }))
+                            }
+                            placeholder="Conte como foi (opcional)"
+                            rows={2}
+                            className="mt-2 w-full rounded-xl border border-slate-300 px-3 py-2 text-base"
+                          />
+                          <button
+                            type="button"
+                            disabled={!ratingDraft[order.id]?.stars || orderActingId === order.id}
+                            onClick={() =>
+                              void runStoreOrderAction(order, "rate", {
+                                rating: ratingDraft[order.id]?.stars,
+                                comment: ratingDraft[order.id]?.comment || "",
+                              })
+                            }
+                            className="mt-2 inline-flex min-h-12 items-center gap-2 rounded-xl bg-amber-500 px-5 font-bold text-white hover:bg-amber-600 disabled:opacity-50"
+                          >
+                            <Star className="h-5 w-5" /> Enviar avaliação
+                          </button>
                         </div>
                       )}
                     </div>

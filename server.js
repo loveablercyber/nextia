@@ -1221,6 +1221,66 @@ function validateSupplierTransition(from, to, viaPayment = false) {
   return (STORE_SUPPLIER_TRANSITIONS[from] || []).includes(to);
 }
 
+// === Frente A: licença premium, avaliação, estorno e troca de modelo ===
+// Máquina de estados da licença (G2): só avança uma etapa por vez, só em
+// pedido premium com pagamento confirmado e não cancelado. Voltar etapa ou
+// pular etapa é recusado; repetir a mesma etapa é idempotente (editar
+// referência/nota). Cliente nunca vê "licença comprada" sem ter pago.
+const PREMIUM_LICENSE_STATUSES = ['pendente', 'conta_criada', 'comprada', 'entregue'];
+const PREMIUM_LICENSE_TRANSITIONS = {
+  pendente: ['conta_criada'],
+  conta_criada: ['comprada'],
+  comprada: ['entregue'],
+  entregue: [],
+};
+
+function validateLicenseTransition({ from, to, paymentStatus, productSource, orderStatus } = {}) {
+  if (!PREMIUM_LICENSE_STATUSES.includes(to)) {
+    return 'Status da licença inválido (pendente, conta_criada, comprada ou entregue).';
+  }
+  if (!productSource) {
+    return 'Este pedido não é de modelo premium: não há licença para registrar.';
+  }
+  if (orderStatus === 'cancelado') {
+    return 'Pedido cancelado: a licença não pode avançar.';
+  }
+  if (paymentStatus !== 'pago') {
+    return 'A licença só avança com o pagamento confirmado. Este pedido ainda não está pago.';
+  }
+  const current = PREMIUM_LICENSE_STATUSES.includes(from) ? from : 'pendente';
+  if (current === to) return null;
+  if (!(PREMIUM_LICENSE_TRANSITIONS[current] || []).includes(to)) {
+    return `Transição de licença inválida: de "${current}" para "${to}". Siga a ordem pendente → conta_criada → comprada → entregue, sem pular nem voltar etapa.`;
+  }
+  return null;
+}
+
+// G4: avaliação 1–5, uma única vez, só em pedido entregue.
+function validateSupplierRating({ status, rating, alreadyRated } = {}) {
+  if (status !== 'entregue') {
+    return 'Você poderá avaliar quando o pedido for entregue.';
+  }
+  if (alreadyRated) {
+    return 'Este pedido já foi avaliado. Obrigado pela avaliação!';
+  }
+  const value = Number(rating);
+  if (!Number.isInteger(value) || value < 1 || value > 5) {
+    return 'Avaliação inválida. Escolha de 1 a 5 estrelas.';
+  }
+  return null;
+}
+
+// M1: troca de modelo só antes da compra da licença (pendente/conta_criada)
+// e em pedido premium não cancelado; a diferença de preço é declarada.
+function validateModelChange({ productSource, licenseStatus, orderStatus, paymentStatus } = {}) {
+  if (!productSource) return 'A troca de modelo vale só para pedidos de modelo premium.';
+  if (orderStatus === 'cancelado') return 'Pedido cancelado não pode trocar de modelo.';
+  if (['comprada', 'entregue'].includes(licenseStatus)) {
+    return 'A licença deste modelo já foi comprada na sua conta: a troca não é mais possível. Fale com o suporte.';
+  }
+  return null;
+}
+
 function normalizeStoreAddress(address) {
   const source = address && typeof address === 'object' ? address : {};
   const cepDigits = String(source.cep || '').replace(/\D/g, '');
@@ -1490,7 +1550,24 @@ function serializeSupplierOrder(row, { admin = false } = {}) {
     status: row.status,
     paymentStatus: row.payment_status,
     licenseStatus: row.license_status || null,
+    isPremiumModel: Boolean(row.product_source || row.license_status),
     purchaseMode: row.purchase_mode || null,
+    rating: row.rating === null || row.rating === undefined ? null : Number(row.rating),
+    ratingComment: row.rating_comment || null,
+    ratedAt: row.rated_at || null,
+    refundStatus: row.refund_status || null,
+    refundedAt: row.refunded_at || null,
+    checkoutUrl: row.checkout_url || null,
+    modelChange: row.model_change_status ? {
+      status: row.model_change_status,
+      productId: row.model_change_product_id || null,
+      productName: row.model_change_product_name || null,
+      note: row.model_change_note || null,
+      priceDiffCents: row.model_change_price_diff_cents === null || row.model_change_price_diff_cents === undefined
+        ? null : Number(row.model_change_price_diff_cents),
+      requestedAt: row.model_change_requested_at || null,
+      resolvedAt: row.model_change_resolved_at || null,
+    } : null,
     purchaseStatus: row.purchase_status || null,
     trackingCode: row.tracking_code || null,
     deliveryDays: Number(row.delivery_days || 0),
@@ -1536,6 +1613,12 @@ function serializeSupplierOrder(row, { admin = false } = {}) {
     order.supplierOrdersAreaUrl = supplierOrdersAreaUrl(row.product_source || row.supplier, row.orders_area_url);
     order.supplierOrderLink = order.supplierOrderUrl || order.supplierOrdersAreaUrl;
     order.supplierOrderLinkIsShortcut = !order.supplierOrderUrl && Boolean(order.supplierOrdersAreaUrl);
+    order.ratingHidden = Boolean(row.rating_hidden);
+    order.refundProviderId = row.refund_provider_id || null;
+    order.refundRequestedAt = row.refund_requested_at || null;
+    order.cancelledAt = row.cancelled_at || null;
+    order.cancelReason = row.cancel_reason || null;
+    order.licenseHistory = Array.isArray(row.license_history) ? row.license_history : [];
     order.timeline = buildSupplierOrderTimeline(row);
   }
   return order;
@@ -2124,7 +2207,26 @@ function computePremiumPrices(product = {}) {
   };
 }
 
+// M4: modo de compra premium inválido é erro (400), nunca vira
+// "com-instalacao" cobrando instalação sem o cliente pedir. Sem modo
+// informado vale o padrão histórico (com-instalacao).
+const PREMIUM_PURCHASE_MODES = ['so-modelo', 'com-instalacao'];
+function validatePremiumPurchaseMode(mode) {
+  if (mode === undefined || mode === null || mode === '') return null;
+  return PREMIUM_PURCHASE_MODES.includes(mode)
+    ? null
+    : 'Forma de compra inválida. Use "so-modelo" (só a licença na sua conta) ou "com-instalacao" (modelo + instalação Nextia).';
+}
+
 function computePremiumQuote(product = {}, purchaseMode = 'com-instalacao') {
+  const modeError = validatePremiumPurchaseMode(purchaseMode);
+  if (modeError) {
+    return {
+      ok: false, errors: [modeError], saleCents: 0, costCents: 0, marginPercent: 0,
+      units: 1, quantity: 1, areaM2: null, purchaseMode: null, breakdown: [], summary: [],
+      prices: computePremiumPrices(product),
+    };
+  }
   const prices = computePremiumPrices(product);
   const mode = purchaseMode === 'so-modelo' ? 'so-modelo' : 'com-instalacao';
   const breakdown = [{ label: 'Modelo premium — licença Personal na sua conta TemplateMonster', amountCents: prices.licenseSaleCents }];
@@ -3205,7 +3307,7 @@ function ownServiceRevenueCents(ordersByStatus) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -3600,6 +3702,165 @@ async function refundOwnServiceOrder(client, ownOrder) {
     ).catch(() => undefined);
   }
   return { refundStatus, refunded: refundStatus === 'estornado' };
+}
+
+// Estorno integral no MP do pedido da loja (G3): Admin cancela pedido pago →
+// refund na API do MP (mock no staging). Falha/sem pagamento identificável
+// vira 'pendente_manual' visível no pedido, nunca silêncio.
+async function attemptSupplierOrderRefund(client, supplierOrder) {
+  if (!supplierOrder || supplierOrder.payment_status !== 'pago') {
+    return { refundStatus: 'sem_pagamento', refundProviderId: null };
+  }
+  const config = mercadoPagoConfig();
+  const commercialResult = await client.query(
+    'SELECT provider_payment_id FROM public.commercial_orders WHERE id = $1',
+    [supplierOrder.commercial_order_id],
+  ).catch(() => ({ rows: [] }));
+  const paymentId = commercialResult.rows[0]?.provider_payment_id || null;
+  if (!paymentId || !config.configured) {
+    return { refundStatus: 'pendente_manual', refundProviderId: null };
+  }
+  try {
+    const response = await fetchWithTimeout(
+      `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(paymentId)}/refunds`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.accessToken}`,
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': `supplier-order-refund-${supplierOrder.id}`,
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) {
+      return { refundStatus: 'estornado', refundProviderId: data.id ? String(data.id) : null };
+    }
+    console.error('[Supplier Order Refund] MP recusou', supplierOrder.id, response.status, data?.message || '');
+  } catch (err) {
+    console.error('[Supplier Order Refund]', err.message || err);
+  }
+  return { refundStatus: 'pendente_manual', refundProviderId: null };
+}
+
+// Estorno parcial (diferença da troca de modelo mais barato, M1).
+async function attemptSupplierOrderPartialRefund(client, supplierOrder, amountCents) {
+  const amount = Math.round(Number(amountCents) || 0);
+  if (amount <= 0 || supplierOrder.payment_status !== 'pago') {
+    return { refundStatus: 'sem_pagamento', refundProviderId: null };
+  }
+  const config = mercadoPagoConfig();
+  const commercialResult = await client.query(
+    'SELECT provider_payment_id FROM public.commercial_orders WHERE id = $1',
+    [supplierOrder.commercial_order_id],
+  ).catch(() => ({ rows: [] }));
+  const paymentId = commercialResult.rows[0]?.provider_payment_id || null;
+  if (!paymentId || !config.configured) return { refundStatus: 'pendente_manual', refundProviderId: null };
+  try {
+    const response = await fetchWithTimeout(
+      `${mpApiBaseUrl()}/v1/payments/${encodeURIComponent(paymentId)}/refunds`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.accessToken}`,
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': `supplier-order-partial-refund-${supplierOrder.id}-${amount}`,
+        },
+        body: JSON.stringify({ amount: amount / 100 }),
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) return { refundStatus: 'estornado', refundProviderId: data.id ? String(data.id) : null };
+    console.error('[Supplier Order Partial Refund] MP recusou', supplierOrder.id, response.status, data?.message || '');
+  } catch (err) {
+    console.error('[Supplier Order Partial Refund]', err.message || err);
+  }
+  return { refundStatus: 'pendente_manual', refundProviderId: null };
+}
+
+// Preferência de checkout reutilizável (troca de modelo: novo total do
+// pedido não pago ou só a diferença do pedido pago).
+async function createStoreCheckoutPreference({ commercialOrderId, title, totalCents, customerName, email, baseUrl, returnPath, idempotencyKey }) {
+  const mpConfig = mercadoPagoConfig();
+  if (!mpConfig.configured) return { checkoutUrl: null, preferenceId: null };
+  try {
+    const returnUrl = `${baseUrl}${returnPath}`;
+    const providerResponse = await fetchWithTimeout(`${mpApiBaseUrl()}/checkout/preferences`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${mpConfig.accessToken}`,
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify({
+        items: [{
+          id: commercialOrderId,
+          title: String(title || 'Nextia').slice(0, 120),
+          quantity: 1,
+          unit_price: totalCents / 100,
+          currency_id: 'BRL',
+        }],
+        payer: { name: customerName || undefined, email },
+        external_reference: `order:${commercialOrderId}`,
+        back_urls: {
+          success: `${returnUrl}&status=success`,
+          failure: `${returnUrl}&status=failure`,
+          pending: `${returnUrl}&status=pending`,
+        },
+        auto_return: 'approved',
+        notification_url: `${baseUrl}/api/commerce/webhook`,
+      }),
+    });
+    const providerData = await providerResponse.json().catch(() => ({}));
+    if (providerResponse.ok && pickCheckoutUrl(providerData, mpConfig.sandbox)) {
+      return { checkoutUrl: pickCheckoutUrl(providerData, mpConfig.sandbox), preferenceId: String(providerData.id) };
+    }
+    console.error('[Store Checkout Preference]', providerResponse.status, providerData?.message || '');
+  } catch (err) {
+    console.error('[Store Checkout Preference Error]', err.message || err);
+  }
+  return { checkoutUrl: null, preferenceId: null };
+}
+
+// Aplica o resultado do estorno nos três lados (pedido da loja, pedido
+// comercial, fatura) e avisa o cliente. Usado pelo cancelamento do Admin,
+// pela rota de refund e pelo webhook refunded/chargeback.
+async function applySupplierOrderRefund(client, { supplierOrder, refundStatus, refundProviderId = null, reason = null, notify = true }) {
+  const paymentStatus = refundStatus === 'estornado' || refundStatus === 'chargeback' ? 'estornado' : 'pendente_manual';
+  const updated = await client.query(
+    `UPDATE public.supplier_orders
+     SET payment_status = $2, refund_status = $3,
+         refund_provider_id = COALESCE($4, refund_provider_id),
+         refund_requested_at = COALESCE(refund_requested_at, NOW()),
+         refunded_at = CASE WHEN $3 IN ('estornado', 'chargeback') THEN COALESCE(refunded_at, NOW()) ELSE refunded_at END,
+         cancel_reason = COALESCE($5, cancel_reason),
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [supplierOrder.id, paymentStatus, refundStatus, refundProviderId, reason],
+  );
+  if (paymentStatus === 'estornado') {
+    await client.query(
+      `UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1`,
+      [supplierOrder.commercial_order_id],
+    ).catch(() => undefined);
+    await client.query(
+      `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`,
+      [supplierOrder.commercial_order_id],
+    ).catch(() => undefined);
+  }
+  if (notify && supplierOrder.user_id) {
+    await client.query(
+      `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,$2,$3,'payment')`,
+      [supplierOrder.user_id,
+        paymentStatus === 'estornado' ? 'Estorno confirmado' : 'Estorno em andamento',
+        paymentStatus === 'estornado'
+          ? `O valor do pedido ${supplierOrder.public_code} foi estornado para a forma de pagamento original.`
+          : `O pedido ${supplierOrder.public_code} foi cancelado e o estorno está sendo processado pela equipe Nextia.`],
+    ).catch(() => undefined);
+  }
+  return updated.rows[0] || supplierOrder;
 }
 
 // B-07: bot (requires_site) só vende para quem tem site Nextia, demonstração
@@ -4218,6 +4479,64 @@ try {
     await client.query('COMMIT');
     return { status: 'processed', engagementId: order.engagement_id || null, lojaVirtual: mirror };
   }
+  // G3: estorno/chargeback de produto/premium (e serviço próprio) precisa
+  // espelhar no pedido mesmo com o pedido comercial já "pago" — antes caía
+  // em already_processed e o pedido seguia recebido/pago.
+  if (eventType === 'payment' && ['refunded', 'charged_back'].includes(providerData.status)
+    && order.order_kind !== 'loja_virtual') {
+    const refundStatus = providerData.status === 'charged_back' ? 'chargeback' : 'estornado';
+    let mirrored = false;
+    if (order.item_type === 'partner_product') {
+      const supplierResult = await client.query(
+        'SELECT * FROM public.supplier_orders WHERE commercial_order_id = $1 FOR UPDATE',
+        [order.id],
+      ).catch(() => ({ rows: [] }));
+      const supplierOrder = supplierResult.rows[0];
+      if (supplierOrder && supplierOrder.payment_status !== 'estornado') {
+        await client.query(
+          `UPDATE public.supplier_orders
+           SET status = CASE WHEN status = 'entregue' THEN status ELSE 'cancelado' END,
+               cancelled_at = CASE WHEN status = 'entregue' THEN cancelled_at ELSE COALESCE(cancelled_at, NOW()) END,
+               status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [supplierOrder.id, JSON.stringify([{ status: 'cancelado', at: new Date().toISOString(), by: 'webhook', reason: refundStatus }])],
+        );
+        await applySupplierOrderRefund(client, {
+          supplierOrder, refundStatus, reason: `webhook_${providerData.status}`,
+        });
+        mirrored = true;
+      }
+    } else if (order.item_type === 'own_service') {
+      const ownUpdated = await client.query(
+        `UPDATE public.own_service_orders
+         SET payment_status = 'estornado', refund_status = 'estornado',
+             refund_requested_at = COALESCE(refund_requested_at, NOW()), updated_at = NOW()
+         WHERE commercial_order_id = $1 AND payment_status <> 'estornado'
+         RETURNING id`,
+        [order.id],
+      ).catch(() => ({ rows: [] }));
+      mirrored = ownUpdated.rows.length > 0;
+    }
+    if (order.status !== 'refunded') {
+      await client.query(
+        `UPDATE public.commercial_orders SET status = 'refunded', updated_at = NOW() WHERE id = $1`,
+        [order.id],
+      );
+      await client.query(
+        `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW() WHERE order_id = $1`,
+        [order.id],
+      ).catch(() => undefined);
+      mirrored = true;
+    }
+    await client.query('COMMIT');
+    return {
+      status: mirrored ? 'processed' : 'already_processed',
+      engagementId: order.engagement_id || null,
+      refunded: true,
+      refundStatus,
+    };
+  }
   if (!shouldProcessOrderPayment(order.status)) {
     await client.query('COMMIT');
     return { status: 'already_processed', engagementId: order.engagement_id || null };
@@ -4398,6 +4717,25 @@ try {
          WHERE commercial_order_id = $1 AND status = 'aguardando_pagamento'`,
         [orderId],
       ).catch(() => {});
+    }
+  } else if (String(order.item_id || '').startsWith('model-change:')) {
+    // M1: diferença da troca de modelo paga → libera o avanço da licença.
+    if (approved) {
+      const supplierOrderId = String(order.item_id).slice('model-change:'.length);
+      const updated = await client.query(
+        `UPDATE public.supplier_orders
+         SET model_change_status = 'aprovada', updated_at = NOW()
+         WHERE id = $1 AND model_change_status = 'aguardando_diferenca'
+         RETURNING public_code, product_name_snapshot`,
+        [supplierOrderId],
+      ).catch(() => ({ rows: [] }));
+      if (updated.rows[0]) {
+        await client.query(
+          `INSERT INTO public.notifications(user_id,title,message,type)
+           VALUES ($1,'Diferença paga',$2,'payment')`,
+          [order.user_id, `Diferença da troca de modelo paga! Seu pedido ${updated.rows[0].public_code} (${updated.rows[0].product_name_snapshot}) segue normalmente.`],
+        ).catch(() => undefined);
+      }
     }
   } else if (order.item_type === 'domain') {
     if (approved) {
@@ -6253,14 +6591,36 @@ async function handleCatalogApi(req, res, url) {
 
     // ===== Loja Nextia (parceiros) =====
     if (url.pathname === '/api/store/products' && req.method === 'GET') {
+      const searchTerm = String(url.searchParams.get('q') || '').trim().toLowerCase().slice(0, 80);
+      const categoryFilter = String(url.searchParams.get('category') || '').trim().toLowerCase();
+      const sortMode = String(url.searchParams.get('sort') || '').trim().toLowerCase();
+      if (categoryFilter && !STORE_PRODUCT_CATEGORIES.includes(categoryFilter)) {
+        return json(res, 400, { error: 'Categoria inválida. Use grafica, personalizados ou modelos.' });
+      }
+      if (sortMode && !['preco-asc', 'preco-desc', 'nome', 'avaliacao'].includes(sortMode)) {
+        return json(res, 400, { error: 'Ordenação inválida. Use preco-asc, preco-desc, nome ou avaliacao.' });
+      }
+      const orderBy = {
+        'preco-asc': 'sale_price_cents ASC, name',
+        'preco-desc': 'sale_price_cents DESC, name',
+        nome: 'name ASC',
+        avaliacao: 'avg_rating DESC NULLS LAST, ratings DESC, sort_order, name',
+      }[sortMode] || 'sort_order, name';
       const result = await client.query(
-        `SELECT id, slug, name, category, description, sale_price_cents, supplier, photo_url,
-                delivery_days, production_days, kind, recurring, badge, sort_order, pricing_mode,
-                margin_percent, min_margin_percent, base_quantity, sale_rounding, cost_matrix, matrix_group_key,
-                source, segment, install_fee_cents, install_fee_percent, cost_usd_cents, usd_brl_rate
-         FROM public.partner_products WHERE active = TRUE
-           AND NOT EXISTS (SELECT 1 FROM public.suppliers s WHERE lower(s.name) = lower(partner_products.supplier) AND s.active = FALSE)
-         ORDER BY sort_order, name`,
+        `SELECT pp.id, pp.slug, pp.name, pp.category, pp.description, pp.sale_price_cents, pp.supplier, pp.photo_url,
+                pp.delivery_days, pp.production_days, pp.kind, pp.recurring, pp.badge, pp.sort_order, pp.pricing_mode,
+                pp.margin_percent, pp.min_margin_percent, pp.base_quantity, pp.sale_rounding, pp.cost_matrix, pp.matrix_group_key,
+                pp.source, pp.segment, pp.install_fee_cents, pp.install_fee_percent, pp.cost_usd_cents, pp.usd_brl_rate,
+                (SELECT AVG(so.rating)::float FROM public.supplier_orders so
+                  WHERE so.partner_product_id = pp.id AND so.rating IS NOT NULL AND so.rating_hidden = FALSE) AS avg_rating,
+                (SELECT COUNT(*)::int FROM public.supplier_orders so
+                  WHERE so.partner_product_id = pp.id AND so.rating IS NOT NULL AND so.rating_hidden = FALSE) AS ratings
+         FROM public.partner_products pp WHERE pp.active = TRUE
+           AND NOT EXISTS (SELECT 1 FROM public.suppliers s WHERE lower(s.name) = lower(pp.supplier) AND s.active = FALSE)
+           AND ($1 = '' OR pp.category = $1)
+           AND ($2 = '' OR lower(pp.name) LIKE '%' || $2 || '%' OR lower(pp.description) LIKE '%' || $2 || '%')
+         ORDER BY ${orderBy}`,
+        [categoryFilter, searchTerm],
       );
       const groupsByProduct = await loadStoreOptionGroups(client, result.rows.map((row) => row.id));
       return json(res, 200, {
@@ -6269,6 +6629,8 @@ async function handleCatalogApi(req, res, url) {
           const pricing = { pricingMode: row.pricing_mode, costMatrix: row.cost_matrix, matrixGroupKey: row.matrix_group_key, saleRounding: row.sale_rounding, minMarginPercent: row.min_margin_percent };
           return {
             ...serializeStoreProduct(row),
+            avgRating: row.avg_rating === null || row.avg_rating === undefined ? null : Number(row.avg_rating),
+            ratings: Number(row.ratings || 0),
             optionGroups: serializeOptionGroups(groups, Number(row.margin_percent ?? 40), { pricing }),
             matrixPrices: buildMatrixSalePrices(groups, Number(row.margin_percent ?? 40), pricing),
           };
@@ -6290,12 +6652,31 @@ async function handleCatalogApi(req, res, url) {
       );
       if (!result.rows[0]) return json(res, 404, { error: 'Produto não encontrado.' });
       const productRow = result.rows[0];
+      const reviewsResult = await client.query(
+        `SELECT rating, rating_comment, rated_at FROM public.supplier_orders
+         WHERE partner_product_id = $1 AND rating IS NOT NULL AND rating_hidden = FALSE
+         ORDER BY rated_at DESC NULLS LAST LIMIT 12`,
+        [productRow.id],
+      ).catch(() => ({ rows: [] }));
+      const ratingAggResult = await client.query(
+        `SELECT AVG(rating)::float AS avg_rating, COUNT(*)::int AS ratings
+         FROM public.supplier_orders
+         WHERE partner_product_id = $1 AND rating IS NOT NULL AND rating_hidden = FALSE`,
+        [productRow.id],
+      ).catch(() => ({ rows: [] }));
       const groupsByProduct = await loadStoreOptionGroups(client, [productRow.id]);
       const productGroups = (groupsByProduct.get(productRow.id) || []).filter((group) => group.active !== false);
       const productPricing = { pricingMode: productRow.pricing_mode, costMatrix: productRow.cost_matrix, matrixGroupKey: productRow.matrix_group_key, saleRounding: productRow.sale_rounding, minMarginPercent: productRow.min_margin_percent };
       return json(res, 200, {
         product: {
           ...serializeStoreProduct(productRow),
+          avgRating: ratingAggResult.rows[0]?.avg_rating ?? null,
+          ratings: Number(ratingAggResult.rows[0]?.ratings || 0),
+          reviews: reviewsResult.rows.map((row) => ({
+            rating: Number(row.rating),
+            comment: row.rating_comment || null,
+            ratedAt: row.rated_at || null,
+          })),
           optionGroups: serializeOptionGroups(productGroups, Number(productRow.margin_percent ?? 40), { pricing: productPricing }),
           matrixPrices: buildMatrixSalePrices(productGroups, Number(productRow.margin_percent ?? 40), productPricing),
         },
@@ -6320,6 +6701,9 @@ async function handleCatalogApi(req, res, url) {
       const selections = sanitizeStoreSelections(body.selections);
       if (product.source) {
         const premiumQuote = computePremiumQuote(product, selections.modoCompra || body.purchaseMode);
+        if (!premiumQuote.ok) {
+          return json(res, 400, { error: premiumQuote.errors[0], errors: premiumQuote.errors });
+        }
         const publicQuote = {
           saleCents: premiumQuote.saleCents, marginPercent: premiumQuote.marginPercent,
           units: 1, quantity: 1, areaM2: null, breakdown: premiumQuote.breakdown,
@@ -6654,14 +7038,207 @@ async function handleCatalogApi(req, res, url) {
     if (url.pathname === '/api/store/my-orders' && req.method === 'GET') {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para consultar seus pedidos da loja.' });
       const result = await client.query(
-        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days
+        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days,
+                pp.source AS product_source, co.checkout_url
          FROM public.supplier_orders so
          JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.commercial_orders co ON co.id = so.commercial_order_id
          WHERE so.user_id = $1
          ORDER BY so.created_at DESC`,
         [sessionProfile.id],
       );
-      return json(res, 200, { orders: result.rows.map((row) => serializeSupplierOrder(row)) });
+      return json(res, 200, {
+        orders: result.rows.map((row) => ({
+          ...serializeSupplierOrder(row),
+          // Retomar pagamento direto do painel (M2): link só enquanto aguarda.
+          checkoutUrl: row.status === 'aguardando_pagamento' ? (row.checkout_url || null) : null,
+        })),
+      });
+    }
+
+    // ===== Pedidos da loja: ações do cliente (Frente A) =====
+    const myOrderActionMatch = url.pathname.match(/^\/api\/store\/my-orders\/([^/]+)\/(cancel|rate|change-model)$/);
+    if (myOrderActionMatch && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para gerenciar seus pedidos.' });
+      const orderId = decodeURIComponent(myOrderActionMatch[1]);
+      const action = myOrderActionMatch[2];
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
+      const body = await readJson(req);
+      const currentResult = await client.query(
+        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days,
+                pp.source AS product_source, co.checkout_url
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.commercial_orders co ON co.id = so.commercial_order_id
+         WHERE so.id = $1 AND so.user_id = $2`,
+        [orderId, sessionProfile.id],
+      );
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Pedido não encontrado.' });
+
+      if (action === 'cancel') {
+        // Cliente cancela pedido não pago (M2). Pedido pago é cancelado pelo
+        // Admin com estorno (G3) — nunca some sem dinheiro de volta.
+        if (current.status === 'cancelado') {
+          return json(res, 200, { order: serializeSupplierOrder(current), alreadyCancelled: true });
+        }
+        if (current.status !== 'aguardando_pagamento' || current.payment_status === 'pago') {
+          return json(res, 409, {
+            error: 'Este pedido já foi pago e está em andamento. Para cancelar com estorno, fale com o suporte — a equipe cancela e devolve o valor.',
+          });
+        }
+        await client.query('BEGIN');
+        try {
+          const updated = await client.query(
+            `UPDATE public.supplier_orders
+             SET status = 'cancelado', payment_status = 'falhou', cancelled_at = NOW(),
+                 cancel_reason = 'cliente',
+                 status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb,
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'aguardando_pagamento'
+             RETURNING *`,
+            [orderId, JSON.stringify([{ status: 'cancelado', at: new Date().toISOString(), by: 'cliente' }])],
+          );
+          if (!updated.rows[0]) {
+            await client.query('ROLLBACK');
+            return json(res, 409, { error: 'Este pedido mudou de status e não pode mais ser cancelado por aqui.' });
+          }
+          await client.query(
+            `UPDATE public.commercial_orders SET status = 'cancelled', updated_at = NOW()
+             WHERE id = $1 AND status NOT IN ('paid', 'active', 'refunded')`,
+            [current.commercial_order_id],
+          );
+          await client.query(
+            `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW()
+             WHERE order_id = $1 AND status <> 'paid'`,
+            [current.commercial_order_id],
+          );
+          await client.query('COMMIT');
+          return json(res, 200, { order: serializeSupplierOrder({ ...current, ...updated.rows[0] }) });
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw err;
+        }
+      }
+
+      if (action === 'rate') {
+        // G4: avaliação de produto/premium, 1×, só após a entrega.
+        const ratingError = validateSupplierRating({
+          status: current.status,
+          rating: body.rating,
+          alreadyRated: current.rating !== null && current.rating !== undefined,
+        });
+        if (ratingError) return json(res, 400, { error: ratingError });
+        const comment = String(body.comment || '').trim().slice(0, 1000) || null;
+        const updated = await client.query(
+          `UPDATE public.supplier_orders
+           SET rating = $2, rating_comment = $3, rated_at = NOW(), rating_hidden = FALSE, updated_at = NOW()
+           WHERE id = $1 AND rating IS NULL AND status = 'entregue'
+           RETURNING *`,
+          [orderId, Number(body.rating), comment],
+        );
+        if (!updated.rows[0]) {
+          return json(res, 409, { error: 'Este pedido já foi avaliado. Obrigado pela avaliação!' });
+        }
+        return json(res, 200, { order: serializeSupplierOrder({ ...current, ...updated.rows[0] }) });
+      }
+
+      if (action === 'change-model') {
+        // M1: cliente solicita a troca antes da compra da licença; o Admin
+        // aprova mantendo o pagamento e tratando a diferença de preço.
+        const changeError = validateModelChange({
+          productSource: current.product_source,
+          licenseStatus: current.license_status,
+          orderStatus: current.status,
+          paymentStatus: current.payment_status,
+        });
+        if (changeError) return json(res, 409, { error: changeError });
+        if (current.model_change_status === 'solicitada') {
+          return json(res, 409, { error: 'Já existe uma troca de modelo aguardando aprovação neste pedido.' });
+        }
+        const targetSlug = String(body.productSlug || '').trim().toLowerCase();
+        if (!targetSlug) return json(res, 400, { error: 'Escolha o novo modelo premium.' });
+        if (targetSlug === current.product_slug) {
+          return json(res, 400, { error: 'Este já é o modelo do seu pedido. Escolha outro modelo.' });
+        }
+        const targetResult = await client.query(
+          `SELECT * FROM public.partner_products
+           WHERE slug = $1 AND active = TRUE AND source IS NOT NULL`,
+          [targetSlug],
+        );
+        const target = targetResult.rows[0];
+        if (!target) return json(res, 404, { error: 'Modelo premium não encontrado ou indisponível.' });
+        const newQuote = computePremiumQuote(target, current.purchase_mode || 'com-instalacao');
+        const currentTotal = serializeSupplierOrder(current).totalCents;
+        const priceDiffCents = newQuote.saleCents - currentTotal;
+        const note = String(body.note || '').trim().slice(0, 500) || null;
+        const updated = await client.query(
+          `UPDATE public.supplier_orders
+           SET model_change_status = 'solicitada', model_change_product_id = $2,
+               model_change_product_name = $3, model_change_note = $4,
+               model_change_price_diff_cents = $5, model_change_requested_at = NOW(),
+               model_change_resolved_at = NULL, updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [orderId, target.id, target.name, note, priceDiffCents],
+        );
+        return json(res, 200, {
+          order: serializeSupplierOrder({ ...current, ...updated.rows[0] }),
+          priceDiffCents,
+          message: priceDiffCents === 0
+            ? 'Troca solicitada sem diferença de preço. A equipe aprova e mantém seu pagamento.'
+            : priceDiffCents > 0
+              ? 'Troca solicitada. O novo modelo custa mais: após a aprovação, você recebe o link para pagar só a diferença.'
+              : 'Troca solicitada. O novo modelo custa menos: após a aprovação, a diferença é estornada.',
+        });
+      }
+    }
+
+    // B1: favoritos persistidos do cliente logado (localStorage continua
+    // valendo para visitante; logado, o favorito fica na conta).
+    if (url.pathname === '/api/store/my-favorites' && req.method === 'GET') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para ver seus favoritos.' });
+      const result = await client.query(
+        `SELECT pp.slug, pp.name, pp.photo_url, pp.sale_price_cents, pp.category
+         FROM public.store_favorites f
+         JOIN public.partner_products pp ON pp.id = f.partner_product_id
+         WHERE f.user_id = $1 AND pp.active = TRUE
+         ORDER BY f.created_at DESC`,
+        [sessionProfile.id],
+      ).catch(() => ({ rows: [] }));
+      return json(res, 200, {
+        favorites: result.rows.map((row) => row.slug),
+        products: result.rows.map((row) => ({
+          slug: row.slug, name: row.name, photoUrl: row.photo_url || '',
+          salePriceCents: Number(row.sale_price_cents), category: row.category,
+        })),
+      });
+    }
+
+    if (url.pathname === '/api/store/my-favorites' && req.method === 'POST') {
+      if (!sessionProfile) return json(res, 401, { error: 'Faça login para favoritar.' });
+      const body = await readJson(req);
+      const productSlug = String(body.productSlug || '').trim().toLowerCase();
+      if (!productSlug) return json(res, 400, { error: 'Informe o produto.' });
+      const productResult = await client.query(
+        'SELECT id, slug FROM public.partner_products WHERE slug = $1 AND active = TRUE',
+        [productSlug],
+      );
+      const product = productResult.rows[0];
+      if (!product) return json(res, 404, { error: 'Produto não encontrado.' });
+      if (body.favorite === false) {
+        await client.query(
+          'DELETE FROM public.store_favorites WHERE user_id = $1 AND partner_product_id = $2',
+          [sessionProfile.id, product.id],
+        );
+        return json(res, 200, { slug: product.slug, favorite: false });
+      }
+      await client.query(
+        `INSERT INTO public.store_favorites (user_id, partner_product_id)
+         VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [sessionProfile.id, product.id],
+      );
+      return json(res, 200, { slug: product.slug, favorite: true });
     }
 
     // ===== Serviços próprios estilo Fiverr (cliente) =====
@@ -8000,7 +8577,7 @@ async function handleCatalogApi(req, res, url) {
                matrix_group_key = $29, supplier_fee_percent = $30, supplier_fee_fixed_cents = $31,
                segment = $32, source_product_ref = $33, source_url = $34, source_image_url = $35,
                fx_market_rate = $36, mp_fee_percent = $37, tax_reserve_percent = $38,
-               fx_updated_at = CASE WHEN $20 IS NOT NULL THEN NOW() ELSE fx_updated_at END,
+               fx_updated_at = CASE WHEN $20::text IS NOT NULL THEN NOW() ELSE fx_updated_at END,
                updated_at = NOW()
            WHERE id = $1
            RETURNING *`,
@@ -8027,17 +8604,27 @@ async function handleCatalogApi(req, res, url) {
       if (status && !STORE_SUPPLIER_STATUSES.includes(status)) {
         return json(res, 400, { error: 'Status de pedido inválido.' });
       }
+      const premiumOnly = ['1', 'true'].includes(String(url.searchParams.get('premium') || '').toLowerCase());
+      const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 500));
+      const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+      const conditions = [];
+      const params = [];
+      if (status) { params.push(status); conditions.push(`so.status = $${params.length}`); }
+      if (premiumOnly) conditions.push('pp.source IS NOT NULL');
+      params.push(limit, offset);
       const result = await client.query(
         `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days, pp.supplier,
                 pp.source AS product_source, pp.source_url AS product_source_url, s.orders_area_url,
-                p.name AS customer_profile_name, p.email AS customer_email
+                p.name AS customer_profile_name, p.email AS customer_email, co.checkout_url
          FROM public.supplier_orders so
          JOIN public.partner_products pp ON pp.id = so.partner_product_id
          LEFT JOIN public.suppliers s ON s.source = pp.source
          JOIN public.profiles p ON p.id = so.user_id
-         ${status ? 'WHERE so.status = $1' : ''}
-         ORDER BY so.created_at DESC`,
-        status ? [status] : [],
+         LEFT JOIN public.commercial_orders co ON co.id = so.commercial_order_id
+         ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+         ORDER BY so.created_at DESC
+         LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params,
       );
       return json(res, 200, { orders: result.rows.map((row) => serializeSupplierOrder(row, { admin: true })) });
     }
@@ -8047,6 +8634,20 @@ async function handleCatalogApi(req, res, url) {
       const orderId = adminSupplierOrderMatch[1];
       if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
       const body = await readJson(req);
+      // G3: cancelar pedido pago dispara o estorno no MP antes da transação
+      // (sem segurar lock durante a chamada externa); o resultado é aplicado
+      // junto com o cancelamento, visível como estornado/pendente_manual.
+      let cancelRefund = null;
+      if (String(body.status || '').trim() === 'cancelado') {
+        const peekResult = await client.query(
+          'SELECT * FROM public.supplier_orders WHERE id = $1',
+          [orderId],
+        ).catch(() => ({ rows: [] }));
+        const peek = peekResult.rows[0];
+        if (peek && peek.status !== 'cancelado' && peek.status !== 'entregue' && peek.payment_status === 'pago') {
+          cancelRefund = await attemptSupplierOrderRefund(client, peek);
+        }
+      }
       await client.query('BEGIN');
       try {
         const currentResult = await client.query(
@@ -8089,16 +8690,44 @@ async function handleCatalogApi(req, res, url) {
         const supplierOrderUrl = urlValidation.url === undefined ? current.supplier_order_url : urlValidation.url;
         const history = Array.isArray(current.status_history) ? current.status_history : [];
         const nextHistory = statusChanged ? [...history, { status: nextStatus, at: new Date().toISOString(), by: 'admin' }] : history;
+        const cancelling = statusChanged && nextStatus === 'cancelado';
         const result = await client.query(
           `UPDATE public.supplier_orders
            SET status = $2, tracking_code = $3, supplier_reference = $4, notes = $5, status_history = $6,
-               supplier_order_url = $7, updated_at = NOW()
+               supplier_order_url = $7,
+               cancelled_at = CASE WHEN $8 THEN COALESCE(cancelled_at, NOW()) ELSE cancelled_at END,
+               cancel_reason = CASE WHEN $8 THEN COALESCE(cancel_reason, 'admin') ELSE cancel_reason END,
+               payment_status = CASE WHEN $8 AND payment_status = 'aguardando' THEN 'falhou' ELSE payment_status END,
+               updated_at = NOW()
            WHERE id = $1
            RETURNING *`,
-          [orderId, nextStatus, trackingCode, supplierReference, notes, JSON.stringify(nextHistory), supplierOrderUrl],
+          [orderId, nextStatus, trackingCode, supplierReference, notes, JSON.stringify(nextHistory), supplierOrderUrl, cancelling],
         );
+        let finalRow = result.rows[0];
+        if (cancelling && cancelRefund && cancelRefund.refundStatus !== 'sem_pagamento') {
+          finalRow = await applySupplierOrderRefund(client, {
+            supplierOrder: { ...current, ...finalRow },
+            refundStatus: cancelRefund.refundStatus,
+            refundProviderId: cancelRefund.refundProviderId,
+            reason: 'admin_cancelamento',
+          });
+        } else if (cancelling && current.payment_status !== 'pago') {
+          await client.query(
+            `UPDATE public.commercial_orders SET status = 'cancelled', updated_at = NOW()
+             WHERE id = $1 AND status NOT IN ('paid', 'active', 'refunded')`,
+            [current.commercial_order_id],
+          ).catch(() => undefined);
+          await client.query(
+            `UPDATE public.invoices SET status = 'cancelled', updated_at = NOW()
+             WHERE order_id = $1 AND status <> 'paid'`,
+            [current.commercial_order_id],
+          ).catch(() => undefined);
+        }
         await client.query('COMMIT');
-        return json(res, 200, { order: serializeSupplierOrder({ ...current, ...result.rows[0] }, { admin: true }) });
+        return json(res, 200, {
+          order: serializeSupplierOrder({ ...current, ...finalRow }, { admin: true }),
+          ...(cancelRefund ? { refundStatus: cancelRefund.refundStatus } : {}),
+        });
       } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw err;
@@ -9068,6 +9697,20 @@ async function handleCatalogApi(req, res, url) {
       );
       const current = currentResult.rows[0];
       if (!current) return json(res, 404, { error: 'Pedido ao fornecedor não encontrado.' });
+      // G2: máquina de estados — só premium, só pago, sem pular/voltar etapa.
+      const licenseError = validateLicenseTransition({
+        from: current.license_status,
+        to: status,
+        paymentStatus: current.payment_status,
+        productSource: current.product_source,
+        orderStatus: current.status,
+      });
+      if (licenseError) return json(res, 409, { error: licenseError });
+      if (current.model_change_status === 'aguardando_diferenca' && status !== current.license_status) {
+        return json(res, 409, {
+          error: 'Troca de modelo aprovada aguardando o pagamento da diferença pelo cliente: a licença avança depois que a diferença for paga.',
+        });
+      }
       if (status === 'conta_criada' && !tmAccountEmail && !current.tm_account_email) {
         return json(res, 400, { error: 'Informe o e-mail usado na conta TemplateMonster do cliente.' });
       }
@@ -9080,9 +9723,20 @@ async function handleCatalogApi(req, res, url) {
         }
       }
       const supplierOrderUrl = urlValidation.url === undefined ? current.supplier_order_url : urlValidation.url;
+      const licenseHistory = Array.isArray(current.license_history) ? current.license_history : [];
+      const nextLicenseHistory = status !== current.license_status
+        ? [...licenseHistory, { from: current.license_status || 'pendente', to: status, at: new Date().toISOString(), by: 'admin' }]
+        : licenseHistory;
+      const statusHistory = Array.isArray(current.status_history) ? current.status_history : [];
+      const nextStatusHistory = status === 'entregue' && current.status !== 'entregue'
+        ? [...statusHistory, { status: 'entregue', at: new Date().toISOString(), by: 'licenca_entregue' }]
+        : statusHistory;
       const result = await client.query(
         `UPDATE public.supplier_orders
          SET license_status = $2,
+             license_history = $10::jsonb,
+             status = CASE WHEN $2 = 'entregue' THEN 'entregue' ELSE status END,
+             status_history = $11::jsonb,
              license_order_ref = COALESCE(NULLIF($3, ''), license_order_ref),
              license_note = NULLIF($4, ''),
              license_purchased_at = CASE WHEN $2 = 'comprada' THEN COALESCE(license_purchased_at, NOW()) ELSE license_purchased_at END,
@@ -9099,9 +9753,328 @@ async function handleCatalogApi(req, res, url) {
              updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [orderId, status, orderRef, note, tmAccountEmail, licenseCostUsdCents, licenseCostBrlCents, licenseProjectName, supplierOrderUrl],
+        [orderId, status, orderRef, note, tmAccountEmail, licenseCostUsdCents, licenseCostBrlCents, licenseProjectName, supplierOrderUrl,
+          JSON.stringify(nextLicenseHistory), JSON.stringify(nextStatusHistory)],
       );
+      if (status !== current.license_status && current.user_id) {
+        const messages = {
+          conta_criada: 'Sua conta TemplateMonster foi criada: ative pelo link enviado ao seu e-mail e defina a sua senha.',
+          comprada: 'A licença do seu modelo premium foi comprada na sua conta TemplateMonster.',
+          entregue: current.purchase_mode === 'so-modelo'
+            ? 'Licença entregue na sua conta TemplateMonster. Obrigado pela compra!'
+            : 'Seu site com o modelo premium foi entregue e publicado. Obrigado pela compra!',
+        };
+        if (messages[status]) {
+          await client.query(
+            `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Modelo premium',$2,'order')`,
+            [current.user_id, messages[status]],
+          ).catch(() => undefined);
+        }
+      }
       return json(res, 200, { order: serializeSupplierOrder({ ...current, ...result.rows[0] }, { admin: true }) });
+    }
+
+    // ===== Frente A (Admin): estorno, avaliação e troca de modelo =====
+    const adminSupplierRefundMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)\/refund$/);
+    if (adminSupplierRefundMatch && req.method === 'POST') {
+      const orderId = decodeURIComponent(adminSupplierRefundMatch[1]);
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
+      const body = await readJson(req).catch(() => ({}));
+      const currentResult = await client.query(
+        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days, pp.supplier,
+                pp.source AS product_source, pp.source_url AS product_source_url, s.orders_area_url,
+                p.name AS customer_profile_name, p.email AS customer_email
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.suppliers s ON s.source = pp.source
+         JOIN public.profiles p ON p.id = so.user_id
+         WHERE so.id = $1`,
+        [orderId],
+      );
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Pedido não encontrado.' });
+      if (current.payment_status === 'estornado') {
+        return json(res, 200, { order: serializeSupplierOrder(current, { admin: true }), refundStatus: 'estornado', alreadyRefunded: true });
+      }
+      if (current.payment_status !== 'pago' && current.payment_status !== 'pendente_manual') {
+        return json(res, 409, { error: 'Este pedido não tem pagamento confirmado para estornar.' });
+      }
+      const refund = current.payment_status === 'pago'
+        ? await attemptSupplierOrderRefund(client, current)
+        : await attemptSupplierOrderRefund(client, { ...current, payment_status: 'pago' });
+      await client.query('BEGIN');
+      try {
+        let row = current;
+        if (current.status !== 'entregue' && current.status !== 'cancelado') {
+          const history = Array.isArray(current.status_history) ? current.status_history : [];
+          const cancelled = await client.query(
+            `UPDATE public.supplier_orders
+             SET status = 'cancelado', cancelled_at = COALESCE(cancelled_at, NOW()),
+                 cancel_reason = COALESCE(cancel_reason, 'admin_refund'),
+                 status_history = $2::jsonb, updated_at = NOW()
+             WHERE id = $1 RETURNING *`,
+            [orderId, JSON.stringify([...history, { status: 'cancelado', at: new Date().toISOString(), by: 'admin', reason: 'refund' }])],
+          );
+          row = { ...current, ...cancelled.rows[0] };
+        }
+        const finalRow = await applySupplierOrderRefund(client, {
+          supplierOrder: row,
+          refundStatus: refund.refundStatus,
+          refundProviderId: refund.refundProviderId,
+          reason: String(body.reason || 'admin_refund').slice(0, 120),
+        });
+        await client.query('COMMIT');
+        return json(res, 200, {
+          order: serializeSupplierOrder({ ...current, ...finalRow }, { admin: true }),
+          refundStatus: refund.refundStatus,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
+    }
+
+    const adminSupplierRatingMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)\/rating$/);
+    if (adminSupplierRatingMatch && (req.method === 'PATCH' || req.method === 'PUT')) {
+      const orderId = decodeURIComponent(adminSupplierRatingMatch[1]);
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
+      const body = await readJson(req);
+      if (typeof body.hidden !== 'boolean') {
+        return json(res, 400, { error: 'Informe hidden=true para ocultar ou hidden=false para exibir a avaliação.' });
+      }
+      const updated = await client.query(
+        `UPDATE public.supplier_orders SET rating_hidden = $2, updated_at = NOW()
+         WHERE id = $1 AND rating IS NOT NULL RETURNING *`,
+        [orderId, body.hidden],
+      ).catch(() => ({ rows: [] }));
+      if (!updated.rows[0]) return json(res, 404, { error: 'Pedido sem avaliação.' });
+      return json(res, 200, { order: serializeSupplierOrder(updated.rows[0], { admin: true }) });
+    }
+
+    if (url.pathname === '/api/admin/store/reviews' && req.method === 'GET') {
+      const result = await client.query(
+        `SELECT so.id, so.public_code, so.product_name_snapshot, so.rating, so.rating_comment,
+                so.rated_at, so.rating_hidden, pp.slug AS product_slug, p.name AS customer_name, p.email AS customer_email
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         JOIN public.profiles p ON p.id = so.user_id
+         WHERE so.rating IS NOT NULL
+         ORDER BY so.rated_at DESC NULLS LAST LIMIT 200`,
+      ).catch(() => ({ rows: [] }));
+      const visible = result.rows.filter((row) => !row.rating_hidden);
+      return json(res, 200, {
+        reviews: result.rows.map((row) => ({
+          orderId: row.id, publicCode: row.public_code, productName: row.product_name_snapshot,
+          productSlug: row.product_slug, rating: Number(row.rating), comment: row.rating_comment || null,
+          ratedAt: row.rated_at || null, hidden: Boolean(row.rating_hidden),
+          customerName: row.customer_name || null, customerEmail: row.customer_email || null,
+        })),
+        avgRating: visible.length
+          ? visible.reduce((sum, row) => sum + Number(row.rating), 0) / visible.length
+          : null,
+        ratings: visible.length,
+      });
+    }
+
+    const adminModelChangeMatch = url.pathname.match(/^\/api\/admin\/store\/supplier-orders\/([^/]+)\/model-change$/);
+    if (adminModelChangeMatch && req.method === 'POST') {
+      const orderId = decodeURIComponent(adminModelChangeMatch[1]);
+      if (!UUID_PATTERN.test(orderId)) return json(res, 404, { error: 'Pedido não encontrado.' });
+      const body = await readJson(req);
+      const action = String(body.action || '').trim();
+      if (!['approve', 'reject'].includes(action)) {
+        return json(res, 400, { error: 'Ação inválida. Use approve ou reject.' });
+      }
+      const currentResult = await client.query(
+        `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days, pp.supplier,
+                pp.source AS product_source, pp.source_url AS product_source_url, s.orders_area_url,
+                p.name AS customer_profile_name, p.email AS customer_email
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         LEFT JOIN public.suppliers s ON s.source = pp.source
+         JOIN public.profiles p ON p.id = so.user_id
+         WHERE so.id = $1`,
+        [orderId],
+      );
+      const current = currentResult.rows[0];
+      if (!current) return json(res, 404, { error: 'Pedido não encontrado.' });
+      if (current.model_change_status !== 'solicitada' || !current.model_change_product_id) {
+        return json(res, 409, { error: 'Não há troca de modelo aguardando aprovação neste pedido.' });
+      }
+      if (action === 'reject') {
+        const updated = await client.query(
+          `UPDATE public.supplier_orders
+           SET model_change_status = 'recusada', model_change_resolved_at = NOW(),
+               model_change_note = COALESCE($2, model_change_note), updated_at = NOW()
+           WHERE id = $1 RETURNING *`,
+          [orderId, String(body.note || '').trim().slice(0, 500) || null],
+        );
+        await client.query(
+          `INSERT INTO public.notifications(user_id,title,message,type)
+           VALUES ($1,'Troca de modelo','A troca de modelo do seu pedido não foi aprovada. O modelo original segue valendo.','order')`,
+          [current.user_id],
+        ).catch(() => undefined);
+        return json(res, 200, { order: serializeSupplierOrder({ ...current, ...updated.rows[0] }, { admin: true }) });
+      }
+      const changeError = validateModelChange({
+        productSource: current.product_source,
+        licenseStatus: current.license_status,
+        orderStatus: current.status,
+        paymentStatus: current.payment_status,
+      });
+      if (changeError) return json(res, 409, { error: changeError });
+      const targetResult = await client.query(
+        'SELECT * FROM public.partner_products WHERE id = $1 AND active = TRUE AND source IS NOT NULL',
+        [current.model_change_product_id],
+      );
+      const target = targetResult.rows[0];
+      if (!target) return json(res, 409, { error: 'O modelo solicitado não está mais disponível.' });
+      const newQuote = computePremiumQuote(target, current.purchase_mode || 'com-instalacao');
+      const currentTotal = serializeSupplierOrder(current).totalCents;
+      const priceDiffCents = newQuote.saleCents - currentTotal;
+      const storedQuote = {
+        saleCents: newQuote.saleCents, costCents: newQuote.costCents,
+        marginPercent: newQuote.marginPercent, units: 1,
+        breakdown: newQuote.breakdown, summary: newQuote.summary,
+      };
+      const storedSelections = buildStoredSelections(newQuote, {});
+      const paid = current.payment_status === 'pago';
+      let differenceCheckoutUrl = null;
+      let differenceNote = null;
+
+      await client.query('BEGIN');
+      try {
+        const updated = await client.query(
+          `UPDATE public.supplier_orders
+           SET partner_product_id = $2, product_name_snapshot = $3,
+               sale_price_cents = $4, cost_cents = $5, quote = $6::jsonb, selections = $7::jsonb,
+               model_change_status = $8, model_change_price_diff_cents = $9,
+               model_change_resolved_at = NOW(), updated_at = NOW()
+           WHERE id = $1 RETURNING *`,
+          [orderId, target.id, target.name, newQuote.saleCents, newQuote.costCents,
+            JSON.stringify(storedQuote), JSON.stringify(storedSelections),
+            paid && priceDiffCents > 0 ? 'aguardando_diferenca' : 'aprovada', priceDiffCents],
+        );
+        let finalRow = { ...current, ...updated.rows[0], product_slug: target.slug };
+
+        if (!paid) {
+          // Pedido não pago: novo total no comercial/fatura + checkout novo.
+          await client.query(
+            `UPDATE public.commercial_orders
+             SET item_id = $2, item_name = $3, amount_cents = $4, subtotal_cents = $4, total_cents = $4, updated_at = NOW()
+             WHERE id = $1`,
+            [current.commercial_order_id, target.slug, target.name, newQuote.saleCents],
+          );
+          await client.query(
+            `UPDATE public.invoices SET subtotal_cents = $2, total_cents = $2, updated_at = NOW()
+             WHERE order_id = $1 AND status <> 'paid'`,
+            [current.commercial_order_id, newQuote.saleCents],
+          );
+          await client.query('COMMIT');
+          const checkout = await createStoreCheckoutPreference({
+            commercialOrderId: current.commercial_order_id,
+            title: target.name,
+            totalCents: newQuote.saleCents,
+            customerName: current.customer_name,
+            email: current.customer_email,
+            baseUrl: appBaseUrl(req),
+            returnPath: `/painel/meus-servicos?pedido=${orderId}`,
+            idempotencyKey: `store-order-model-change-${orderId}-${target.id}`,
+          });
+          differenceCheckoutUrl = checkout.checkoutUrl;
+          if (checkout.checkoutUrl) {
+            await client.query(
+              `UPDATE public.commercial_orders SET provider_reference = $2, checkout_url = $3, updated_at = NOW() WHERE id = $1`,
+              [current.commercial_order_id, checkout.preferenceId, checkout.checkoutUrl],
+            ).catch(() => undefined);
+          }
+          differenceNote = 'Modelo trocado antes do pagamento: o cliente paga o novo total pelo link atualizado em Meus Serviços.';
+        } else if (priceDiffCents > 0) {
+          // Pago e novo modelo mais caro: cobra só a diferença; a licença
+          // só avança depois que a diferença for paga (webhook libera).
+          const differenceOrderId = randomUUID();
+          const differenceInvoiceId = randomUUID();
+          await client.query(
+            `INSERT INTO public.commercial_orders
+              (id, user_id, item_type, item_id, item_name, amount_cents, subtotal_cents, total_cents, currency, recurring, status, customer_notes)
+             VALUES ($1,$2,'service',$3,$4,$5,$5,$5,'BRL',FALSE,'payment_pending',$6)`,
+            [differenceOrderId, current.user_id, `model-change:${orderId}`,
+              `Diferença da troca de modelo — ${target.name}`, priceDiffCents,
+              `Diferença da troca de modelo do pedido ${current.public_code}`],
+          );
+          await client.query(
+            `INSERT INTO public.invoices
+              (id, user_id, order_id, invoice_number, description, subtotal_cents, total_cents, currency, status, type, due_date)
+             VALUES ($1,$2,$3,$4,$5,$6,$6,'BRL','pending','loja',NOW() + INTERVAL '3 days')`,
+            [differenceInvoiceId, current.user_id, differenceOrderId,
+              `FAT-${differenceOrderId.slice(0, 8).toUpperCase()}`,
+              `Diferença da troca de modelo — ${target.name}`, priceDiffCents],
+          );
+          await client.query('COMMIT');
+          const checkout = await createStoreCheckoutPreference({
+            commercialOrderId: differenceOrderId,
+            title: `Diferença da troca de modelo — ${target.name}`,
+            totalCents: priceDiffCents,
+            customerName: current.customer_name,
+            email: current.customer_email,
+            baseUrl: appBaseUrl(req),
+            returnPath: `/painel/meus-servicos?pedido=${orderId}`,
+            idempotencyKey: `model-change-difference-${orderId}-${target.id}`,
+          });
+          differenceCheckoutUrl = checkout.checkoutUrl;
+          if (checkout.checkoutUrl) {
+            await client.query(
+              `UPDATE public.commercial_orders SET provider_reference = $2, checkout_url = $3, updated_at = NOW() WHERE id = $1`,
+              [differenceOrderId, checkout.preferenceId, checkout.checkoutUrl],
+            ).catch(() => undefined);
+          }
+          differenceNote = 'Modelo trocado mantendo o pagamento original; o cliente paga só a diferença pelo link enviado. A licença avança após o pagamento da diferença.';
+        } else {
+          await client.query('COMMIT');
+          if (priceDiffCents < 0) {
+            const partial = await attemptSupplierOrderPartialRefund(client, finalRow, -priceDiffCents);
+            differenceNote = partial.refundStatus === 'estornado'
+              ? 'Modelo trocado mantendo o pagamento; a diferença foi estornada para o cliente.'
+              : 'Modelo trocado mantendo o pagamento; a diferença ficou como estorno manual pendente para a equipe.';
+            await client.query(
+              `UPDATE public.supplier_orders SET model_change_note = $2, updated_at = NOW() WHERE id = $1`,
+              [orderId, differenceNote],
+            ).catch(() => undefined);
+            finalRow = { ...finalRow, model_change_note: differenceNote };
+          } else {
+            differenceNote = 'Modelo trocado sem diferença de preço, mantendo o pagamento.';
+          }
+        }
+
+        await client.query(
+          `INSERT INTO public.notifications(user_id,title,message,type) VALUES ($1,'Troca de modelo aprovada',$2,'order')`,
+          [current.user_id, differenceCheckoutUrl
+            ? `Seu modelo foi trocado para ${target.name}. Conclua o pagamento pelo link em Meus Serviços: ${differenceCheckoutUrl}`
+            : `Seu modelo foi trocado para ${target.name}. ${differenceNote || ''}`],
+        ).catch(() => undefined);
+
+        const refreshed = await client.query(
+          `SELECT so.*, pp.slug AS product_slug, pp.photo_url, pp.delivery_days, pp.supplier,
+                  pp.source AS product_source, pp.source_url AS product_source_url, s.orders_area_url,
+                  p.name AS customer_profile_name, p.email AS customer_email, co.checkout_url
+           FROM public.supplier_orders so
+           JOIN public.partner_products pp ON pp.id = so.partner_product_id
+           LEFT JOIN public.suppliers s ON s.source = pp.source
+           JOIN public.profiles p ON p.id = so.user_id
+           LEFT JOIN public.commercial_orders co ON co.id = so.commercial_order_id
+           WHERE so.id = $1`,
+          [orderId],
+        ).catch(() => ({ rows: [finalRow] }));
+        return json(res, 200, {
+          order: serializeSupplierOrder(refreshed.rows[0] || finalRow, { admin: true }),
+          priceDiffCents,
+          differenceCheckoutUrl,
+          message: differenceNote,
+        });
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
     }
 
     // ===== Domínios, fornecedores, versões do site e exportação =====
@@ -9414,10 +10387,39 @@ async function handleCatalogApi(req, res, url) {
       ).catch(() => ({ rows: [] }));
       const current = currentResult.rows[0];
       if (!current) return json(res, 404, { error: 'Pedido ao fornecedor não encontrado.' });
+      // G2: em pedido premium, a etapa de compra espelha a licença e obedece
+      // à mesma máquina de estados (pago, sequencial, sem voltar).
+      if (current.license_status) {
+        const mappedLicense = { pendente: 'pendente', comprado: 'comprada', entregue: 'entregue' }[status];
+        if (mappedLicense === 'pendente' && current.license_status !== 'pendente') {
+          return json(res, 409, { error: 'A licença já avançou e não pode voltar para pendente.' });
+        }
+        if (mappedLicense !== 'pendente') {
+          const licenseError = validateLicenseTransition({
+            from: current.license_status,
+            to: mappedLicense,
+            paymentStatus: current.payment_status,
+            productSource: current.product_source,
+            orderStatus: current.status,
+          });
+          if (licenseError) return json(res, 409, { error: licenseError });
+          if (mappedLicense === 'comprada' && !(Number(current.license_cost_brl_cents) > 0)) {
+            return json(res, 400, { error: 'Registre a compra da licença na fila Premium com o custo real (R$) antes de marcar como comprado.' });
+          }
+        }
+      } else if (status !== 'pendente' && current.payment_status !== 'pago') {
+        return json(res, 409, { error: 'A compra no fornecedor só é registrada com o pagamento confirmado.' });
+      }
       const supplierOrderUrl = urlValidation.url === undefined ? current.supplier_order_url : urlValidation.url;
+      const purchaseStatusHistory = Array.isArray(current.status_history) ? current.status_history : [];
+      const nextPurchaseStatusHistory = status === 'entregue' && current.license_status && current.status !== 'entregue'
+        ? [...purchaseStatusHistory, { status: 'entregue', at: new Date().toISOString(), by: 'licenca_entregue' }]
+        : purchaseStatusHistory;
       const result = await client.query(
         `UPDATE public.supplier_orders
          SET purchase_status = $2, purchase_ref = NULLIF($3, ''), purchase_note = NULLIF($4, ''),
+             status = CASE WHEN $2 = 'entregue' AND license_status IS NOT NULL THEN 'entregue' ELSE status END,
+             status_history = $6::jsonb,
              purchase_at = CASE WHEN $2 = 'comprado' THEN COALESCE(purchase_at, NOW()) ELSE purchase_at END,
              supplier_order_url = $5,
              license_status = CASE WHEN license_status IS NOT NULL THEN (CASE $2 WHEN 'comprado' THEN 'comprada' ELSE $2 END) ELSE license_status END,
@@ -9426,7 +10428,7 @@ async function handleCatalogApi(req, res, url) {
              license_note = CASE WHEN license_status IS NOT NULL THEN NULLIF($4, '') ELSE license_note END,
              updated_at = NOW()
          WHERE id = $1 RETURNING *`,
-        [adminPurchaseMatch[1], status, ref, note, supplierOrderUrl],
+        [adminPurchaseMatch[1], status, ref, note, supplierOrderUrl, JSON.stringify(nextPurchaseStatusHistory)],
       ).catch(() => ({ rows: [] }));
       if (!result.rows[0]) return json(res, 404, { error: 'Pedido ao fornecedor não encontrado.' });
       return json(res, 200, { order: serializeSupplierOrder({ ...current, ...result.rows[0] }, { admin: true }) });
@@ -9597,9 +10599,85 @@ async function handleCatalogApi(req, res, url) {
         });
       }
       byClient.sort((a, b) => b.revenueCents - a.revenueCents);
+
+      // M5: a loja mede a loja — pedidos do fornecedor, premium/licenças,
+      // cancelamentos, estornos e avaliações no período (antes "pedidos"
+      // era site_events e a receita misturava todos os pedidos comerciais).
+      const storeTotalExpr = "COALESCE((so.quote->>'saleCents')::int, so.sale_price_cents * so.quantity)";
+      const storeByStatusResult = await client.query(
+        `SELECT so.status, COUNT(*)::int AS total,
+                COALESCE(SUM(${storeTotalExpr}), 0)::int AS total_cents
+         FROM public.supplier_orders so
+         WHERE so.created_at >= NOW() - ($1 || ' days')::interval
+         GROUP BY so.status`,
+        [days],
+      ).catch(() => ({ rows: [] }));
+      const storeAggResult = await client.query(
+        `SELECT
+           COUNT(*)::int AS orders,
+           COUNT(*) FILTER (WHERE so.payment_status = 'pago' AND so.status <> 'cancelado')::int AS paid_orders,
+           COALESCE(SUM(${storeTotalExpr}) FILTER (WHERE so.payment_status = 'pago' AND so.status <> 'cancelado'), 0)::int AS revenue_cents,
+           COUNT(*) FILTER (WHERE so.status = 'cancelado')::int AS cancellations,
+           COUNT(*) FILTER (WHERE so.payment_status = 'estornado')::int AS refunds,
+           COUNT(*) FILTER (WHERE so.payment_status = 'pendente_manual')::int AS refunds_pending_manual,
+           COUNT(*) FILTER (WHERE pp.source IS NOT NULL)::int AS premium_orders,
+           COUNT(*) FILTER (WHERE pp.source IS NOT NULL AND so.payment_status = 'pago')::int AS premium_paid_orders,
+           COALESCE(SUM(${storeTotalExpr}) FILTER (WHERE pp.source IS NOT NULL AND so.payment_status = 'pago' AND so.status <> 'cancelado'), 0)::int AS premium_revenue_cents,
+           AVG(so.rating) FILTER (WHERE so.rating IS NOT NULL AND so.rating_hidden = FALSE)::float AS avg_rating,
+           COUNT(so.rating) FILTER (WHERE so.rating IS NOT NULL AND so.rating_hidden = FALSE)::int AS ratings
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         WHERE so.created_at >= NOW() - ($1 || ' days')::interval`,
+        [days],
+      ).catch(() => ({ rows: [] }));
+      const licenseByStatusResult = await client.query(
+        `SELECT license_status, COUNT(*)::int AS total
+         FROM public.supplier_orders
+         WHERE license_status IS NOT NULL AND created_at >= NOW() - ($1 || ' days')::interval
+         GROUP BY license_status`,
+        [days],
+      ).catch(() => ({ rows: [] }));
+      const storeByCategoryResult = await client.query(
+        `SELECT pp.category, COUNT(*)::int AS total,
+                COALESCE(SUM(${storeTotalExpr}) FILTER (WHERE so.payment_status = 'pago' AND so.status <> 'cancelado'), 0)::int AS revenue_cents
+         FROM public.supplier_orders so
+         JOIN public.partner_products pp ON pp.id = so.partner_product_id
+         WHERE so.created_at >= NOW() - ($1 || ' days')::interval
+         GROUP BY pp.category`,
+        [days],
+      ).catch(() => ({ rows: [] }));
+      const favoritesResult = await client.query(
+        'SELECT COUNT(*)::int AS total FROM public.store_favorites',
+      ).catch(() => ({ rows: [] }));
+      const storeAgg = storeAggResult.rows[0] || {};
+      const store = {
+        orders: Number(storeAgg.orders || 0),
+        paidOrders: Number(storeAgg.paid_orders || 0),
+        revenueCents: Number(storeAgg.revenue_cents || 0),
+        cancellations: Number(storeAgg.cancellations || 0),
+        refunds: Number(storeAgg.refunds || 0),
+        refundsPendingManual: Number(storeAgg.refunds_pending_manual || 0),
+        premiumOrders: Number(storeAgg.premium_orders || 0),
+        premiumPaidOrders: Number(storeAgg.premium_paid_orders || 0),
+        premiumRevenueCents: Number(storeAgg.premium_revenue_cents || 0),
+        avgRating: storeAgg.avg_rating === null || storeAgg.avg_rating === undefined ? null : Number(storeAgg.avg_rating),
+        ratings: Number(storeAgg.ratings || 0),
+        favorites: Number(favoritesResult.rows[0]?.total || 0),
+        byStatus: Object.fromEntries(storeByStatusResult.rows.map((row) => [row.status, {
+          total: Number(row.total), totalCents: Number(row.total_cents),
+        }])),
+        licensesByStatus: Object.fromEntries(licenseByStatusResult.rows.map((row) => [row.license_status, Number(row.total)])),
+        byCategory: storeByCategoryResult.rows.map((row) => ({
+          category: row.category, total: Number(row.total), revenueCents: Number(row.revenue_cents),
+        })),
+      };
+      // Totais principais passam a medir a loja de verdade.
+      totals.pedidos = store.orders;
+      totals.revenueCents = store.revenueCents;
       return json(res, 200, {
         periodDays: days,
         totals,
+        store,
         bySegment: [...bySegmentMap.values()].sort((a, b) => b.revenueCents - a.revenueCents),
         byClient: byClient.slice(0, 50),
       });

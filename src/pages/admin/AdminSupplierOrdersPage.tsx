@@ -17,6 +17,7 @@ import {
   Receipt,
   Save,
   Search,
+  Star,
   Truck,
   XCircle,
 } from "lucide-react";
@@ -104,6 +105,16 @@ interface SupplierOrder {
   supplierOrderLink?: string | null;
   supplierOrderLinkIsShortcut?: boolean;
   timeline?: TimelineEntry[];
+  rating?: number | null;
+  ratingComment?: string | null;
+  ratingHidden?: boolean;
+  refundStatus?: string | null;
+  modelChange?: {
+    status: string;
+    productName?: string | null;
+    priceDiffCents?: number | null;
+    note?: string | null;
+  } | null;
 }
 
 interface OrderDraft {
@@ -165,6 +176,8 @@ const PAYMENT_LABELS: Record<string, string> = {
   pending: "Pendente",
   aguardando_pagamento: "Aguardando pagamento",
   payment_pending: "Aguardando pagamento",
+  aguardando: "Aguardando pagamento",
+  pendente_manual: "Estorno pendente manual",
   estornado: "Estornado",
   refunded: "Estornado",
   cancelado: "Cancelado",
@@ -446,6 +459,35 @@ export default function AdminSupplierOrdersPage() {
       setSuccess(`Pedido ${data.order.publicCode} agora está "${STATUS_LABELS[status] || status}".`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Não foi possível atualizar o status do pedido.");
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const runOrderEndpoint = async (
+    order: SupplierOrder,
+    endpoint: "refund" | "rating" | "model-change",
+    payload: Record<string, unknown>,
+    successMessage: string,
+    method = "POST",
+  ) => {
+    setSavingId(order.id);
+    setError("");
+    setSuccess("");
+    try {
+      const data = await requestJson<{ order: SupplierOrder; message?: string; refundStatus?: string }>(
+        `/api/admin/store/supplier-orders/${order.id}/${endpoint}`,
+        { method, body: JSON.stringify(payload) },
+      );
+      replaceOrder(data.order);
+      setSuccess(
+        data.message ||
+          (endpoint === "refund"
+            ? `Pedido ${data.order.publicCode}: estorno ${data.refundStatus === "estornado" ? "confirmado" : "pendente manual"}.`
+            : `Pedido ${data.order.publicCode}: ${successMessage}`),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Não foi possível concluir a ação.");
     } finally {
       setSavingId(null);
     }
@@ -1176,7 +1218,7 @@ export default function AdminSupplierOrdersPage() {
                             <div className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-4">
                               <p className="font-bold text-amber-900">
                                 {pendingAction.status === "cancelado"
-                                  ? `Cancelar o pedido ${order.publicCode}? O cliente verá o cancelamento no painel dele.`
+                                  ? `Cancelar o pedido ${order.publicCode}? ${isPaid(order) ? "O valor pago será estornado automaticamente." : "O cliente verá o cancelamento no painel dele."}`
                                   : `Mudar ${order.publicCode} para "${STATUS_LABELS[pendingAction.status]}"? O cliente acompanha esse status no painel.`}
                               </p>
                               <div className="mt-3 flex flex-wrap gap-2">
@@ -1220,6 +1262,79 @@ export default function AdminSupplierOrdersPage() {
                             <p className="mt-2 text-sm text-slate-500">
                               Dica: preencha o código de rastreio acima antes de marcar como enviado — ele vai junto na confirmação.
                             </p>
+                          )}
+                        </div>
+
+                        <div className="mt-5 border-t pt-4">
+                          <h3 className="font-black">Estorno, avaliação e troca de modelo</h3>
+                          <p className="mt-2 text-sm font-bold text-slate-600">
+                            Pagamento: {PAYMENT_LABELS[String(order.paymentStatus || "").toLowerCase()] || order.paymentStatus}
+                            {order.refundStatus ? ` · Estorno: ${order.refundStatus === "estornado" ? "confirmado" : order.refundStatus === "chargeback" ? "chargeback" : "pendente manual"}` : ""}
+                          </p>
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            {(isPaid(order) || order.paymentStatus === "pendente_manual") && (
+                              <button
+                                onClick={() => void runOrderEndpoint(order, "refund", {}, "Estorno processado.")}
+                                disabled={savingId === order.id}
+                                className="inline-flex min-h-12 items-center gap-2 rounded-xl bg-red-600 px-5 font-bold text-white hover:bg-red-700 disabled:opacity-60"
+                              >
+                                <XCircle className="h-5 w-5" /> Estornar e cancelar
+                              </button>
+                            )}
+                          </div>
+
+                          {order.rating ? (
+                            <div className="mt-4 rounded-xl bg-amber-50 p-4">
+                              <p className="flex flex-wrap items-center gap-2 font-bold text-amber-900">
+                                <span className="inline-flex" aria-label={`${order.rating} de 5 estrelas`}>
+                                  {[1, 2, 3, 4, 5].map((star) => (
+                                    <Star key={star} className={`h-6 w-6 ${star <= (order.rating || 0) ? "fill-amber-500 text-amber-500" : "text-slate-300"}`} />
+                                  ))}
+                                </span>
+                                Avaliação do cliente{order.ratingHidden ? " (oculta na vitrine)" : ""}
+                              </p>
+                              {order.ratingComment && <p className="mt-1 text-base text-slate-700">“{order.ratingComment}”</p>}
+                              <button
+                                onClick={() => void runOrderEndpoint(order, "rating", { hidden: !order.ratingHidden }, order.ratingHidden ? "Avaliação exibida na vitrine." : "Avaliação ocultada da vitrine.", "PATCH")}
+                                disabled={savingId === order.id}
+                                className="mt-3 inline-flex min-h-11 items-center rounded-xl border bg-white px-4 font-bold hover:bg-slate-50 disabled:opacity-60"
+                              >
+                                {order.ratingHidden ? "Exibir avaliação" : "Ocultar avaliação"}
+                              </button>
+                            </div>
+                          ) : (
+                            <p className="mt-3 text-sm text-slate-500">Sem avaliação do cliente ainda.</p>
+                          )}
+
+                          {order.modelChange && (
+                            <div className="mt-4 rounded-xl bg-violet-50 p-4">
+                              <p className="font-bold text-violet-900">
+                                Troca de modelo: {order.modelChange.status}
+                                {order.modelChange.productName ? ` → ${order.modelChange.productName}` : ""}
+                                {typeof order.modelChange.priceDiffCents === "number"
+                                  ? ` · diferença ${formatMoney(order.modelChange.priceDiffCents)}`
+                                  : ""}
+                              </p>
+                              {order.modelChange.note && <p className="mt-1 text-sm text-slate-600">{order.modelChange.note}</p>}
+                              {order.modelChange.status === "solicitada" && (
+                                <div className="mt-3 flex flex-wrap gap-2">
+                                  <button
+                                    onClick={() => void runOrderEndpoint(order, "model-change", { action: "approve" }, "Troca de modelo aprovada.")}
+                                    disabled={savingId === order.id}
+                                    className="inline-flex min-h-11 items-center rounded-xl bg-violet-700 px-4 font-bold text-white hover:bg-violet-800 disabled:opacity-60"
+                                  >
+                                    Aprovar troca
+                                  </button>
+                                  <button
+                                    onClick={() => void runOrderEndpoint(order, "model-change", { action: "reject" }, "Troca de modelo recusada.")}
+                                    disabled={savingId === order.id}
+                                    className="inline-flex min-h-11 items-center rounded-xl border bg-white px-4 font-bold hover:bg-slate-50 disabled:opacity-60"
+                                  >
+                                    Recusar
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
                       </div>
