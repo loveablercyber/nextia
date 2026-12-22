@@ -3307,7 +3307,7 @@ function ownServiceRevenueCents(ordersByStatus) {
 async function ensureStoreSchema(client) {
   if (!storeSchemaPromise) {
     storeSchemaPromise = (async () => {
-      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql']) {
+      for (const migration of ['0036_loja_parceiros.sql', '0037_loja_completa.sql', '0038_modelos_segmentos.sql', '0040_modelos_premium_licencas.sql', '0041_premium_instalacao_dominios_fornecedores.sql', '0042_precos_reais_atualcard.sql', '0043_atualcard_logado_coberturas.sql', '0044_precos_reais_umapenca.sql', '0045_prazo_umapenca_6_dias.sql', '0046_umapenca_restantes.sql', '0047_templatemonster_catalogo_real.sql', '0049_dominios_whois_manual_montink_off.sql', '0050_brasilarte_fase2.sql', '0051_link_pedido_fornecedor.sql', '0052_link_produto_fornecedor.sql', '0053_servicos_proprios_fiverr.sql', '0054_configurador_arte_matriz.sql', '0055_demo_interna_loja.sql', '0056_matriz_deltas_legados.sql', '0057_modelos_segmentos_addons_efeito.sql', '0058_contrato_plano_salao.sql', '0059_imagens_proprias_itens.sql', '0060_instalacao_premium_199_299.sql', '0061_servicos_proprios_correcoes.sql', '0062_vitrine_premium_correcoes.sql', '0063_favoritos_vitrine.sql']) {
         const schema = await readFile(join(process.cwd(), 'database', 'migrations', migration), 'utf8');
         await client.query(schema);
       }
@@ -7200,7 +7200,7 @@ async function handleCatalogApi(req, res, url) {
       if (!sessionProfile) return json(res, 401, { error: 'Faça login para ver seus favoritos.' });
       const result = await client.query(
         `SELECT pp.slug, pp.name, pp.photo_url, pp.sale_price_cents, pp.category
-         FROM public.store_favorites f
+         FROM public.partner_store_favorites f
          JOIN public.partner_products pp ON pp.id = f.partner_product_id
          WHERE f.user_id = $1 AND pp.active = TRUE
          ORDER BY f.created_at DESC`,
@@ -7228,13 +7228,13 @@ async function handleCatalogApi(req, res, url) {
       if (!product) return json(res, 404, { error: 'Produto não encontrado.' });
       if (body.favorite === false) {
         await client.query(
-          'DELETE FROM public.store_favorites WHERE user_id = $1 AND partner_product_id = $2',
+          'DELETE FROM public.partner_store_favorites WHERE user_id = $1 AND partner_product_id = $2',
           [sessionProfile.id, product.id],
         );
         return json(res, 200, { slug: product.slug, favorite: false });
       }
       await client.query(
-        `INSERT INTO public.store_favorites (user_id, partner_product_id)
+        `INSERT INTO public.partner_store_favorites (user_id, partner_product_id)
          VALUES ($1, $2) ON CONFLICT DO NOTHING`,
         [sessionProfile.id, product.id],
       );
@@ -10647,7 +10647,7 @@ async function handleCatalogApi(req, res, url) {
         [days],
       ).catch(() => ({ rows: [] }));
       const favoritesResult = await client.query(
-        'SELECT COUNT(*)::int AS total FROM public.store_favorites',
+        'SELECT COUNT(*)::int AS total FROM public.partner_store_favorites',
       ).catch(() => ({ rows: [] }));
       const storeAgg = storeAggResult.rows[0] || {};
       const store = {

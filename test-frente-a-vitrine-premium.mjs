@@ -214,9 +214,27 @@ await assert.rejects(
   db.query(`INSERT INTO public.supplier_orders (payment_status, rating) VALUES ('pago', 9)`),
 );
 check('0062 rating fora de 1–5 é recusado pelo banco', () => assert.ok(true));
-const fav = await db.query(
-  `SELECT COUNT(*)::int AS total FROM information_schema.tables WHERE table_name = 'store_favorites'`,
+// 0063: favoritos da vitrine em tabela própria — store_favorites já existia
+// desde a 0039 (loja virtual, product_id) e a 0062 virou no-op no staging
+// (INSERT 42703 → 500). Simula a colisão: tabela antiga presente, 0063 cria
+// partner_store_favorites sem tocar nela, 2× (idempotente).
+const migration0063 = fs.readFileSync(
+  new URL('./database/migrations/0063_favoritos_vitrine.sql', import.meta.url), 'utf8',
 );
-check('0062 cria store_favorites', () => assert.equal(fav.rows[0].total, 1));
+await db.exec(`CREATE TABLE IF NOT EXISTS public.store_products (id UUID PRIMARY KEY DEFAULT gen_random_uuid());
+  CREATE TABLE IF NOT EXISTS public.store_favorites (
+    user_id UUID NOT NULL, product_id UUID NOT NULL, PRIMARY KEY (user_id, product_id));`);
+await db.exec(migration0063);
+await db.exec(migration0063);
+const fav = await db.query(
+  `SELECT COUNT(*)::int AS total FROM information_schema.columns
+   WHERE table_name = 'partner_store_favorites' AND column_name = 'partner_product_id'`,
+);
+check('0063 cria partner_store_favorites (sem colidir com a 0039)', () => {
+  assert.equal(fav.rows[0].total, 1);
+  assert.ok(serverSrc.includes('partner_store_favorites'));
+  assert.ok(!/public\.store_favorites/.test(serverSrc));
+  assert.ok(serverSrc.includes("'0063_favoritos_vitrine.sql'"));
+});
 
 console.log(`\n${passed}/${passed} testes Frente A passaram`);
