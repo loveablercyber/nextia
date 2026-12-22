@@ -2618,7 +2618,7 @@ check('imagens: nenhum item compartilha foto; premium com prévia real própria 
   const ownSrc = fs.readFileSync(new URL('./src/data/ownServices.ts', import.meta.url), 'utf8');
   const virtualSrc = fs.readFileSync(new URL('./src/hooks/useVirtualStore.ts', import.meta.url), 'utf8');
   const migration0059 = fs.readFileSync(new URL('./database/migrations/0059_imagens_proprias_itens.sql', import.meta.url), 'utf8');
-  const photosData = fs.readFileSync(new URL('./store-photos-data.js', import.meta.url), 'utf8');
+  const photosData = [1, 2, 3, 4, 5].map((i) => fs.readFileSync(new URL(`./store-photos-data-${i}.js`, import.meta.url), 'utf8')).join('\n');
   const items = [];
   // Digitais + premium (fallback local)
   for (const match of catalogSrc.matchAll(/slug: '(salao-agendamento|bio-agendamento|site-start|site-pro|site-business|google-meu-negocio|logo-profissional)',(?:[^\n]*\n){0,8}?\s*photoUrl: '([^']+)'/g)) {
@@ -2663,6 +2663,13 @@ check('imagens: nenhum item compartilha foto; premium com prévia real própria 
     assert.equal(photo, `/loja/itens/${slug}.jpg`, `prévia real própria: ${slug}`);
   }
   assert.ok(serverSrc.includes("'0059_imagens_proprias_itens.sql'"), 'migração 0059 registrada');
+  const migration0060 = fs.readFileSync(new URL('./database/migrations/0060_instalacao_premium_199_299.sql', import.meta.url), 'utf8');
+  assert.ok(migration0060.includes('install_fee_cents = 29900'), 'instalação R$ 299 agendamento/loja');
+  for (const seg of ['saloes', 'barbearia', 'clinica-estetica', 'clinicas-saude', 'lojas-varejo']) {
+    assert.ok(migration0060.includes(`'${seg}'`), `segmento com agendamento/loja: ${seg}`);
+  }
+  assert.ok(migration0060.includes('install_fee_cents = 19900'), 'preserva edição do Admin (só padrão antigo)');
+  assert.ok(serverSrc.includes("'0060_instalacao_premium_199_299.sql'"), 'migração 0060 registrada');
   const storePhotosSrc = fs.readFileSync(new URL('./src/data/storePhotos.ts', import.meta.url), 'utf8');
   assert.ok(!storePhotosSrc.includes('base64'), 'fotos fora do bundle do frontend');
 });
