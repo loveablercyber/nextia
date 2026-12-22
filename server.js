@@ -11043,7 +11043,7 @@ async function handleCatalogApi(req, res, url) {
           await ensureOwnServiceSubscription(client, { commercialOrderId: externalReference.slice(6), baseUrl })
             .catch((subError) => console.error('[Own Service MP Subscription] falhou (reconciliação tentará de novo):', subError.message || subError));
         }
-        return json(res, 200, { status: outcome.status === 'already_processed' ? 'already_processed' : outcome.status, engagementId: outcome.engagementId || null });
+        return json(res, 200, { status: outcome.status === 'already_processed' ? 'already_processed' : outcome.status, engagementId: outcome.engagementId || null, ...(outcome.refunded ? { refunded: true, refundStatus: outcome.refundStatus || null } : {}) });
       } catch (err) {
         await client.query(
           `UPDATE public.provider_webhook_events SET status = 'failed', error_message = $2 WHERE id = $1`,
