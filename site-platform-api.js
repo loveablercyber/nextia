@@ -122,7 +122,7 @@ async function sitePayload(client, site) {
       FROM public.site_addons sa JOIN public.commercial_addons a ON a.code=sa.addon_code WHERE sa.site_id=$1 ORDER BY a.name`, [site.id]),
   ]);
   const domain = (await client.query(
-    'SELECT subdomain,custom_domain,status FROM public.client_domains WHERE site_id=$1 ORDER BY created_at LIMIT 1',
+    'SELECT subdomain,custom_domain,domain_status AS status FROM public.client_domains WHERE site_id=$1 ORDER BY created_at LIMIT 1',
     [site.id],
   ).catch(() => ({ rows: [] }))).rows[0] || null;
   return {
@@ -217,7 +217,7 @@ export async function handleSitePlatformApi(req, res, url, deps) {
       const modules = (await client.query('SELECT module_code code,enabled FROM public.site_modules WHERE site_id=$1 ORDER BY module_code', [site.id])).rows;
       const enabledModules = new Set(modules.filter((m) => m.enabled).map((m) => m.code));
       const [domain, blogPosts, customPages] = await Promise.all([
-        client.query('SELECT subdomain,custom_domain,status FROM public.client_domains WHERE site_id=$1 ORDER BY created_at LIMIT 1', [site.id]).catch(() => ({ rows: [] })),
+        client.query('SELECT subdomain,custom_domain,domain_status AS status FROM public.client_domains WHERE site_id=$1 ORDER BY created_at LIMIT 1', [site.id]).catch(() => ({ rows: [] })),
         enabledModules.has('blog')
           ? client.query(`SELECT id,slug,title,excerpt,body,cover_url,published_at FROM public.site_blog_posts
               WHERE site_id=$1 AND status='published' ORDER BY published_at DESC LIMIT 20`, [site.id]).catch(() => ({ rows: [] }))
