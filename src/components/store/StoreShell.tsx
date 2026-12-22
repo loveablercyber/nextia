@@ -75,6 +75,8 @@ export default function StoreShell({ children, activeNav, hideBottomNav = false,
     <div className="flex min-h-screen w-full flex-col overflow-x-clip bg-[#FBF9FF] font-sans text-[#1D0B3D]">
       {/* Nas páginas da loja, a Nia flutuante sobe acima da navegação inferior/CTAs no mobile (widget intacto). */}
       <style>{`@media (max-width: 1023px) { [data-visual-agent-widget] { bottom: calc(88px + env(safe-area-inset-bottom)) !important; } }`}</style>
+      {/* Menu mobile aberto: a Nia sai da frente dos segmentos */}
+      {mobileOpen && <style>{`[data-visual-agent-widget] { display: none !important; }`}</style>}
       {/* Header roxo full-bleed (100% da largura) */}
       <header className="relative z-50 w-full bg-gradient-to-r from-[#3b0a8f] via-[#6d28d9] to-[#9333ea] text-white">
         <div className="flex w-full items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-10">
